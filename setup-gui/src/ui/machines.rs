@@ -215,6 +215,81 @@ fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
     }
 }
 
+/// 把宿主机上的 VM 注册为装机目标（SSH 机器）：IP = domifaddr，凭据 = 创建时的随机密码
+fn add_machine_for_vm(
+    app: &mut App,
+    host: &crate::model::Machine,
+    vm: &crate::ui::kvm::VmInfo,
+) -> Result<String, String> {
+    // 去重：同一 IP 的机器已存在 → 直接选中它
+    if let Some(existing) = app
+        .state
+        .machines
+        .iter()
+        .find(|m| m.host == vm.ip)
+        .map(|m| m.id.clone())
+    {
+        return Ok(existing);
+    }
+    // 凭据：宿主机备注里的 [VM 随机密码] 行
+    // 新格式: "[VM 随机密码] vm=vm1 pass=xxx（时间）"；旧格式: "[VM 随机密码] xxx（时间）"
+    let mut password = String::new();
+    for line in host.notes.lines() {
+        if !line.contains("[VM 随机密码]") {
+            continue;
+        }
+        let vm_match = line.contains(&format!("vm={}", vm.name));
+        let old_format = !line.contains("vm=");
+        if !(vm_match || old_format) {
+            continue;
+        }
+        let extracted = if let Some(p) = line.split("pass=").nth(1) {
+            p.split(['（', ' ', '\u{ff08}'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else if old_format {
+            line.split(']')
+                .nth(1)
+                .map(|s| {
+                    s.trim()
+                        .split(['（', ' ', '\u{ff08}'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !extracted.is_empty() {
+            password = extracted;
+        }
+        if vm_match {
+            break; // 精确匹配优先，取最后一次
+        }
+    }
+    if password.is_empty() {
+        return Err(format!(
+            "没有 {} 的登录密码记录：可在侧栏「＋ 添加」手动加入（主机={}, 用户 ubuntu，密码见 {} 备注里的 [VM 随机密码] 行）",
+            vm.name, vm.ip, host.name
+        ));
+    }
+    let mut m = crate::model::Machine::new(&vm.name, &vm.ip);
+    m.username = "ubuntu".into();
+    m.auth = crate::model::AuthMethod::Password { password };
+    m.is_root = false; // VM 内为 ubuntu 普通用户，提权走 sudo -S（密码已知）
+    m.remember_password = true;
+    m.notes = format!("{} 上的虚拟机 {}（{} 加入装机）", host.name, vm.name, crate::util::now_string());
+    let id = m.id.clone();
+    app.state.machines.push(m);
+    app.mark_dirty();
+    app.toast(format!("已把 {} 加入机器列表（{}），向导里可对它探测/装机", vm.name, vm.ip));
+    Ok(id)
+}
+
 /// 侧栏树里的虚拟机子节点：状态点 + 名称（点击跳 KVM 页）+ 快捷操作
 fn vm_child_row(
     app: &mut App,
@@ -247,6 +322,17 @@ fn vm_child_row(
         }
         if !vm.ip.is_empty() {
             ui.label(egui::RichText::new(vm.ip.as_str()).weak().small());
+        }
+        // VM 有 IP 即可作为 SSH 目标接入装机向导（凭据取创建时捕获的随机密码）
+        if !vm.ip.is_empty() && ui.small_button("＋ 装机").on_hover_text("把此 VM 加入机器列表：之后在向导里对它探测/换源/装 Docker/K8s（登录用户 ubuntu，密码取创建时记录）").clicked() {
+            match add_machine_for_vm(app, host, vm) {
+                Ok(id) => {
+                    app.selected = Some(id.clone());
+                    app.log_view_machine = Some(id);
+                    app.tab = crate::app::Tab::Wizard;
+                }
+                Err(msg) => app.toast(msg),
+            }
         }
         if running && ui.small_button("控制台").clicked() {
             crate::ui::kvm::open_console(app, &host.id, &vm.name);

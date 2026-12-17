@@ -50,6 +50,13 @@ async fn run_exec(
     ch.exec(true, cmd.as_bytes())
         .await
         .map_err(|e| anyhow!("{label}: exec 失败: {e}"))?;
+    // sudo -S 场景：经 stdin 喂密码（环境变量 SSH_PROBE_STDIN）
+    if let Ok(sin) = std::env::var("SSH_PROBE_STDIN") {
+        if !sin.is_empty() {
+            ch.data(format!("{sin}\n").as_bytes()).await?;
+            log(t0, "已喂 stdin（sudo -S 密码）");
+        }
+    }
     log(t0, format!("{label}: exec 已发出（最长等 {max_wait}s）"));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_wait);

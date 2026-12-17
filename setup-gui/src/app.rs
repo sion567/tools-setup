@@ -310,11 +310,13 @@ impl eframe::App for App {
         }
         self.toasts.retain(|(t, _)| t.elapsed() < Duration::from_secs(7));
 
+        // 面板先于中央面板注册（egui 标准顺序）：
+        // 状态栏占最底边、日志面板在其上方，中央面板吃剩余空间
         self.draw_top_bar(root);
         self.draw_side_panel(root);
-        self.draw_central(root);
         self.draw_status_bar(root);
         self.draw_logs_panel(root);
+        self.draw_central(root);
         let ctx = root.ctx().clone();
         self.draw_dialogs(&ctx);
         self.draw_toasts(&ctx);
@@ -951,6 +953,23 @@ impl App {
             None => "执行异常".to_string(),
             Some(o) => o.summary(),
         };
+        // KVM 步骤按目标 VM 标注摘要：否则"优雅关机VM 成功"不知道关的是哪台
+        let base_summary = if step_tag.starts_with("kvm-") {
+            let obj = self
+                .state
+                .machine(&mid)
+                .and_then(|m| m.params.get(&step_tag))
+                .and_then(|p| p.get("name"))
+                .cloned()
+                .unwrap_or_default();
+            if obj.is_empty() {
+                base_summary
+            } else {
+                format!("{base_summary}（目标 {obj}）")
+            }
+        } else {
+            base_summary
+        };
         let hist_summary = if is_console {
             "串行控制台会话".to_string()
         } else {
@@ -1037,10 +1056,20 @@ impl App {
         if step_tag == "kvm-inventory" {
             self.kvm.inventory_loading = false;
             let vms = crate::ui::kvm::parse_inventory(&out_text);
+            // 防抖：libvirtd 瞬时抖动可能返回空/残缺清单，此时不覆盖缓存（否则 VM 凭空消失）
+            if vms.is_empty() {
+                let kept = self.kvm.inventory.get(&mid).map(|v| v.len()).unwrap_or(0);
+                self.toast(format!("清单为空（virsh 无输出，可能 libvirtd 忙/重启中），保留上次数据 {kept} 台；稍后再刷新"));
+                self.push_log(&mid, &format!("[warn] 清单为空，保留上次数据（{kept} 台）\n"));
+                return;
+            }
             let n = vms.len();
             self.kvm.inventory.insert(mid.clone(), vms);
             self.kvm.inventory_at.insert(mid.clone(), crate::util::now_unix_secs());
-            self.kvm.storage.insert(mid.clone(), crate::ui::kvm::parse_storage(&out_text));
+            let storage = crate::ui::kvm::parse_storage(&out_text);
+            if !storage.is_empty() {
+                self.kvm.storage.insert(mid.clone(), storage);
+            }
             self.toast(format!("虚拟机清单已更新（{n} 台）"));
             self.push_log(&mid, &format!("[ok] 虚拟机清单：{n} 台\n"));
             return;
@@ -1281,7 +1310,13 @@ impl App {
 
     fn apply_vm_pass(&mut self, machine_id: &str, out: &str) {
         if let Some(pw) = builtin::parse_vm_password(out) {
-            let note = format!("[VM 随机密码] {pw}（{}）\n", crate::util::now_string());
+            // 记下 VM 名，供侧栏"＋ 装机"按 vm 名取回凭据
+            let vm_name = self
+                .state
+                .machine(machine_id)
+                .and_then(|m| m.params.get("kvm-create").and_then(|p| p.get("name")).cloned())
+                .unwrap_or_default();
+            let note = format!("[VM 随机密码] vm={vm_name} pass={pw}（{}）\n", crate::util::now_string());
             if let Some(m) = self.state.machine_mut(machine_id) {
                 m.notes.push_str(&note);
             }

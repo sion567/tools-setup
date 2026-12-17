@@ -432,7 +432,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
 /// ANSI SGR 颜色（One Dark 观感的终端配色，参考 MobaXterm 深色主题）
 fn ansi_color(code: u8, bold: bool) -> egui::Color32 {
     let normal = [
-        egui::Color32::from_rgb(40, 44, 52),   // 0 black
+        egui::Color32::from_rgb(110, 118, 130),   // 0 black
         egui::Color32::from_rgb(224, 108, 117),// 1 red
         egui::Color32::from_rgb(152, 195, 121),// 2 green
         egui::Color32::from_rgb(229, 192, 123),// 3 yellow
@@ -442,7 +442,7 @@ fn ansi_color(code: u8, bold: bool) -> egui::Color32 {
         egui::Color32::from_rgb(171, 178, 191),// 7 white
     ];
     let bright = [
-        egui::Color32::from_rgb(92, 99, 112),
+        egui::Color32::from_rgb(154, 163, 174),
         egui::Color32::from_rgb(240, 113, 120),
         egui::Color32::from_rgb(174, 214, 166),
         egui::Color32::from_rgb(240, 205, 150),

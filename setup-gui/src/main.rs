@@ -138,6 +138,11 @@ fn install_fonts(ctx: &egui::Context) {
         ("cn-bold", "C:\\Windows\\Fonts\\msyhbd.ttc", 0),
         ("cn-bold", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
     ];
+    // 符号字体兜底：雅黑缺字形的中西文符号（✓ ▸ ⏹ ↻ 等）由它兜住，根治"方框"
+    let symbol_candidates: &[(&str, &str, u32)] = &[
+        ("sym", "C:\\Windows\\Fonts\\seguisym.ttf", 0),
+        ("sym", "C:\\Windows\\Fonts\\segoeui.ttf", 0),
+    ];
 
     let mut loaded_regular = false;
     for (name, path, index) in candidates {
@@ -160,12 +165,30 @@ fn install_fonts(ctx: &egui::Context) {
         }
     }
 
+    let mut loaded_sym = false;
+    for (name, path, index) in symbol_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fd = egui::FontData::from_owned(bytes);
+            fd.index = *index;
+            defs.font_data.insert(name.to_string(), Arc::new(fd));
+            loaded_sym = true;
+            break;
+        }
+    }
+
     if loaded_regular {
-        // 中文字体放最前：拉丁字形也由它出（界面统一观感），默认字体兜底缺字
+        // 中文字体放最前：拉丁字形也由它出（界面统一观感），默认字体兜底缺字；
+        // 符号字体排在其后：雅黑缺字形（✓▸⏹↻ 等非 GBK 符号）由 Segoe UI Symbol 兜住
         let prop = defs.families.get_mut(&egui::FontFamily::Proportional).unwrap();
         prop.insert(0, "cn".to_string());
+        if loaded_sym {
+            prop.insert(1, "sym".to_string());
+        }
         let mono = defs.families.get_mut(&egui::FontFamily::Monospace).unwrap();
         mono.push("cn".to_string()); // 日志里的中文走兜底
+        if loaded_sym {
+            mono.push("sym".to_string());
+        }
         if loaded_bold {
             let bold = defs.families.entry(egui::FontFamily::Name("bold".into())).or_default();
             bold.push("cn-bold".to_string());
