@@ -259,17 +259,21 @@ pub fn build_command(
     Ok(collapsed)
 }
 
-/// sudo / root 包装：生成最终经 SSH 执行的完整命令
-pub fn wrap_final(inner: &str, is_root: bool, debug: bool) -> String {
+/// sudo / root 包装：生成最终经 SSH 执行的完整命令。
+/// use_sudo=true 表示"需要提权"：加 sudo 前缀（配套由调用方经 stdin 喂 sudo -S 密码）；
+/// false = 原样执行（登录用户已是 root，或步骤无需提权）。
+/// 注意：历史版本此参数语义是反的（is_root），导致所有非提权命令被错误套上 sudo
+/// 且拿不到密码，sudo -S 静默等待 stdin → 表现为"无输出超时"。
+pub fn wrap_final(inner: &str, use_sudo: bool, debug: bool) -> String {
     let mut cmd = String::new();
     if debug {
         cmd.push_str("DEBUG=1 ");
     }
-    if is_root {
-        cmd.push_str(inner);
-    } else {
+    if use_sudo {
         // -S: stdin 喂密码；-p '': 不打印提示；-E: 保留环境（DEBUG 等）
         cmd.push_str(&format!("sudo -S -p '' -E {}", inner));
+    } else {
+        cmd.push_str(inner);
     }
     cmd
 }
@@ -374,9 +378,14 @@ mod tests {
 
     #[test]
     fn wrap_final_sudo() {
-        assert_eq!(wrap_final("bash x.sh docker 1", true, false), "bash x.sh docker 1");
+        // use_sudo=false：原样执行（已是 root 或无需提权）
         assert_eq!(
-            wrap_final("bash x.sh docker 1", false, true),
+            wrap_final("bash x.sh docker 1", false, false),
+            "bash x.sh docker 1"
+        );
+        // use_sudo=true：加 sudo 前缀（密码由调用方经 stdin 喂给 sudo -S）
+        assert_eq!(
+            wrap_final("bash x.sh docker 1", true, true),
             "DEBUG=1 sudo -S -p '' -E bash x.sh docker 1"
         );
     }

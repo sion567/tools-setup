@@ -19,15 +19,61 @@ mod util;
 
 use std::sync::Arc;
 
+/// russh（tracing 生态）日志全量写入指定文件，覆盖写入
+fn init_trace_log_at(file_name: &str) {
+    let base = crate::model::state_file_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join(file_name);
+    let Ok(file) = std::fs::File::create(&path) else {
+        eprintln!("[warn] 追踪日志无法创建: {}", path.display());
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::sync::Mutex::new(file))
+        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_ansi(false)
+        .try_init();
+}
+
+/// russh（tracing 生态）日志全量写入 state 目录 trace.log，覆盖写入
+fn init_trace_log() {
+    init_trace_log_at("trace.log");
+}
+
+/// 窗口/任务栏图标（exe 资源图标只覆盖资源管理器，标题栏需运行时设置）
+fn window_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/icon_64.png"))
+        .expect("内置图标解码失败")
+        .to_rgba8();
+    egui::IconData {
+        width: img.width(),
+        height: img.height(),
+        rgba: img.into_raw(),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|a| a.as_str()) == Some("--selftest") {
         std::process::exit(selftest::run(&args[1..]));
     }
+    if args.first().map(|a| a.as_str()) == Some("--probejob") {
+        init_trace_log_at("probejob-trace.log");
+        std::process::exit(selftest::probe_job(&args[1..]));
+    }
+    if args.first().map(|a| a.as_str()) == Some("--cmddump") {
+        std::process::exit(selftest::cmddump());
+    }
+
+    // russh 协议日志落盘：诊断"GUI 内 exec 无声"类问题（state 目录 trace.log）
+    init_trace_log();
 
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1380.0, 880.0])
-        .with_min_inner_size([1080.0, 640.0]);
+        .with_min_inner_size([1080.0, 640.0])
+        .with_icon(window_icon());
 
     // 渲染后端回退：Glow(OpenGL) → Wgpu(仅 DX12)。
     // 不尝试 Wgpu 全后端：RDP/无 GPU 会话里 Vulkan 探测可能直接崩溃；

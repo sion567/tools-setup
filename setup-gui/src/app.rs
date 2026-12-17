@@ -52,6 +52,62 @@ impl LogBuffer {
     }
 }
 
+/// 串行控制台的连续终端缓冲：零碎到达的 TCP 块拼成同一行（只在真 \n 处换行），
+/// `\r` 覆写当前行、`\x08` 退格；ANSI 转义序列原样保留（渲染端解释颜色）；超限按行裁剪
+#[derive(Default)]
+pub(crate) struct TermBuf {
+    pub data: String,
+    cap: usize,
+}
+
+impl TermBuf {
+    pub fn with_cap(cap: usize) -> Self {
+        Self { data: String::new(), cap }
+    }
+
+    pub fn push(&mut self, text: &str) {
+        let mut skip_lf = false;
+        for ch in text.chars() {
+            match ch {
+                '\r' => {
+                    // 回到行首：截掉当前行（\r\n 的 \n 由下一轮正常追加）
+                    if let Some(pos) = self.data.rfind('\n') {
+                        self.data.truncate(pos + 1);
+                    } else {
+                        self.data.clear();
+                    }
+                    skip_lf = false;
+                }
+                '\n' => {
+                    if !skip_lf {
+                        self.data.push('\n');
+                    }
+                    skip_lf = false;
+                }
+                '\x08' => {
+                    // 退格：删当前行最后一个字符
+                    if !self.data.ends_with('\n') && !self.data.is_empty() {
+                        self.data.pop();
+                    }
+                }
+                c if c.is_control() => {} // 其余控制字符丢弃
+                c => {
+                    self.data.push(c);
+                    skip_lf = false;
+                }
+            }
+        }
+        // 超限：从行首裁剪
+        let cap = if self.cap == 0 { 512 * 1024 } else { self.cap };
+        if self.data.len() > cap {
+            if let Some(pos) = self.data[self.data.len() - cap..].find('\n') {
+                let cut = self.data.len() - cap + pos + 1;
+                self.data.drain(..cut);
+            }
+        }
+    }
+}
+
 // ---------- Tab ----------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -241,6 +297,8 @@ pub(crate) struct App {
     pub log_view_machine: Option<String>,
     /// KVM 操作完成后待刷新虚拟机清单（等该机器作业清零后触发）
     pub kvm_refresh_after: bool,
+    /// 日志面板的本帧矩形（toast 锚在其上沿，避免遮挡）
+    pub log_panel_rect: Option<egui::Rect>,
 }
 
 impl eframe::App for App {
@@ -255,6 +313,7 @@ impl eframe::App for App {
         self.draw_top_bar(root);
         self.draw_side_panel(root);
         self.draw_central(root);
+        self.draw_status_bar(root);
         self.draw_logs_panel(root);
         let ctx = root.ctx().clone();
         self.draw_dialogs(&ctx);
@@ -294,7 +353,27 @@ impl App {
         std::mem::forget(rt); // 进程生命周期内存活
 
         let state_path = model::state_file_path();
-        let state = model::load_state(&state_path);
+        let mut state = model::load_state(&state_path);
+        // 上次退出时仍在运行的作业已随进程消失，残留的"运行中"状态永远等不到收尾，
+        // 启动时统一标记为中断，避免徽标无限转圈
+        // 顺带迁移：已移除的 "kvm" 预设（与 basic 等价的空壳）归位 basic
+        let known_templates: Vec<String> = crate::steps::builtin::templates()
+            .into_iter()
+            .map(|(id, _, _)| id.to_string())
+            .collect();
+        for m in &mut state.machines {
+            if !known_templates.contains(&m.template_id) {
+                m.template_id = "basic".into();
+            }
+            for st in m.step_states.values_mut() {
+                if st.status == crate::model::StepStatus::Running {
+                    st.status = crate::model::StepStatus::Canceled;
+                    st.exit_code = None;
+                    st.summary = "应用重启，作业中断".into();
+                    st.finished_at = crate::util::now_string();
+                }
+            }
+        }
         let max_parallel = state.settings.max_parallel.max(1);
         let registry = registry(&state.settings);
 
@@ -354,6 +433,7 @@ impl App {
             continue_on_fail: false,
             log_view_machine: None,
             kvm_refresh_after: false,
+            log_panel_rect: None,
         };
         app.settings_draft = app.state.settings.clone();
         app.pool.sync_machines(&app.state.machines);
@@ -465,6 +545,24 @@ impl App {
         uploads: Vec<(String, Vec<u8>)>,
     ) -> u64 {
         let machine_id = machine.id.clone();
+        // 诊断：把实际下发的命令（含长度/机器属性/关键设置）写进 trace.log
+        tracing::info!(
+            target: "app::spawn_raw",
+            "machine={} is_root={} auth_pw={} cmd_len={} stdin_len={} pty={} cmd={}",
+            machine.name,
+            machine.is_root,
+            machine.login_password().map(|p| !p.is_empty()).unwrap_or(false),
+            req.command.len(),
+            req.stdin_data.len(),
+            req.pty,
+            req.command
+        );
+        tracing::info!(
+            target: "app::spawn_raw",
+            "settings: health_url={:?} proxy={:?}",
+            self.state.settings.health_url,
+            self.state.settings.proxy
+        );
         let batch_id = self.batch_ctx.as_ref().map(|b| b.id).unwrap_or(0);
         let job_id =
             self.jobs
@@ -483,6 +581,16 @@ impl App {
         let Some(m) = self.state.machine(machine_id).cloned() else {
             return;
         };
+
+        // 密码认证但密码为空（未勾"记住密码"时重启即丢）：直接提示，不发起必然失败的连接
+        if matches!(&m.auth, crate::model::AuthMethod::Password { password } if password.is_empty())
+        {
+            self.toast(format!(
+                "机器「{}」没有保存密码：未勾选「记住密码」时重启后密码不保留，请编辑机器重新输入",
+                m.name
+            ));
+            return;
+        }
 
         // ---- netplan 类操作：先跑残留锁预检 ----
         if step.caps.netplan_watch {
@@ -571,7 +679,7 @@ impl App {
         }
 
         let req = ExecRequest {
-            command: final_cmd,
+            command: final_cmd.clone(),
             stdin_data,
             pty: step.pty,
             timeout: Duration::from_secs(self.state.settings.exec_timeout_secs.max(30)),
@@ -719,7 +827,7 @@ impl App {
                     let is_console = self.kvm.console.as_ref().map(|c| c.job_id) == Some(job_id);
                     if is_console {
                         if let Some(c) = self.kvm.console.as_mut() {
-                            c.buf.push(&text);
+                            c.term.push(&text);
                         }
                         continue;
                     }
@@ -796,6 +904,20 @@ impl App {
         self.push_log(&machine_id, &msg);
 
         let Some((mid, step_tag)) = step_ctx else { return };
+
+        // ---- 可疑连接淘汰 ----
+        // 无输出超时/总超时/被取消/异常收场的连接不可信（实测会出现在同一条连接上
+        // 后续 exec 永久无输出的情况），直接从池中淘汰；下次执行自动重建（重连 < 1s）。
+        // 串行控制台会话例外：淘汰会掐断交互会话。
+        let suspect = match &outcome {
+            None => true,
+            Some(o) => o.timed_out || o.watchdog_fired || o.exit_code == Some(130),
+        };
+        if suspect && !step_tag.starts_with("kvm-console") {
+            let pool = self.pool.clone();
+            let mid2 = mid.clone();
+            self.jobs.spawn_future(async move { pool.drop_machine(&mid2).await });
+        }
 
         // ---- 状态判定 ----
         let mut status = crate::history::classify_outcome(outcome.as_ref(), canceled, &out_text);
@@ -1021,10 +1143,12 @@ impl App {
             .nth(1)
             .map(crate::steps::builtin::parse_health)
             .unwrap_or_default();
+        let probe = crate::steps::builtin::parse_probe(out);
         let (dok, pok) = (health.direct_ok, health.proxy_ok);
         if let Some(m) = self.state.machine_mut(machine_id) {
             m.distro = Some(info);
             m.health = Some(health);
+            m.probe = Some(probe);
         }
         self.mark_dirty();
         if !dok && !pok {
@@ -1039,8 +1163,8 @@ impl App {
                 machine_id,
                 &format!(
                     "[ok] 巡检通过：直连:{} 代理:{}\n",
-                    if dok { "✓" } else { "✗" },
-                    if pok { "✓" } else { "✗" }
+                    if dok { "√" } else { "×" },
+                    if pok { "√" } else { "×" }
                 ),
             );
         }
@@ -1065,12 +1189,14 @@ impl App {
             .nth(1)
             .map(crate::steps::builtin::parse_health)
             .unwrap_or_default();
+        let probe = crate::steps::builtin::parse_probe(out);
 
         let reg = self.registry.clone();
         let mut summary = String::new();
         if let Some(m) = self.state.machine_mut(machine_id) {
             m.distro = Some(info.clone());
             m.health = Some(health.clone());
+            m.probe = Some(probe.clone());
             if let Some(need) = health.proxy_needed() {
                 if need {
                     m.enabled_steps.insert("proxy".into());
@@ -1081,12 +1207,27 @@ impl App {
             for sid in m.enabled_steps.clone() {
                 crate::steps::ensure_params(m, &sid, &reg);
             }
+            // 现状预填：静态 IP 参数为空时，用探测到的网卡/IP/网关补默认值
+            if let Some(entry) = m.params.get_mut("static-ip") {
+                let mut fill = |key: &str, val: &str| {
+                    if let Some(v) = entry.get(key) {
+                        if v.trim().is_empty() && !val.is_empty() {
+                            entry.insert(key.to_string(), val.to_string());
+                        }
+                    }
+                };
+                fill("iface", &probe.primary_iface);
+                fill("ip", &probe.primary_ip);
+                fill("gateway", &probe.primary_gateway);
+            }
             summary = format!(
-                "{} · {}；直连:{} 代理:{}",
+                "{} · {}；直连:{} 代理:{}；{}；{}",
                 info.pretty,
                 info.arch,
-                if health.direct_ok { "✓" } else { "✗" },
-                if health.proxy_ok { "✓" } else { "✗" }
+                if health.direct_ok { "√" } else { "×" },
+                if health.proxy_ok { "√" } else { "×" },
+                probe.mirror_summary(),
+                probe.docker_summary()
             );
         }
         self.mark_dirty();
@@ -1162,6 +1303,9 @@ impl App {
     }
     fn draw_central(&mut self, root: &mut egui::Ui) {
         ui::draw_central(self, root);
+    }
+    fn draw_status_bar(&mut self, root: &mut egui::Ui) {
+        ui::draw_status_bar(self, root);
     }
     fn draw_logs_panel(&mut self, root: &mut egui::Ui) {
         ui::logs::bottom_panel(self, root);

@@ -249,6 +249,19 @@ impl SshBackend for RealSsh {
                         channel.data(&s.as_bytes()[..]).await?;
                     }
                 }
+                // 取消标记轮询：远端无输出时 select 会长期停在通道等待/超时分支，
+                // 没有这个短轮询，点"停止"要等到总超时才生效
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    if req
+                        .cancel
+                        .as_ref()
+                        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(false)
+                    {
+                        let _ = channel.close().await;
+                        break ExecOutcome { exit_code: Some(130), timed_out: false, watchdog_fired: false };
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     let _ = channel.close().await;
                     break ExecOutcome { exit_code: exit_code.or(None), timed_out: true, watchdog_fired: false };

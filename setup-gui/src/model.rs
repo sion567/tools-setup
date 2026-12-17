@@ -66,6 +66,104 @@ pub struct HealthReport {
     pub checked_at: String,
 }
 
+/// 单网卡 IPv4 信息（探测采集）
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct NicInfo {
+    pub iface: String,
+    pub ipv4: String,
+    pub state: String,
+}
+
+/// 探测现状报告：网卡/IP、软件源、Docker（探测步骤采集，随机器持久化）
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ProbeReport {
+    /// 有 IPv4 地址的网卡列表
+    pub nics: Vec<NicInfo>,
+    /// 默认路由网卡 / 网关 / 本机源 IP（来自 `ip route get 1.1.1.1`）
+    pub primary_iface: String,
+    pub primary_gateway: String,
+    pub primary_ip: String,
+    /// 源判断：domestic（已国内）/ official（官方未换）/ unknown
+    pub mirror_kind: String,
+    /// 国内源供应商名（如 阿里云 / 清华 TUNA）；非国内为空
+    pub mirror_provider: String,
+    /// 采集到的源 URL 域名（前几个）
+    pub mirror_hosts: Vec<String>,
+    /// Docker 客户端版本串（如 "Docker version 27.5.1"）；空 = 未安装/不可用
+    pub docker_version: String,
+    /// /etc/docker/daemon.json 的 registry-mirrors
+    pub docker_mirrors: Vec<String>,
+    /// KVM：qemu 已安装
+    pub kvm_installed: bool,
+    /// KVM：/dev/kvm 存在（虚拟化模块已加载）
+    pub kvm_dev: bool,
+    /// libvirtd 状态：active / inactive / unknown
+    pub libvirtd: String,
+    /// 已定义的虚拟机数（virsh list --all）；None = 未能查询（无权限/未装 libvirt）
+    pub vm_count: Option<u32>,
+    pub checked_at: String,
+}
+
+impl ProbeReport {
+    pub fn mirror_is_domestic(&self) -> bool {
+        self.mirror_kind == "domestic"
+    }
+
+    /// 摘要："源: 官方(未换)" / "源: 已国内(阿里云)" / "源: <域名>"
+    pub fn mirror_summary(&self) -> String {
+        match self.mirror_kind.as_str() {
+            "domestic" => format!("源: 已国内({})", self.mirror_provider),
+            "official" => "源: 官方(未换)".into(),
+            _ => {
+                if let Some(h) = self.mirror_hosts.first() {
+                    format!("源: {h}")
+                } else {
+                    "源: 未识别".into()
+                }
+            }
+        }
+    }
+
+    /// 摘要："Docker: 未安装" / "Docker 27.5.1 · 加速器: 已配/未配"
+    pub fn docker_summary(&self) -> String {
+        if self.docker_version.is_empty() {
+            return "Docker: 未安装".into();
+        }
+        let ver = self
+            .docker_version
+            .trim_start_matches("Docker version ")
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let acc = if self.docker_mirrors.is_empty() {
+            "加速器: 未配"
+        } else {
+            "加速器: 已配"
+        };
+        if ver.is_empty() {
+            format!("Docker: {}", self.docker_version)
+        } else {
+            format!("Docker {ver} · {acc}")
+        }
+    }
+
+    /// 主网卡摘要："enp2s0 192.168.40.241/24"（默认路由网卡优先）
+    pub fn primary_nic_summary(&self) -> String {
+        if self.primary_iface.is_empty() {
+            return String::new();
+        }
+        let ip = self
+            .nics
+            .iter()
+            .find(|n| n.iface == self.primary_iface)
+            .map(|n| n.ipv4.clone())
+            .unwrap_or_else(|| self.primary_ip.clone());
+        format!("{} {}", self.primary_iface, ip)
+    }
+}
+
 impl HealthReport {
     /// 探测结论 → 代理步骤默认勾选建议
     pub fn proxy_needed(&self) -> Option<bool> {
@@ -117,6 +215,9 @@ pub struct Machine {
     pub template_id: String,
     pub distro: Option<DistroInfo>,
     pub health: Option<HealthReport>,
+    /// 探测现状报告（网卡/源/Docker）；旧 state.json 无此字段 → None
+    #[serde(default)]
+    pub probe: Option<ProbeReport>,
     /// step_id -> 状态
     pub step_states: BTreeMap<String, StepState>,
     /// 参与连跑的步骤集合
@@ -146,6 +247,7 @@ impl Machine {
             template_id: "basic".into(),
             distro: None,
             health: None,
+            probe: None,
             step_states: Default::default(),
             enabled_steps: Default::default(),
             params: Default::default(),

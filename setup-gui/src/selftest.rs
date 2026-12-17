@@ -211,3 +211,113 @@ async fn selftest(host: &str, port: u16, user: &str, pass: &str) -> Result<()> {
 fn _unused() -> Result<()> {
     Err(anyhow!(""))
 }
+
+// ---------- 交互管道无头复现：ConnPool + JobManager::spawn 跑真实探测命令 ----------
+// --cmddump: 打印 默认设置 vs state.json 设置 两版探测命令（长度+内容），排查差异
+pub fn cmddump() -> i32 {
+    let detect = crate::steps::builtin::DETECT_CMD;
+    let mk = |s: &crate::settings::Settings| {
+        format!(
+            "{}; echo ---HEALTH---; {}",
+            detect,
+            crate::steps::builtin::health_cmd(&s.health_url, &s.proxy)
+        )
+    };
+    let a = mk(&crate::settings::Settings::default());
+    let state = crate::model::load_state(&crate::model::state_file_path());
+    let b = mk(&state.settings);
+    println!("default 版 len = {}", a.len());
+    println!("state   版 len = {}", b.len());
+    if a != b {
+        println!("两版不同！");
+        for (i, (ca, cb)) in a.chars().zip(b.chars()).enumerate() {
+            if ca != cb {
+                println!("首个差异 @{i}: default={ca:?} state={cb:?}");
+                break;
+            }
+        }
+    } else {
+        println!("两版相同");
+    }
+    println!("--- state 版全文 ---");
+    println!("{b}");
+    0
+}
+
+
+// 复刻 launch_step + spawn_raw 的完整交互路径（resolve_home 预执行、作业事件流），
+// 用于诊断"GUI 里探测卡死、独立探针却正常"的差异。
+// 用法: linux-setup-gui --probejob <host> <port> <user>   （密码经环境变量 SSH_PROBE_PW）
+pub fn probe_job(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        println!("用法: --probejob <host> <port> <user>（密码经环境变量 SSH_PROBE_PW）");
+        return 2;
+    }
+    let host = args[0].clone();
+    let port: u16 = args[1].parse().unwrap_or(22);
+    let user = args[2].clone();
+    let pass = std::env::var("SSH_PROBE_PW").unwrap_or_default();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    let mut machine = Machine::new("probejob", &host);
+    machine.port = port;
+    machine.username = user;
+    machine.auth = AuthMethod::Password { password: pass };
+    machine.is_root = true;
+
+    let pool = std::sync::Arc::new(crate::ssh::ConnPool::new());
+    pool.sync_machines(&[machine.clone()]);
+    let jobs = crate::jobs::JobManager::new(4, rt.handle().clone());
+
+    let settings = crate::settings::Settings::default();
+    let req = crate::ssh::ExecRequest {
+        command: format!(
+            "{}; echo ---HEALTH---; {}",
+            crate::steps::builtin::DETECT_CMD,
+            crate::steps::builtin::health_cmd(&settings.health_url, &settings.proxy)
+        ),
+        stdin_data: String::new(),
+        pty: false,
+        timeout: Duration::from_secs(3600),
+        no_output_watchdog: Some(Duration::from_secs(180)),
+        cancel: None,
+    };
+
+    let job_id = jobs.spawn(pool, machine, "探测 + 连通性体检".into(), req, vec![]);
+    println!("[probejob] 作业 {job_id} 已启动，收集事件最多 60s …");
+
+    let t0 = std::time::Instant::now();
+    let mut finished = false;
+    while t0.elapsed() < Duration::from_secs(60) {
+        for ev in jobs.drain() {
+            match ev {
+                crate::jobs::JobEvent::Log { text, .. } => print!("{text}"),
+                crate::jobs::JobEvent::Finished { result, .. } => {
+                    println!();
+                    println!(
+                        "[probejob] Finished: {:?}",
+                        result
+                            .as_ref()
+                            .map(|o| (o.exit_code, o.timed_out, o.watchdog_fired))
+                    );
+                    finished = true;
+                }
+                other => println!("\n[probejob] 事件: {other:?}"),
+            }
+        }
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    if !finished {
+        println!("\n[probejob] 60s 内无 Finished —— 已复现 GUI 卡死现象！");
+        return 1;
+    }
+    println!("[probejob] PASS");
+    0
+}

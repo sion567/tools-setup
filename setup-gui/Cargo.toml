@@ -3,6 +3,10 @@ name = "linux-setup-gui"
 version = "0.1.0"
 edition = "2024"
 
+[build-dependencies]
+# Windows exe 图标资源嵌入（assets/app.ico → 资源管理器/任务栏）
+winresource = "0.1"
+
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
@@ -39,5 +43,10 @@ chrono = "0.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# russh 协议日志落盘（诊断连接问题；GUI 启动时初始化到 state 目录 trace.log）
+tracing-subscriber = "0.3"
+tracing = "0.1"
+# 窗口图标（assets/icon_64.png → 标题栏/任务栏）解码用
+image = { version = "0.25", default-features = false, features = ["png"] }
 toml = "1.2.3"
 uuid = { version = "1.29.3", features = ["v4"] }
