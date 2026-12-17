@@ -14,9 +14,13 @@ pub struct KvmState {
     pub machine_sel: String,
     /// machine_id -> 虚拟机清单
     pub inventory: BTreeMap<String, Vec<VmInfo>>,
+    /// machine_id -> 清单最近一次拉取时间（unix 秒；侧栏树懒刷新用）
+    pub inventory_at: BTreeMap<String, i64>,
     /// machine_id -> 宿主镜像目录存储行（df -h）
     pub storage: BTreeMap<String, String>,
     pub inventory_loading: bool,
+    /// 侧栏机器树里展开的宿主机（machine_id）
+    pub tree_expanded: std::collections::BTreeSet<String>,
     /// 串行控制台会话（同一时间一个）
     pub console: Option<ConsoleSession>,
     /// 克隆对话框（machine_id, 源 VM, 目标名草稿）
@@ -167,7 +171,7 @@ pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
 }
 
 /// 给某步骤的参数表写入一个值
-fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key: &str, value: &str) {
+pub(crate) fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key: &str, value: &str) {
     if let Some(m) = app.state.machine_mut(machine_id) {
         m.params
             .entry(step_id.to_string())

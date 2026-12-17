@@ -1039,6 +1039,7 @@ impl App {
             let vms = crate::ui::kvm::parse_inventory(&out_text);
             let n = vms.len();
             self.kvm.inventory.insert(mid.clone(), vms);
+            self.kvm.inventory_at.insert(mid.clone(), crate::util::now_unix_secs());
             self.kvm.storage.insert(mid.clone(), crate::ui::kvm::parse_storage(&out_text));
             self.toast(format!("虚拟机清单已更新（{n} 台）"));
             self.push_log(&mid, &format!("[ok] 虚拟机清单：{n} 台\n"));

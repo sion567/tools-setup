@@ -117,7 +117,35 @@ fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
         crate::model::Role::Worker => " [W]",
         crate::model::Role::Standalone => "",
     };
+    // KVM 宿主机候选：探测到已装 KVM，或已有清单缓存
+    let kvm_host = m.probe.as_ref().map(|p| p.kvm_installed).unwrap_or(false)
+        || app.kvm.inventory.contains_key(&m.id);
+    let expanded = app.kvm.tree_expanded.contains(&m.id);
     ui.horizontal(|ui| {
+        if kvm_host {
+            let arrow = if expanded { "▾" } else { "▸" };
+            if ui
+                .small_button(arrow)
+                .on_hover_text("展开/收起此宿主机的虚拟机")
+                .clicked()
+            {
+                if expanded {
+                    app.kvm.tree_expanded.remove(&m.id);
+                } else {
+                    app.kvm.tree_expanded.insert(m.id.clone());
+                    // 懒刷新：无清单或超过 60 秒
+                    let stale = app
+                        .kvm
+                        .inventory_at
+                        .get(&m.id)
+                        .map(|t| crate::util::now_unix_secs() - t > 60)
+                        .unwrap_or(true);
+                    if stale && !app.kvm.inventory_loading {
+                        crate::ui::kvm::refresh_inventory(app, &m.id);
+                    }
+                }
+            }
+        }
         let _label = format!("{}{}", m.name, role_tag);
         let jump_txt = m
             .jump_via
@@ -165,6 +193,71 @@ fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
                 yes_label: "删除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(m.id.clone()),
             });
+        }
+    });
+
+    // ---- 虚拟机子节点（展开的 KVM 宿主机）----
+    if kvm_host && expanded {
+        let loading = app.kvm.inventory_loading;
+        let vms = app.kvm.inventory.get(&m.id).cloned().unwrap_or_default();
+        let fetched = app.kvm.inventory_at.contains_key(&m.id);
+        if loading && !fetched {
+            ui.label(egui::RichText::new("      拉取虚拟机清单…").weak().small());
+        }
+        for vm in &vms {
+            vm_child_row(app, ui, m, vm);
+        }
+        if fetched && vms.is_empty() {
+            ui.label(
+                egui::RichText::new("      （没有已定义的虚拟机）").weak().small(),
+            );
+        }
+    }
+}
+
+/// 侧栏树里的虚拟机子节点：状态点 + 名称（点击跳 KVM 页）+ 快捷操作
+fn vm_child_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    host: &crate::model::Machine,
+    vm: &crate::ui::kvm::VmInfo,
+) {
+    let running = vm.state == "running";
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.label(
+            egui::RichText::new("●").small().color(if running {
+                egui::Color32::from_rgb(70, 180, 100)
+            } else {
+                egui::Color32::GRAY
+            }),
+        );
+        if ui
+            .selectable_label(false, vm.name.as_str())
+            .on_hover_text(format!(
+                "{} · {} {}（点击打开 KVM 管理页：快照/克隆/删除等完整操作）",
+                vm.state,
+                vm.name,
+                if vm.ip.is_empty() { "无 IP".into() } else { vm.ip.clone() }
+            ))
+            .clicked()
+        {
+            app.tab = crate::app::Tab::Kvm;
+            app.kvm.machine_sel = host.id.clone();
+        }
+        if !vm.ip.is_empty() {
+            ui.label(egui::RichText::new(vm.ip.as_str()).weak().small());
+        }
+        if running && ui.small_button("控制台").clicked() {
+            crate::ui::kvm::open_console(app, &host.id, &vm.name);
+        }
+        if running && ui.small_button("停止").clicked() {
+            crate::ui::kvm::set_step_param(app, &host.id, "kvm-stop", "name", &vm.name);
+            app.launch_step(&host.id, "kvm-stop");
+        }
+        if !running && ui.small_button("启动").clicked() {
+            crate::ui::kvm::set_step_param(app, &host.id, "kvm-start", "name", &vm.name);
+            app.launch_step(&host.id, "kvm-start");
         }
     });
 }
