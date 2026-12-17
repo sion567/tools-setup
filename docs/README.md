@@ -53,7 +53,9 @@ Mesa DLL 即解决。当前 `target/release/` 已附带部署。
 - **探测 + 连通性体检**：发行版/架构识别；直连与代理出网测试 → 自动给代理步骤"建议跳过/建议执行"
 - **单机向导**：静态IP → 代理 → 换源 → Docker → K8s → containerd → init → CNI → join → status/reset；
   每步三态（勾选/单独执行/跳过），支持"连跑勾选步骤（失败即停）"
-- **模板**：普通机器 / K8s 节点 / KVM 宿主机，加机器时套用
+- **模板（仅新建预设）**：普通机器 / K8s 节点，只在添加机器时作为初始勾选套用；
+  之后步骤勾选在向导里自由增减（向导里切预设为追加式，不清除已有勾选）。
+  KVM 用途不设预设：KVM 管理页按"已探测为 Ubuntu"列出宿主机，独立操作
 - **分组批量**：勾选成员并行执行各自勾选的步骤；Join 编排（控制面抓 join 命令 → 一键下发 worker）；
   执行结果矩阵（机器×步骤着色，失败格子点击跳日志）
 - **KVM 页**：check/install/bridge/create（自动捕获随机密码）/list/start/stop/destroy/autostart/unbridge/uninstall；

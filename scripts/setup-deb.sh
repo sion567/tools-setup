@@ -27,7 +27,7 @@
 set -Eeuo pipefail
 
 VERSION="1.0"
-K8S_SERIES_DEFAULT="1.34"
+K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"

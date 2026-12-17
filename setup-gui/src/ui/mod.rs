@@ -50,6 +50,132 @@ pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
     });
 }
 
+/// 底部状态栏：当前选中机器的探测现状（网卡/源/Docker/KVM），slim 常驻条
+pub(crate) fn draw_status_bar(app: &mut App, root: &mut egui::Ui) {
+    let ok = egui::Color32::from_rgb(70, 180, 100);
+    let warn = egui::Color32::from_rgb(230, 170, 60);
+    let neutral = egui::Color32::from_rgb(165, 165, 175);
+    egui::Panel::bottom("status_bar")
+        .exact_size(28.0)
+        .resizable(false)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                let Some(mid) = app.selected.clone() else {
+                    ui.label(egui::RichText::new("未选择机器").weak().small());
+                    return;
+                };
+                let Some(m) = app.state.machine(&mid) else { return };
+                let Some(p) = &m.probe else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}：未探测——执行「探测 + 连通性体检」后，此处显示 网卡 / 软件源 / Docker / KVM 现状",
+                            m.name
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                    return;
+                };
+                ui.label(egui::RichText::new(format!(" {}", m.name)).strong().small());
+                ui.separator();
+                let item = |ui: &mut egui::Ui, text: String, color: egui::Color32, tip: String| {
+                    ui.label(egui::RichText::new(text).small().color(color))
+                        .on_hover_text(tip);
+                };
+                // 网卡
+                let nic = p.primary_nic_summary();
+                if nic.is_empty() {
+                    item(ui, "网卡: 未识别".into(), neutral, "未采集到网卡 IPv4 地址".into());
+                } else {
+                    let all: Vec<String> = p
+                        .nics
+                        .iter()
+                        .map(|n| format!("{} {}", n.iface, n.ipv4))
+                        .collect();
+                    item(
+                        ui,
+                        format!("网卡 {nic}"),
+                        neutral,
+                        format!(
+                            "默认路由网卡: {}; 全部网卡: {}",
+                            p.primary_iface,
+                            all.join("，")
+                        ),
+                    );
+                }
+                ui.separator();
+                // 软件源
+                let mirror_tip = if p.mirror_hosts.is_empty() {
+                    "未采集到软件源配置（apt/yum 源文件为空或缺失）".to_string()
+                } else {
+                    format!("采集到的源域名: {}", p.mirror_hosts.join("，"))
+                };
+                let mirror_color = match p.mirror_kind.as_str() {
+                    "domestic" => ok,
+                    "official" => warn,
+                    _ => neutral,
+                };
+                item(ui, p.mirror_summary(), mirror_color, mirror_tip);
+                ui.separator();
+                // Docker
+                let docker_good = !p.docker_version.is_empty();
+                let mut docker_tip = if docker_good {
+                    p.docker_version.clone()
+                } else {
+                    "未检测到 docker 命令（未安装或不在 PATH）".to_string()
+                };
+                if !p.docker_mirrors.is_empty() {
+                    docker_tip.push_str(&format!("；加速器: {}", p.docker_mirrors.join("，")));
+                } else if docker_good {
+                    docker_tip.push_str("；daemon.json 未配置 registry-mirrors");
+                }
+                item(ui, p.docker_summary(), if docker_good { ok } else { warn }, docker_tip);
+                ui.separator();
+                // KVM
+                let kvm_good = p.kvm_installed && (p.libvirtd == "active" || p.libvirtd.is_empty());
+                let mut kvm_text = if p.kvm_installed {
+                    "KVM 已装".to_string()
+                } else {
+                    "KVM 未安装".to_string()
+                };
+                if !p.libvirtd.is_empty() && p.libvirtd != "active" {
+                    kvm_text.push_str(&format!(" · libvirtd {}", p.libvirtd));
+                }
+                if let Some(n) = p.vm_count {
+                    kvm_text.push_str(&format!(" · {n} 台 VM"));
+                }
+                let kvm_tip = format!(
+                    "{}。点击直达「KVM 管理」页（宿主机自动选此机）",
+                    if p.kvm_installed {
+                        format!(
+                            "qemu 已安装；/dev/kvm: {}；libvirtd: {}",
+                            if p.kvm_dev { "可用" } else { "不存在（BIOS 未开虚拟化或 kvm 模块未加载）" },
+                            if p.libvirtd.is_empty() { "未知" } else { p.libvirtd.as_str() }
+                        )
+                    } else {
+                        "未检测到 qemu。需要虚拟机：在该页执行「硬件检查 / 安装 KVM」".to_string()
+                    }
+                );
+                let kvm_resp = ui
+                    .label(egui::RichText::new(kvm_text).small().color(if kvm_good { ok } else { warn }))
+                    .on_hover_text(kvm_tip);
+                if kvm_resp.clicked() {
+                    app.tab = crate::app::Tab::Kvm;
+                    app.kvm.machine_sel = mid.clone();
+                }
+                if kvm_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                // 右侧：探测时间
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("探测于 {} ", p.checked_at)).weak().small(),
+                    );
+                });
+            });
+        });
+}
+
 pub(crate) fn draw_central(app: &mut App, root: &mut egui::Ui) {
     egui::CentralPanel::default().show(root, |ui| match app.tab {
         Tab::Wizard => wizard::render(app, ui),
@@ -156,21 +282,36 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                     });
                     ui.end_row();
 
-                    ui.label("用途模板");
-                    ui.horizontal(|ui| {
-                        for (id, label, _) in crate::steps::builtin::templates() {
-                            ui.radio_value(&mut e.template_id, id.to_string(), label);
-                        }
-                    });
-                    ui.end_row();
+                    // 用途模板：仅新建机器时选择初始预设；编辑已有机器不改勾选
+                    if e.id.is_none() {
+                        ui.label("用途模板");
+                        ui.horizontal(|ui| {
+                            for (id, label, _) in crate::steps::builtin::templates() {
+                                ui.radio_value(&mut e.template_id, id.to_string(), label);
+                            }
+                        });
+                        ui.end_row();
+                    }
 
-                    ui.label("K8s 角色");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut e.role, crate::model::Role::ControlPlane, "控制面");
-                        ui.radio_value(&mut e.role, crate::model::Role::Worker, "Worker");
-                        ui.radio_value(&mut e.role, crate::model::Role::Standalone, "独立");
-                    });
-                    ui.end_row();
+                    // K8s 角色：只影响 K8s 步骤的显示与 join 编排；新建普通机器时无需关心
+                    if e.id.is_some() || e.template_id == "k8s" {
+                        ui.label("K8s 角色");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut e.role, crate::model::Role::ControlPlane, "控制面");
+                                ui.radio_value(&mut e.role, crate::model::Role::Worker, "Worker");
+                                ui.radio_value(&mut e.role, crate::model::Role::Standalone, "独立");
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "只影响 K8s 步骤的显示与 join 编排；不装 K8s 保持「独立」即可，以后在编辑或批量页随时可改，不影响已勾选的步骤",
+                                )
+                                .weak()
+                                .small(),
+                            );
+                        });
+                        ui.end_row();
+                    }
 
                     ui.label("所属组");
                     ui.horizontal(|ui| {
@@ -248,14 +389,53 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
         return; // 直接丢弃
     }
     if save {
-        apply_machine_edit(app, &e);
+        if let Err(msg) = apply_machine_edit(app, &mut e) {
+            app.toast(msg);
+            app.machine_edit = Some(e); // 校验失败：窗口保持打开，保留已输入内容
+        }
     } else {
         app.machine_edit = Some(e);
     }
 }
 
-fn apply_machine_edit(app: &mut App, e: &MachineEdit) {
-    let port: u16 = e.port.parse().unwrap_or(22);
+/// 校验并应用机器表单；失败返回提示，窗口不关闭
+fn apply_machine_edit(app: &mut App, e: &mut MachineEdit) -> Result<(), String> {
+    e.host = e.host.trim().to_string();
+    e.username = e.username.trim().to_string();
+    if e.host.is_empty() {
+        return Err("主机地址不能为空（IP 或域名）".into());
+    }
+    if e.name.trim().is_empty() {
+        e.name = e.host.clone(); // 名称缺省用主机地址
+    }
+    if e.username.is_empty() {
+        e.username = "root".into();
+    }
+    let port: u16 = e
+        .port
+        .trim()
+        .parse()
+        .map_err(|_| format!("端口不是有效数字: {}", e.port.trim()))?;
+    if port == 0 {
+        return Err("端口不能为 0".into());
+    }
+    match e.auth_kind {
+        0 => {
+            if e.password.is_empty() {
+                return Err("密码为空：请输入密码，或改用私钥认证".into());
+            }
+        }
+        _ => {
+            if e.key_path.trim().is_empty() {
+                return Err("私钥文件路径为空：请选择私钥文件，或改用密码认证".into());
+            }
+        }
+    }
+    apply_machine_edit_inner(app, e, port);
+    Ok(())
+}
+
+fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
     let auth = if e.auth_kind == 0 {
         crate::model::AuthMethod::Password { password: e.password.clone() }
     } else {
@@ -272,11 +452,7 @@ fn apply_machine_edit(app: &mut App, e: &MachineEdit) {
 
     match &e.id {
         Some(id) => {
-            let template_changed = app
-                .state
-                .machine(id)
-                .map(|m| m.template_id != e.template_id)
-                .unwrap_or(false);
+            // 模板只在新建时生效；编辑已有机器不改动 template_id 与勾选
             if let Some(m) = app.state.machine_mut(id) {
                 m.name = e.name.clone();
                 m.host = e.host.clone();
@@ -289,12 +465,6 @@ fn apply_machine_edit(app: &mut App, e: &MachineEdit) {
                 m.jump_via = if e.jump_via.is_empty() { None } else { Some(e.jump_via.clone()) };
                 m.remember_password = e.remember_password;
                 m.notes = e.notes.clone();
-            }
-            if template_changed {
-                let reg = app.registry.clone();
-                if let Some(m) = app.state.machine_mut(id) {
-                    crate::steps::apply_template(m, &reg, &e.template_id);
-                }
             }
             let mid = id.clone();
             let pool = app.pool.clone();
@@ -432,10 +602,10 @@ fn netplan_dialog(app: &mut App, ctx: &egui::Context) {
             );
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(egui::RichText::new("✓ 接受新配置（发送回车）").strong()).clicked() {
+                if ui.button(egui::RichText::new("√ 接受新配置（发送回车）").strong()).clicked() {
                     accept = true;
                 }
-                if ui.button(egui::RichText::new("↩ 立即回滚（发送 Ctrl+C）")).clicked() {
+                if ui.button(egui::RichText::new("← 立即回滚（发送 Ctrl+C）")).clicked() {
                     rollback = true;
                 }
             });
@@ -523,15 +693,26 @@ pub(crate) fn draw_toasts(app: &mut App, ctx: &egui::Context) {
     let msgs: Vec<String> = app.toasts.iter().map(|(_, m)| m.clone()).collect();
     #[allow(deprecated)] // Area::new 需要 Id；固定锚点区域用稳定 id 更合适
     let toast_area_id = egui::Id::new("toasts");
+    // 锚在日志面板上沿的右下角（底部提示不遮挡顶部工具栏/机器头）；
+    // 面板位置未知时退回屏幕右下角
+    let bottom_y = app
+        .log_panel_rect
+        .map(|r| r.top() - 8.0 - r.bottom())
+        .unwrap_or(-12.0);
     egui::Area::new(toast_area_id)
-        .anchor(egui::Align2::RIGHT_TOP, [-12.0, 40.0])
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, bottom_y])
         .show(ctx, |ui| {
             for m in msgs.iter().rev() {
-                ui.label(
-                    egui::RichText::new(m)
-                        .size(13.5)
-                        .background_color(egui::Color32::from_rgba_unmultiplied(40, 44, 52, 235))
-                        .color(egui::Color32::from_rgb(235, 235, 240)),
+                // 锚定 Area 的可用宽度极小，label 默认按可用宽度换行会一字一行；
+                // 必须禁止换行，让 Area 按文本自然宽度向左展开
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(m)
+                            .size(13.5)
+                            .background_color(egui::Color32::from_rgba_unmultiplied(40, 44, 52, 235))
+                            .color(egui::Color32::from_rgb(235, 235, 240)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
                 ui.add_space(2.0);
             }

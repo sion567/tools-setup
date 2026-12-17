@@ -45,6 +45,29 @@ pub fn apply_template(machine: &mut Machine, reg: &[StepDef], template_id: &str)
     }
 }
 
+/// 追加式应用预设：把预设步骤并集进勾选集合并补参数默认值；不清除已有勾选。
+/// （覆盖式 apply_template 仅保留给新建机器用；已有机器切预设一律走这里）
+pub fn apply_template_additive(machine: &mut Machine, reg: &[StepDef], template_id: &str) {
+    machine.template_id = template_id.into();
+    if let Some((_, _, steps)) = builtin::templates()
+        .into_iter()
+        .find(|(id, _, _)| *id == template_id)
+    {
+        for s in steps {
+            machine.enabled_steps.insert(s.to_string());
+        }
+    }
+    for step in reg {
+        if !machine.enabled_steps.contains(&step.id) {
+            continue;
+        }
+        let entry = machine.params.entry(step.id.clone()).or_default();
+        for p in &step.params {
+            entry.entry(p.key.clone()).or_insert_with(|| p.default_value());
+        }
+    }
+}
+
 /// 参数默认值填充（未启用过该步骤时首次启用调用）
 pub fn ensure_params(machine: &mut Machine, step_id: &str, reg: &[StepDef]) {
     if let Some(step) = find_step(reg, step_id) {

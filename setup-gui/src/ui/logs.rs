@@ -9,6 +9,8 @@ pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
         .default_size(230.0)
         .min_size(70.0)
         .show(root, |ui| {
+            // 记录面板矩形：toast 锚在其上沿（见 ui::draw_toasts）
+            app.log_panel_rect = Some(ui.max_rect());
             // tab 行
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("日志").strong());

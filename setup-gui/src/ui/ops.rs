@@ -601,7 +601,7 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 run_enabled && batch_n > 0,
-                egui::Button::new(egui::RichText::new(format!("▶ 并行执行 ({batch_n})")).strong()),
+                egui::Button::new(egui::RichText::new(format!("并行执行 ({batch_n})")).strong()),
             )
             .clicked()
         {
@@ -975,7 +975,7 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
 
     if !data.containers.is_empty() {
         ui.heading(format!("容器（{}）", data.containers.len()));
-        egui::ScrollArea::vertical().id_salt("docker_ctrs").max_height(260.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("docker_ctrs").max_height(320.0).show(ui, |ui| {
             egui::Grid::new(("docker_ctrs", mid.as_str())).num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
                 for h in ["名称", "状态", "详情", "镜像", "", ""] {
                     ui.label(egui::RichText::new(h).weak());
@@ -1017,7 +1017,7 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
 
     if !data.images.is_empty() {
         ui.heading(format!("镜像（{}）", data.images.len()));
-        egui::ScrollArea::vertical().id_salt("docker_imgs").max_height(200.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("docker_imgs").max_height(420.0).show(ui, |ui| {
             egui::Grid::new(("docker_imgs", mid.as_str())).num_columns(3).spacing([14.0, 3.0]).show(ui, |ui| {
                 for h in ["仓库:标签", "大小", "创建时间"] {
                     ui.label(egui::RichText::new(h).weak());

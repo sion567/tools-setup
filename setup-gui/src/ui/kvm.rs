@@ -42,8 +42,11 @@ pub struct ConsoleSession {
     pub machine_name: String,
     pub vm: String,
     pub job_id: u64,
-    pub buf: crate::app::LogBuffer,
+    /// 连续终端缓冲（保留 ANSI，渲染端解释颜色）
+    pub term: crate::app::TermBuf,
     pub input: String,
+    /// 登录密码输入掩码（串口登录输密码时打开，避免明文留在输入框）
+    pub pwd_mode: bool,
 }
 
 pub struct CloneDialog {
@@ -156,8 +159,9 @@ pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
         machine_name,
         vm: vm.to_string(),
         job_id,
-        buf: Default::default(),
+        term: crate::app::TermBuf::with_cap(512 * 1024),
         input: String::new(),
+        pwd_mode: false,
     });
     app.toast(format!("控制台已连接 {vm}（Ctrl+] 或断开按钮退出）"));
 }
@@ -421,13 +425,134 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
 
 // ---------- 控制台窗口 ----------
 
+/// ANSI SGR 颜色（One Dark 观感的终端配色，参考 MobaXterm 深色主题）
+fn ansi_color(code: u8, bold: bool) -> egui::Color32 {
+    let normal = [
+        egui::Color32::from_rgb(40, 44, 52),   // 0 black
+        egui::Color32::from_rgb(224, 108, 117),// 1 red
+        egui::Color32::from_rgb(152, 195, 121),// 2 green
+        egui::Color32::from_rgb(229, 192, 123),// 3 yellow
+        egui::Color32::from_rgb(97, 175, 239), // 4 blue
+        egui::Color32::from_rgb(198, 120, 221),// 5 magenta
+        egui::Color32::from_rgb(86, 182, 194), // 6 cyan
+        egui::Color32::from_rgb(171, 178, 191),// 7 white
+    ];
+    let bright = [
+        egui::Color32::from_rgb(92, 99, 112),
+        egui::Color32::from_rgb(240, 113, 120),
+        egui::Color32::from_rgb(174, 214, 166),
+        egui::Color32::from_rgb(240, 205, 150),
+        egui::Color32::from_rgb(130, 190, 250),
+        egui::Color32::from_rgb(214, 148, 236),
+        egui::Color32::from_rgb(120, 200, 210),
+        egui::Color32::from_rgb(220, 223, 228),
+    ];
+    match code {
+        30..=37 => {
+            let c = normal[(code - 30) as usize];
+            if bold { bright[(code - 30) as usize] } else { c }
+        }
+        90..=97 => bright[(code - 90) as usize],
+        _ => {
+            if bold {
+                egui::Color32::from_rgb(240, 242, 246)
+            } else {
+                egui::Color32::from_rgb(220, 223, 228)
+            }
+        }
+    }
+}
+
+/// 把含 ANSI 转义的终端文本解析成 egui LayoutJob（SGR 颜色 + 粗体；其余 CSI 序列丢弃）
+fn terminal_job(text: &str, wrap_width: f32) -> egui::text::LayoutJob {
+    let default_fg = egui::Color32::from_rgb(220, 223, 228);
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width.max(200.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut run = String::new();
+    let mut fg = default_fg;
+    let mut bold = false;
+    let mut chars = text.chars().peekable();
+    let flush = |run: &mut String, fg: &mut egui::Color32, job: &mut egui::text::LayoutJob| {
+        if !run.is_empty() {
+            job.append(
+                run,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::monospace(12.5),
+                    color: *fg,
+                    ..Default::default()
+                },
+            );
+            run.clear();
+        }
+        let _ = fg;
+    };
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            // 读到 CSI 终止字节（@-~）
+            let mut seq = String::new();
+            let mut final_byte = 'm';
+            while let Some(c) = chars.next() {
+                final_byte = c;
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+                seq.push(c);
+            }
+            flush(&mut run, &mut fg, &mut job);
+            if final_byte == 'm' {
+                // SGR
+                for p in seq.split([';', ':']).filter(|s| !s.is_empty()) {
+                    match p.parse::<u8>() {
+                        Ok(0) => {
+                            fg = default_fg;
+                            bold = false;
+                        }
+                        Ok(1) => bold = true,
+                        Ok(2) => bold = false, // dim：简化当普通
+                        Ok(n @ 30..=37) => fg = ansi_color(n, bold),
+                        Ok(n @ 90..=97) => fg = ansi_color(n, false),
+                        Ok(39) => fg = default_fg,
+                        _ => {} // 背景色/光标类忽略
+                    }
+                }
+            }
+            continue;
+        }
+        if run.is_empty() || run.chars().count() < 8192 {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut fg, &mut job);
+            run.push(ch);
+        }
+    }
+    flush(&mut run, &mut fg, &mut job);
+    job
+}
+
 pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
     let Some(c) = app.kvm.console.as_ref() else { return };
     let job_id = c.job_id;
     let vm = c.vm.clone();
     let mname = c.machine_name.clone();
     let mut input = c.input.clone();
-    let lines: Vec<_> = c.buf.lines.iter().cloned().collect();
+    let mut pwd_mode = c.pwd_mode;
+    // 只渲染尾部（性能）；从行边界截断避免半行
+    let mut term_text = if c.term.data.len() > 64 * 1024 {
+        let tail = &c.term.data[c.term.data.len() - 64 * 1024..];
+        let cut = tail.find('\n').map(|p| p + 1).unwrap_or(0);
+        &tail[cut..]
+    } else {
+        c.term.data.as_str()
+    };
+    // 去掉末尾 \r 残留，避免布局抖动
+    term_text = term_text.trim_end_matches(['\r', '\n']);
 
     let mut open = true;
     let mut send = false;
@@ -444,39 +569,46 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
                     .small(),
             );
             ui.separator();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .max_height(300.0)
+            let term_bg = egui::Color32::from_rgb(22, 24, 29);
+            egui::Frame::new()
+                .fill(term_bg)
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    for (level, text) in &lines {
-                        let color = match level {
-                            crate::util::LogLevel::Error => egui::Color32::from_rgb(240, 110, 110),
-                            crate::util::LogLevel::Ok => egui::Color32::from_rgb(110, 220, 130),
-                            crate::util::LogLevel::Warn => egui::Color32::from_rgb(240, 190, 90),
-                            crate::util::LogLevel::Dim => egui::Color32::from_rgb(140, 145, 155),
-                            _ => egui::Color32::from_rgb(215, 215, 222),
-                        };
-                        let t = text.trim_end_matches('\n');
-                        if t.is_empty() {
-                            ui.add_space(3.0);
-                        } else {
-                            ui.label(egui::RichText::new(t).monospace().color(color).size(12.5));
-                        }
-                    }
+                    let wrap_width = ui.available_width() - 4.0;
+                    let job = terminal_job(term_text, wrap_width);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            ui.set_min_height(300.0);
+                            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                        });
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut input)
-                        .desired_width(560.0)
-                        .hint_text("输入回车发送到串行口…"),
-                );
+                let mut edit = egui::TextEdit::singleline(&mut input)
+                    .desired_width(520.0)
+                    .hint_text("输入回车发送到串行口…");
+                if pwd_mode {
+                    edit = edit.password(true);
+                }
+                let resp = ui.add(edit);
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     send = true;
                 }
                 if ui.button("发送").clicked() {
                     send = true;
+                }
+                if ui
+                    .toggle_value(&mut pwd_mode, "密码模式")
+                    .on_hover_text("登录/输密码时打开：输入框掩码显示，避免明文留在输入框（串口本身不会回显密码）")
+                    .changed()
+                {
+                    if pwd_mode {
+                        input.clear();
+                    }
                 }
                 if ui.button("发送 Ctrl+]").on_hover_text("virsh console 的标准退出键").clicked() {
                     send_ctrl = true;
@@ -492,10 +624,14 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
         input.clear();
         if let Some(c) = app.kvm.console.as_mut() {
             c.input = input.clone();
+            c.pwd_mode = pwd_mode;
         }
-    } else if input != app.kvm.console.as_ref().map(|c| c.input.clone()).unwrap_or_default() {
+    } else if input != app.kvm.console.as_ref().map(|c| c.input.clone()).unwrap_or_default()
+        || app.kvm.console.as_ref().map(|c| c.pwd_mode) != Some(pwd_mode)
+    {
         if let Some(c) = app.kvm.console.as_mut() {
             c.input = input;
+            c.pwd_mode = pwd_mode;
         }
     }
     if send_ctrl {

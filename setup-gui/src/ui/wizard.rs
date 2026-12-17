@@ -45,7 +45,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(h) = &m.health {
             let tag = if h.direct_ok {
-                "直连 ✓"
+                "直连 √"
             } else if h.proxy_ok {
                 "仅代理可达"
             } else {
@@ -59,12 +59,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new(format!(" {tag} ")).color(egui::Color32::WHITE).background_color(color))
                 .on_hover_text(&h.detail);
         }
+        // 现状报告（网卡/源/Docker/KVM）已迁至底部状态栏
     });
     ui.horizontal(|ui| {
         ui.label(format!("{}@{}:{}", m.username, m.host, m.port)).on_hover_text(&m.notes);
-        // 模板切换（本地值，变化即应用）
+        // 预设可随时切换：只追加勾选（不清除已有勾选/手调参数）
         let mut tpl = m.template_id.clone();
-        egui::ComboBox::from_id_salt(("tpl", machine_id.clone()))
+        let before = tpl.clone();
+        egui::ComboBox::from_id_salt(("preset", machine_id.clone()))
             .selected_text(
                 builtin::templates()
                     .iter()
@@ -76,18 +78,31 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 for (id, label, _) in builtin::templates() {
                     ui.selectable_value(&mut tpl, id.to_string(), label);
                 }
-            });
-        if ui.small_button("重新探测/体检").clicked() {
-            app.launch_step(&machine_id, builtin::NATIVE_DETECT);
-        }
-        if tpl != m.template_id {
+            })
+            .response
+            .on_hover_text(
+                "预设只决定向导里初始勾选哪些步骤；切换时只追加勾选，不清除已有勾选。\n\
+                 注意：KVM 用途无需切换预设——直接在「KVM 管理」页选择此机作为宿主机",
+            );
+        if tpl != before {
             let reg = app.registry.clone();
             if let Some(mm) = app.state.machine_mut(&machine_id) {
-                mm.template_id = tpl.clone();
-                crate::steps::apply_template(mm, &reg, &tpl);
+                crate::steps::apply_template_additive(mm, &reg, &tpl);
             }
             app.mark_dirty();
-            app.toast(format!("已应用模板：{}", tpl));
+            let label = builtin::templates()
+                .iter()
+                .find(|(id, _, _)| *id == tpl)
+                .map(|(_, l, _)| *l)
+                .unwrap_or(tpl.as_str());
+            app.toast(format!("已追加预设勾选：{label}（已有勾选保留）"));
+        }
+        if ui
+            .small_button("重新执行探测")
+            .on_hover_text("重新执行「探测 + 连通性体检」步骤（等价于在下方步骤卡点执行）：刷新发行版徽标与直连/代理建议，过程记入日志")
+            .clicked()
+        {
+            app.launch_step(&machine_id, builtin::NATIVE_DETECT);
         }
     });
     ui.separator();
@@ -213,6 +228,51 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         }
                     }
                 }
+                // 探测驱动的换源建议徽标：已是国内源 → 建议跳过；官方源 → 建议执行
+                if step.id == "mirror" {
+                    if let Some(p) = &m.probe {
+                        if p.mirror_is_domestic() {
+                            ui.label(
+                                egui::RichText::new(format!(" 已是{}源·建议跳过 ", p.mirror_provider))
+                                    .small()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(60, 160, 90)),
+                            )
+                            .on_hover_text(format!("当前源域名: {}", p.mirror_hosts.join("，")));
+                        } else if p.mirror_kind == "official" {
+                            ui.label(
+                                egui::RichText::new(" 当前为官方源·建议执行 ")
+                                    .small()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(210, 140, 40)),
+                            )
+                            .on_hover_text(format!("当前源域名: {}", p.mirror_hosts.join("，")));
+                        }
+                    }
+                }
+                // Docker 已安装时给安装步骤提示
+                if step.id == "docker" {
+                    if let Some(p) = &m.probe {
+                        if !p.docker_version.is_empty() {
+                            let acc = if p.docker_mirrors.is_empty() {
+                                "未配加速器"
+                            } else {
+                                "已配加速器"
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(" 已安装·{acc} "))
+                                    .small()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(60, 160, 90)),
+                            )
+                            .on_hover_text(format!(
+                                "{}；daemon.json 加速器: {}",
+                                p.docker_version,
+                                if p.docker_mirrors.is_empty() { "无".to_string() } else { p.docker_mirrors.join("，") }
+                            ));
+                        }
+                    }
+                }
                 if let Some(s) = state {
                     if !s.summary.is_empty() {
                         let (txt, color) = match s.status {
@@ -328,7 +388,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                     crate::steps::schema::Danger::Warn => {
                         egui::RichText::new("执行此步骤").color(egui::Color32::from_rgb(230, 170, 60))
                     }
-                    _ => egui::RichText::new("▶ 执行此步骤"),
+                    _ => egui::RichText::new("执行此步骤"),
                 };
                 if ui.button(run_label).clicked() {
                     request_run(app, machine_id, &step.id);

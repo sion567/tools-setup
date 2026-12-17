@@ -14,10 +14,21 @@ pub const NATIVE_JOIN_WORKER: &str = "join-worker";
 
 // ---------- 探测 / 体检命令 ----------
 
-/// 发行版 + 架构 + 会话网卡探测
+/// 发行版 + 架构 + 会话网卡探测，附带现状采集：网卡 IP / 软件源 / Docker。
+/// 全部只读命令，无需 root；目标机缺命令/文件时输出为空，解析端容错。
 pub const DETECT_CMD: &str = concat!(
     "cat /etc/os-release 2>/dev/null; echo ---ARCH---; uname -m; ",
-    "echo ---ROUTE---; ip -4 route get 1.1.1.1 2>/dev/null | head -1"
+    "echo ---ROUTE---; ip -4 route get 1.1.1.1 2>/dev/null | head -1; ",
+    "echo ---NET---; ip -4 -o addr show 2>/dev/null | head -20; ",
+    "echo ---MIRROR---; ( grep -hE '^(deb|deb-src|URIs:) ' /etc/apt/sources.list ",
+    "/etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null; ",
+    "grep -hE '^(baseurl|mirrorlist|metalink)[[:space:]]*=' /etc/yum.repos.d/*.repo 2>/dev/null ) | head -20; ",
+    "echo ---DOCKER---; docker -v 2>/dev/null; ",
+    "cat /etc/docker/daemon.json 2>/dev/null; ",
+    "echo ---KVM---; command -v qemu-system-x86_64 >/dev/null 2>&1 && echo HAS_QEMU; ",
+    "[ -e /dev/kvm ] && echo HAS_DEVKVM; ",
+    "systemctl is-active libvirtd 2>/dev/null; ",
+    "virsh -c qemu:///system list --all 2>/dev/null | grep -c '^ *[0-9]' || true"
 );
 
 /// 连通性体检：直连 + 代理
@@ -77,6 +88,239 @@ pub fn parse_health(output: &str) -> crate::model::HealthReport {
         ),
         checked_at: crate::util::now_string(),
     }
+}
+
+/// 国内软件源 / Docker 加速域名（按后缀匹配）；均为 GBK 安全字面量
+const DOMESTIC_SUFFIXES: &[&str] = &[
+    "aliyun.com",
+    "aliyuncs.com",
+    "tuna.tsinghua.edu.cn",
+    "ustc.edu.cn",
+    "huaweicloud.com",
+    "tencent.com",
+    "163.com",
+    "bfsu.edu.cn",
+    "nju.edu.cn",
+    "sjtu.edu.cn",
+    "zju.edu.cn",
+    "pku.edu.cn",
+    "bit.edu.cn",
+    "sysu.edu.cn",
+    "dgut.edu.cn",
+    "daocloud.io",
+    "dockerproxy.com",
+    "mirror.azure.cn",
+    "openeuler.org",
+    "openanolis.cn",
+    "iscas.ac.cn",
+];
+
+/// 官方源域名（未换源特征）
+const OFFICIAL_SUFFIXES: &[&str] = &[
+    "debian.org",
+    "ubuntu.com",
+    "centos.org",
+    "fedoraproject.org",
+    "redhat.com",
+    "opensuse.org",
+    "rocklinux.org",
+    "almalinux.org",
+    "rpmfusion.org",
+];
+
+fn url_host(line: &str) -> Option<String> {
+    let s = line.trim();
+    let pos = s.find("://")?;
+    let rest = &s[pos + 3..];
+    let end = rest.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn classify_host(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if DOMESTIC_SUFFIXES.iter().any(|s| h.ends_with(s)) {
+        "domestic"
+    } else if OFFICIAL_SUFFIXES.iter().any(|s| h.ends_with(s)) {
+        "official"
+    } else {
+        "unknown"
+    }
+}
+
+fn provider_name(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    let table: &[(&str, &str)] = &[
+        ("aliyun", "阿里云"),
+        ("tuna", "清华 TUNA"),
+        ("ustc", "中科大"),
+        ("huaweicloud", "华为云"),
+        ("tencent", "腾讯云"),
+        ("163.com", "网易 163"),
+        ("bfsu", "北外"),
+        ("nju", "南大"),
+        ("sjtu", "交大"),
+        ("zju", "浙大"),
+        ("pku", "北大"),
+        ("bit", "北理工"),
+        ("sysu", "中大"),
+        ("dgut", "东莞理工"),
+        ("daocloud", "DaoCloud"),
+        ("mirror.azure.cn", "Azure 中国"),
+        ("openeuler", "openEuler"),
+        ("openanolis", "龙蜥 Anolis"),
+        ("iscas", "软件所 ISCAS"),
+    ];
+    for (pat, name) in table {
+        if h.contains(pat) {
+            return name;
+        }
+    }
+    "国内源"
+}
+
+/// 解析探测输出里的现状段落（---NET--- / ---MIRROR--- / ---DOCKER--- / ---ROUTE---）
+pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
+    use crate::model::{NicInfo, ProbeReport};
+    let section = |marker: &str| -> String {
+        out.split(marker)
+            .nth(1)
+            .unwrap_or("")
+            .to_string()
+    };
+    let net_raw = section("---NET---");
+    let net_raw = net_raw
+        .split("---MIRROR---")
+        .next()
+        .unwrap_or("")
+        .split("---DOCKER---")
+        .next()
+        .unwrap_or("")
+        .split("---KVM---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let mirror_raw = section("---MIRROR---");
+    let mirror_raw = mirror_raw
+        .split("---DOCKER---")
+        .next()
+        .unwrap_or("")
+        .split("---KVM---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let docker_raw = section("---DOCKER---");
+    let docker_raw = docker_raw
+        .split("---KVM---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let kvm_raw = section("---KVM---");
+    let kvm_raw = kvm_raw.split("---HEALTH---").next().unwrap_or("");
+    let route_line = section("---ROUTE---")
+        .split("---NET---")
+        .next()
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    let mut report = ProbeReport {
+        checked_at: crate::util::now_string(),
+        ..Default::default()
+    };
+
+    // 默认路由：`1.1.1.1 via <网关> dev <网卡> ... src <本机IP>`（键值是相邻的两个 token）
+    let grab = |key: &str| -> String {
+        route_line
+            .split_whitespace()
+            .zip(route_line.split_whitespace().skip(1))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default()
+    };
+    report.primary_gateway = grab("via");
+    report.primary_iface = grab("dev");
+    report.primary_ip = grab("src");
+
+    // 网卡：`2: eth0    inet 192.168.40.241/24 brd ...`
+    for line in net_raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // ip -4 -o addr show: <ifindex>: <iface>  inet <cidr> ...
+        if cols.len() >= 4 && cols[2] == "inet" {
+            report.nics.push(NicInfo {
+                iface: cols[1].trim_end_matches(':').to_string(),
+                ipv4: cols[3].to_string(),
+                state: if line.contains("scope global") {
+                    "global".into()
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+
+    // 软件源：提取每行的 host 并分类
+    let mut hosts: Vec<String> = Vec::new();
+    for line in mirror_raw.lines() {
+        if let Some(h) = url_host(line) {
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+    }
+    report.mirror_hosts = hosts.iter().take(6).cloned().collect();
+    if let Some(first) = hosts.first() {
+        report.mirror_kind = classify_host(first).to_string();
+        if report.mirror_kind == "domestic" {
+            report.mirror_provider = provider_name(first).to_string();
+        }
+    } else {
+        report.mirror_kind = "unknown".into();
+    }
+
+    // Docker：首行 `docker -v` 输出；随后尝试 daemon.json 提取 registry-mirrors
+    let mut docker_lines = docker_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    report.docker_version = docker_lines.next().unwrap_or("").to_string();
+    let json_text = docker_lines.collect::<Vec<_>>().join("\n");
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_text) {
+        if let Some(arr) = v.get("registry-mirrors").and_then(|m| m.as_array()) {
+            report.docker_mirrors = arr
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect();
+        }
+    }
+
+    // KVM 现状：HAS_QEMU / HAS_DEVKVM 标记行、libvirtd 状态行、VM 计数行
+    let mut kvm_lines = kvm_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    while let Some(l) = kvm_lines.next() {
+        match l {
+            "HAS_QEMU" => report.kvm_installed = true,
+            "HAS_DEVKVM" => report.kvm_dev = true,
+            "active" | "inactive" | "unknown" | "failed" => {
+                report.libvirtd = l.to_string();
+            }
+            _ => {
+                if let Ok(n) = l.parse::<u32>() {
+                    report.vm_count = Some(n);
+                }
+            }
+        }
+    }
+    report
 }
 
 /// 从脚本输出抓 `kubeadm join ...` 行
@@ -346,8 +590,13 @@ pub fn builtin_steps() -> Vec<StepDef> {
             ubuntu_only: false,
             script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} k8s -k {series}".into(),
-            params: vec![ParamDef::text("series", "K8s 大版本", "1.34", None, true)
-                .with_help("pkgs.k8s.io 的 series，如 1.34")],
+            params: vec![ParamDef::select(
+                "series",
+                "K8s 大版本",
+                &[("1.36", "1.36"), ("1.37", "1.37（推荐·成熟）"), ("1.38", "1.38（最新）")],
+                1,
+            )
+            .with_help("pkgs.k8s.io 只维护最近三个 minor（旧 series 冻结且收不到补丁）；装哪个大版本，之后升级也只在该 series 内")],
             needs_root: true,
             pty: false,
             confirm_token: None,
@@ -801,11 +1050,8 @@ pub fn templates() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
                 NATIVE_JOIN_WORKER,
             ],
         ),
-        (
-            "kvm",
-            "KVM 宿主机（Ubuntu）",
-            vec![NATIVE_DETECT, "proxy", "mirror", "docker"],
-        ),
+        // 不设 "KVM 宿主机" 预设：KVM 用途不依赖向导勾选——
+        // KVM 管理页按"已探测为 Ubuntu"列出宿主机，独立成体系（安装/桥接/创建 VM 都在那页）
     ]
 }
 
@@ -907,5 +1153,56 @@ mod tests {
 
         let out = "[ok] VM vm1 created and booting\n     login user : ubuntu\n     login pass : AbCdEf123456\n     find its IP: ...";
         assert_eq!(parse_vm_password(out).unwrap(), "AbCdEf123456");
+    }
+
+    #[test]
+    fn parse_probe_full() {
+        let out = concat!(
+            "PRETTY_NAME=\"Ubuntu 24.04.4 LTS\"\n",
+            "---ARCH---\nx86_64\n",
+            "---ROUTE---\n1.1.1.1 via 192.168.40.1 dev enp2s0 src 192.168.40.241 uid 1000\n",
+            "---NET---\n",
+            "2: enp2s0    inet 192.168.40.241/24 brd 192.168.40.255 scope global enp2s0\\       valid_lft forever\n",
+            "5: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n",
+            "1: lo    inet 127.0.0.1/8 scope host lo\n",
+            "---MIRROR---\ndeb http://mirrors.aliyun.com/ubuntu/ noble main restricted\n",
+            "---DOCKER---\nDocker version 27.5.1, build 9f9e405\n",
+            "{\"registry-mirrors\": [\"https://docker.m.daocloud.io\", \"https://registry.docker-cn.com\"]}\n",
+            "---KVM---\nHAS_QEMU\nHAS_DEVKVM\nactive\n3\n",
+            "---HEALTH---\n---DIRECT---\nHTTP/2 301\n"
+        );
+        let p = parse_probe(out);
+        assert_eq!(p.primary_iface, "enp2s0");
+        assert_eq!(p.primary_gateway, "192.168.40.1");
+        assert_eq!(p.primary_ip, "192.168.40.241");
+        assert_eq!(p.nics.len(), 3);
+        assert_eq!(p.nics[0].iface, "enp2s0");
+        assert_eq!(p.nics[0].ipv4, "192.168.40.241/24");
+        assert_eq!(p.mirror_kind, "domestic");
+        assert_eq!(p.mirror_provider, "阿里云");
+        assert_eq!(p.docker_version, "Docker version 27.5.1, build 9f9e405");
+        assert_eq!(p.docker_mirrors.len(), 2);
+        assert!(p.docker_mirrors[0].contains("daocloud"));
+        assert!(p.kvm_installed);
+        assert!(p.kvm_dev);
+        assert_eq!(p.libvirtd, "active");
+        assert_eq!(p.vm_count, Some(3));
+    }
+
+    #[test]
+    fn parse_probe_official_and_absent_docker() {
+        let out = concat!(
+            "---ARCH---\nx86_64\n---ROUTE---\n",
+            "---NET---\n3: eth0    inet 10.0.0.5/24 scope global eth0\n",
+            "---MIRROR---\nURIs: http://deb.debian.org/debian\n",
+            "---DOCKER---\n",
+            "---HEALTH---\n"
+        );
+        let p = parse_probe(out);
+        assert_eq!(p.mirror_kind, "official");
+        assert_eq!(p.mirror_provider, "");
+        assert_eq!(p.primary_ip, ""); // 无 route 行时容错
+        assert_eq!(p.docker_version, "");
+        assert!(p.docker_mirrors.is_empty());
     }
 }

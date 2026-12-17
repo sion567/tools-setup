@@ -74,7 +74,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                         .background_color(Color32::from_rgb(200, 70, 70)),
                 );
                 if ui
-                    .button(format!("↻ 只重跑失败机器（从失败步骤起）({})", failed.len()))
+                    .button(format!("只重跑失败机器（从失败步骤起）({})", failed.len()))
                     .clicked()
                 {
                     app.rerun_last_batch_failed();

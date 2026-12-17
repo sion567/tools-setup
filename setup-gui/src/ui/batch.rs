@@ -10,6 +10,16 @@ pub struct BatchState {
     pub join_preview: String,
 }
 
+/// 组数可能在本帧内因"删除空组"变为 0（或索引越界）；
+/// `i32::clamp(0, -1)` 会 panic（闪退），这里统一返回安全索引
+fn safe_group_idx(group_sel: i32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        group_sel.clamp(0, len as i32 - 1) as usize
+    }
+}
+
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     if app.state.groups.is_empty() {
         ui.vertical_centered(|ui| {
@@ -23,11 +33,11 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     // 组选择
     ui.horizontal(|ui| {
         ui.label("分组：");
-        let idx = app.batch.group_sel.clamp(0, app.state.groups.len() as i32 - 1);
+        let idx = safe_group_idx(app.batch.group_sel, app.state.groups.len());
         let sel_name = app
             .state
             .groups
-            .get(idx as usize)
+            .get(idx)
             .map(|g| g.name.clone())
             .unwrap_or_default();
         egui::ComboBox::from_id_salt("batch_group")
@@ -38,7 +48,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         // 重命名
-        if let Some(g) = app.state.groups.get_mut(idx as usize) {
+        if let Some(g) = app.state.groups.get_mut(idx) {
             let mut name = g.name.clone();
             if ui
                 .add(egui::TextEdit::singleline(&mut name).desired_width(140.0))
@@ -49,13 +59,13 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if ui.small_button("删除空组").clicked() {
-            let gid = app.state.groups.get(idx as usize).map(|g| g.id.clone());
+            let gid = app.state.groups.get(idx).map(|g| g.id.clone());
             let can_delete = gid
                 .as_ref()
                 .map(|g| !app.state.machines.iter().any(|m| m.group_id.as_ref() == Some(g)))
                 .unwrap_or(false);
             if can_delete {
-                app.state.groups.remove(idx as usize);
+                app.state.groups.remove(idx);
                 app.batch.group_sel = 0;
                 app.mark_dirty();
             } else {
@@ -68,7 +78,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     let group = app
         .state
         .groups
-        .get(app.batch.group_sel.clamp(0, app.state.groups.len() as i32 - 1) as usize)
+        .get(safe_group_idx(app.batch.group_sel, app.state.groups.len()))
         .cloned();
     let Some(group) = group else { return };
 
@@ -174,7 +184,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
         ui.checkbox(&mut app.continue_on_fail, "失败继续");
         if ui
-            .button(format!("▶ 并行执行勾选机器的步骤 ({})", included.len()))
+            .button(format!("并行执行勾选机器的步骤 ({})", included.len()))
             .on_hover_text("每台机器按各自向导里勾选的步骤顺序执行；参数也用各自的")
             .clicked()
         {
@@ -303,12 +313,12 @@ fn result_matrix(app: &mut App, ui: &mut egui::Ui, included: &[crate::model::Mac
     ui.heading("执行结果矩阵");
     ui.horizontal(|ui| {
         for (label, color) in [
-            ("✓ 成功", egui::Color32::from_rgb(70, 180, 100)),
+            ("√ 成功", egui::Color32::from_rgb(70, 180, 100)),
             ("≈ 已变更", egui::Color32::from_rgb(60, 180, 190)),
             ("– 跳过", egui::Color32::GRAY),
-            ("✗ 失败", egui::Color32::from_rgb(220, 80, 80)),
+            ("× 失败", egui::Color32::from_rgb(220, 80, 80)),
             ("… 运行中", egui::Color32::from_rgb(90, 170, 250)),
-            ("⏹ 取消", egui::Color32::from_rgb(220, 160, 70)),
+            ("取消", egui::Color32::from_rgb(220, 160, 70)),
         ] {
             ui.label(egui::RichText::new(label).color(color).small());
             ui.add_space(4.0);
@@ -340,12 +350,12 @@ fn result_matrix(app: &mut App, ui: &mut egui::Ui, included: &[crate::model::Mac
                     for cid in &cols {
                         let st = m.step_states.get(cid).map(|s| s.status);
                         let (txt, color) = match st {
-                            Some(crate::model::StepStatus::Ok) => ("✓", egui::Color32::from_rgb(70, 180, 100)),
+                            Some(crate::model::StepStatus::Ok) => ("√", egui::Color32::from_rgb(70, 180, 100)),
                             Some(crate::model::StepStatus::Changed) => ("≈", egui::Color32::from_rgb(60, 180, 190)),
                             Some(crate::model::StepStatus::Skipped) => ("–", egui::Color32::GRAY),
-                            Some(crate::model::StepStatus::Failed) => ("✗", egui::Color32::from_rgb(230, 90, 90)),
+                            Some(crate::model::StepStatus::Failed) => ("×", egui::Color32::from_rgb(230, 90, 90)),
                             Some(crate::model::StepStatus::Running) => ("…", egui::Color32::from_rgb(90, 170, 250)),
-                            Some(crate::model::StepStatus::Canceled) => ("⏹", egui::Color32::from_rgb(220, 160, 70)),
+                            Some(crate::model::StepStatus::Canceled) => ("已取消", egui::Color32::from_rgb(220, 160, 70)),
                             _ => ("·", egui::Color32::from_rgb(110, 110, 118)),
                         };
                         // 失败格子可点击跳到该机器的日志

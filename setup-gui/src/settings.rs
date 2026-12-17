@@ -60,7 +60,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             proxy: ProxyConfig::default(),
-            k8s_series: "1.34".into(),
+            k8s_series: "1.37".into(),
             pod_cidr: "10.244.0.0/16".into(),
             default_dns: "223.5.5.5,114.114.114.114".into(),
             health_url: "https://mirrors.aliyun.com".into(),
