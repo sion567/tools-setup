@@ -1,0 +1,73 @@
+//! 全局设置（持久化在 state.json 内）。
+
+use serde::{Deserialize, Serialize};
+
+/// 代理服务器参数 —— 对应 setup-proxy.sh 头部的常量块（上传前注入替换）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProxyConfig {
+    pub host: String,
+    pub http_port: u16,
+    pub socks_port: u16,
+    pub user: String,
+    /// 明文密码（注入时按需 URL 编码）
+    pub password_plain: String,
+    pub no_proxy: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        // 与 setup-proxy.sh 当前内置值一致，方便直接使用
+        Self {
+            host: "192.168.40.198".into(),
+            http_port: 8888,
+            socks_port: 1080,
+            user: "puser".into(),
+            password_plain: "Password123!".into(),
+            no_proxy: "localhost,127.0.0.1,::1".into(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// `http://user:pass@host:port`（密码 URL 编码）
+    pub fn http_url(&self) -> String {
+        format!(
+            "http://{}:{}@{}:{}",
+            self.user,
+            crate::scripts::percent_encode_userinfo(&self.password_plain),
+            self.host,
+            self.http_port
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub proxy: ProxyConfig,
+    pub k8s_series: String,
+    pub pod_cidr: String,
+    pub default_dns: String,
+    pub health_url: String,
+    pub exec_timeout_secs: u64,
+    pub no_output_watchdog_secs: u64,
+    pub max_parallel: usize,
+    /// 自定义脚本目录（默认 exe 同目录下 scripts/）
+    pub custom_scripts_dir: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            proxy: ProxyConfig::default(),
+            k8s_series: "1.34".into(),
+            pod_cidr: "10.244.0.0/16".into(),
+            default_dns: "223.5.5.5,114.114.114.114".into(),
+            health_url: "https://mirrors.aliyun.com".into(),
+            exec_timeout_secs: 3600,
+            no_output_watchdog_secs: 180,
+            max_parallel: 8,
+            custom_scripts_dir: None,
+        }
+    }
+}

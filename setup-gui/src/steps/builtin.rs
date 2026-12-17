@@ -1,0 +1,911 @@
+//! 内置步骤注册表：5 个脚本 + k8s 流水线 + KVM + 镜像备份。
+//!
+//! 未来这些声明可逐步迁移到外置 TOML（steps/custom.rs 同样解析成 StepDef）。
+//! 命令构造里对个别步骤有家族特判（mirror 官方源 / docker 的 "4" / init 的 rhel 专属 flag）。
+
+use super::schema::{build_command, CapFlags, Danger, ParamDef, ScriptSource, StepDef};
+use crate::model::{DistroInfo, Family, Role};
+use crate::scripts::ScriptName;
+use std::collections::BTreeMap;
+
+// ---------- 原生步骤 id ----------
+pub const NATIVE_DETECT: &str = "detect";
+pub const NATIVE_JOIN_WORKER: &str = "join-worker";
+
+// ---------- 探测 / 体检命令 ----------
+
+/// 发行版 + 架构 + 会话网卡探测
+pub const DETECT_CMD: &str = concat!(
+    "cat /etc/os-release 2>/dev/null; echo ---ARCH---; uname -m; ",
+    "echo ---ROUTE---; ip -4 route get 1.1.1.1 2>/dev/null | head -1"
+);
+
+/// 连通性体检：直连 + 代理
+pub fn health_cmd(health_url: &str, proxy: &crate::settings::ProxyConfig) -> String {
+    let proxy_url = proxy.http_url();
+    format!(
+        concat!(
+            "echo ---DIRECT---; ",
+            "curl -sI --connect-timeout 5 --max-time 8 '{url}' 2>&1 | head -1; ",
+            "echo ---PROXYTCP---; ",
+            "timeout 3 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null && echo OPEN || echo CLOSED; ",
+            "echo ---PROXY---; ",
+            "curl -sI --connect-timeout 5 --max-time 8 -x '{proxy_url}' '{url}' 2>&1 | head -1; ",
+            "echo ---END---"
+        ),
+        url = health_url,
+        host = proxy.host,
+        port = proxy.http_port,
+        proxy_url = proxy_url
+    )
+}
+
+#[allow(dead_code)] // 供未来独立调用；App 侧用 parse_os_release + 原始输出
+pub fn parse_detect(output: &str, arch: &str) -> DistroInfo {
+    let os_part = output.split("---ARCH---").next().unwrap_or("");
+    let mut info = crate::scripts::parse_os_release(os_part);
+    info.arch = arch.to_string();
+    if info.pretty.is_empty() {
+        info.pretty = format!("{} {}", info.id, info.version);
+    }
+    info
+}
+
+pub fn parse_health(output: &str) -> crate::model::HealthReport {
+    let get = |marker: &str| -> String {
+        output
+            .split(marker)
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let direct = get("---DIRECT---");
+    let proxy_tcp = get("---PROXYTCP---");
+    let via_proxy = get("---PROXY---");
+    crate::model::HealthReport {
+        direct_ok: direct.contains("HTTP/"),
+        proxy_ok: proxy_tcp.contains("OPEN") && via_proxy.contains("HTTP/"),
+        detail: format!(
+            "直连: {}; 代理端口: {}; 走代理: {}",
+            if direct.is_empty() { "无响应" } else { &direct },
+            proxy_tcp,
+            if via_proxy.is_empty() { "无响应" } else { &via_proxy }
+        ),
+        checked_at: crate::util::now_string(),
+    }
+}
+
+/// 从脚本输出抓 `kubeadm join ...` 行
+pub fn parse_join_command(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("kubeadm join ") {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// 从 create 输出抓 VM 随机密码行
+pub fn parse_vm_password(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("login pass :") {
+            let v = rest.trim();
+            if !v.is_empty() && !v.contains('*') {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------- 家族特判 ----------
+
+/// deb 系官方源域名（按发行版 id）
+fn deb_official_host(distro: Option<&DistroInfo>) -> &'static str {
+    match distro.map(|d| d.id.as_str()) {
+        Some("debian") => "deb.debian.org",
+        _ => "archive.ubuntu.com",
+    }
+}
+
+/// 对参数做家族特判，返回构造 build_command 输入的参数表
+pub fn prepare_params(
+    def: &StepDef,
+    raw: &BTreeMap<String, String>,
+    distro: Option<&DistroInfo>,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut p = raw.clone();
+    match def.id.as_str() {
+        "mirror" => {
+            let custom = p.get("custom_host").cloned().unwrap_or_default().trim().to_string();
+            if p.get("restore_official").map(|v| v == "true").unwrap_or(false) {
+                match distro.and_then(|d| d.family) {
+                    Some(Family::Deb) => {
+                        p.insert("mirror".into(), deb_official_host(distro).into());
+                    }
+                    Some(Family::Rhel) => {
+                        anyhow::bail!("RHEL 系脚本没有恢复官方源的 CLI 入口（仅交互菜单可恢复）");
+                    }
+                    _ => anyhow::bail!("未探测发行版，无法确定官方源地址"),
+                }
+            } else if p.get("mirror").map(|v| v == "custom").unwrap_or(false) {
+                if custom.is_empty() {
+                    anyhow::bail!("请填写自定义镜像域名");
+                }
+                p.insert("mirror".into(), custom);
+            }
+            // 传给模板的参数只保留 mirror（custom_host/restore_official 不在模板里，无占位即忽略）
+        }
+        "docker" => {
+            // deb: "4" = download.docker.com（脚本内置分支）
+            // rhel: 没有 4 分支，"4" 会被当主机名 → 显式换成官方域名
+            if p.get("mirror").map(|v| v == "4").unwrap_or(false)
+                && distro.and_then(|d| d.family) == Some(Family::Rhel)
+            {
+                p.insert("mirror".into(), "download.docker.com".into());
+            }
+        }
+        "init" => {
+            // deb 脚本的 init 解析器不认识 rhel 专属 flag，传了会 die
+            if distro.and_then(|d| d.family) != Some(Family::Rhel) {
+                p.remove("disable_firewall");
+                p.remove("selinux_permissive");
+            }
+        }
+        "kvm-create" => {
+            // --cloud [URL] / --iso 路径二选一；都不填走默认清华云镜像
+            let iso = p.get("iso").cloned().unwrap_or_default().trim().to_string();
+            let url = p.get("cloud_url").cloned().unwrap_or_default().trim().to_string();
+            let source = if !iso.is_empty() {
+                format!("--iso {}", crate::util::shell_quote(&iso))
+            } else if !url.is_empty() {
+                format!("--cloud {}", crate::util::shell_quote(&url))
+            } else {
+                "--cloud".to_string()
+            };
+            p.insert("source".into(), source);
+        }
+        _ => {}
+    }
+    Ok(p)
+}
+
+/// 构造某步骤的完整内层命令（含特判）；原生步骤返回 Err
+pub fn command_for(
+    def: &StepDef,
+    raw: &BTreeMap<String, String>,
+    distro: Option<&DistroInfo>,
+) -> anyhow::Result<String> {
+    let p = prepare_params(def, raw, distro)?;
+    build_command(def, &p, distro.and_then(|d| d.family))
+}
+
+// ---------- 步骤声明 ----------
+
+fn caps(netplan: bool) -> CapFlags {
+    CapFlags { netplan_watch: netplan, ..Default::default() }
+}
+
+pub fn builtin_steps() -> Vec<StepDef> {
+    let pf = |deb: ScriptName, rhel: ScriptName| ScriptSource::EmbeddedPerFamily { deb, rhel };
+    let both = vec![Family::Deb, Family::Rhel];
+
+    let mut v: Vec<StepDef> = vec![
+        // ---- 原生：探测/体检 ----
+        StepDef {
+            id: NATIVE_DETECT.into(),
+            title: "探测 + 连通性体检".into(),
+            order: 0,
+            families: vec![],
+            roles: vec![],
+            ubuntu_only: false,
+            script: None,
+            template: String::new(),
+            params: vec![],
+            needs_root: false,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "识别发行版/架构；测试直连与代理出网能力，自动给出代理步骤建议".into(),
+            native: true,
+        },
+        // ---- 静态 IP ----
+        StepDef {
+            id: "static-ip".into(),
+            title: "静态 IP".into(),
+            order: 10,
+            families: vec![],
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(ScriptSource::Embedded(ScriptName::SetupIp)),
+            template: "bash {script} {dry_run} -y {iface} {ip} {gateway} {dns}".into(),
+            params: vec![
+                ParamDef::text("iface", "网卡", "", Some("-i"), false)
+                    .with_help("留空=自动探测默认路由网卡"),
+                ParamDef::text("ip", "IP[/前缀]", "", None, true)
+                    .with_help("如 192.168.1.100 或 192.168.1.100/24（省略前缀默认 /24）"),
+                ParamDef::text("gateway", "网关", "", None, true),
+                ParamDef::text("dns", "DNS", "", None, false)
+                    .with_help("逗号分隔；留空默认 223.5.5.5 + 114.114.114.114"),
+                ParamDef::checkbox("dry_run", "试运行(-n)", false, "-n")
+                    .with_help("只打印将写入的配置，不实际修改"),
+            ],
+            needs_root: true,
+            pty: true,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: caps(true) | CapFlags { update_host_after: true, ..CapFlags::default() },
+            suggest_skip_if_direct: false,
+            description: "跨发行版静态 IP（netplan/nmcli/ifupdown/networkd 自动适配）。\
+改到当前会话网卡时走 netplan try（60 秒不确认自动回滚），GUI 弹倒计时对话框"
+                .into(),
+            native: false,
+        },
+        // ---- 代理 ----
+        StepDef {
+            id: "proxy".into(),
+            title: "代理接入".into(),
+            order: 20,
+            families: vec![],
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
+            template: "bash {script} {action}".into(),
+            params: vec![ParamDef::select(
+                "action",
+                "动作",
+                &[("apply", "apply: 配 apt 代理+全局环境变量"),
+                  ("docker", "docker: 另配 docker 守护进程代理并重启"),
+                  ("test", "test: 端到端连通性测试"),
+                  ("show", "show: 查看当前配置"),
+                  ("remove", "remove: 撤销本脚本写过的配置")],
+                0,
+            )],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: true,
+            description: "本内网无直接出网能力时需要；直连体检通过时会建议跳过（设置页可改代理参数，上传前自动注入脚本常量块）".into(),
+            native: false,
+        },
+        // ---- 换源 ----
+        StepDef {
+            id: "mirror".into(),
+            title: "换国内镜像源".into(),
+            order: 30,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} mirror {mirror}".into(),
+            params: vec![
+                ParamDef::select(
+                    "mirror",
+                    "镜像",
+                    &[("1", "阿里云"), ("2", "清华 TUNA"), ("3", "中科大"), ("custom", "自定义域名")],
+                    0,
+                ),
+                ParamDef::text("custom_host", "自定义域名", "", None, false),
+                ParamDef::checkbox("restore_official", "恢复官方源（仅 deb 系）", false, "")
+                    .with_help("RHEL 系脚本不支持 CLI 恢复官方源"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "apt/dnf 仓库换国内镜像，自动备份原配置".into(),
+            native: false,
+        },
+        // ---- Docker ----
+        StepDef {
+            id: "docker".into(),
+            title: "安装 Docker CE".into(),
+            order: 40,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} docker {mirror} {test}".into(),
+            params: vec![
+                ParamDef::select(
+                    "mirror",
+                    "仓库镜像",
+                    &[("1", "阿里云"), ("2", "清华 TUNA"), ("3", "中科大"), ("4", "官方 download.docker.com")],
+                    0,
+                ),
+                ParamDef::checkbox("test", "装完跑 hello-world 测试", true, "--test")
+                    .with_help("注意：测试失败不影响退出码，看日志判定"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "Docker CE + containerd.io + buildx/compose 插件；代理链路自动复用".into(),
+            native: false,
+        },
+        // ---- K8s ----
+        StepDef {
+            id: "k8s".into(),
+            title: "安装 kubelet/kubeadm/kubectl".into(),
+            order: 50,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} k8s -k {series}".into(),
+            params: vec![ParamDef::text("series", "K8s 大版本", "1.34", None, true)
+                .with_help("pkgs.k8s.io 的 series，如 1.34")],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "官方 pkgs.k8s.io 源；deb 系装完自动锁版本".into(),
+            native: false,
+        },
+        // ---- containerd ----
+        StepDef {
+            id: "runtime".into(),
+            title: "配置 containerd".into(),
+            order: 60,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} runtime".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）".into(),
+            native: false,
+        },
+        // ---- init ----
+        StepDef {
+            id: "init".into(),
+            title: "初始化控制面".into(),
+            order: 70,
+            families: both.clone(),
+            roles: vec![Role::ControlPlane],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} init {advertise} {cidr} {disable_swap} {disable_firewall} {selinux_permissive}".into(),
+            params: vec![
+                ParamDef::text("advertise", "advertise IP", "", Some("-a"), false)
+                    .with_help("多网卡/多 IP 时指定 apiserver 广播地址"),
+                ParamDef::text("cidr", "Pod CIDR", "10.244.0.0/16", Some("-c"), false)
+                    .with_help("与 flannel 默认段一致"),
+                ParamDef::checkbox("disable_swap", "关闭 swap", true, "--disable-swap"),
+                ParamDef::checkbox("disable_firewall", "关闭 firewalld（RHEL 系）", false, "--disable-firewall")
+                    .with_help("firewalld 激活时必须勾选，否则 init 拒绝执行"),
+                ParamDef::checkbox("selinux_permissive", "SELinux 设为 permissive（RHEL 系）", false, "--selinux-permissive"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "kubeadm init，下载 ~300MB 镜像需数分钟".into(),
+            native: false,
+        },
+        // ---- CNI ----
+        StepDef {
+            id: "cni".into(),
+            title: "安装 flannel (CNI)".into(),
+            order: 80,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} cni".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "kubectl apply flannel；节点 ~1 分钟后 Ready".into(),
+            native: false,
+        },
+        // ---- join（控制面侧：生成命令）----
+        StepDef {
+            id: "join-cp".into(),
+            title: "生成 worker join 命令".into(),
+            order: 90,
+            families: both.clone(),
+            roles: vec![Role::ControlPlane],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} join".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags { capture_join: true, ..CapFlags::default() },
+            suggest_skip_if_direct: false,
+            description: "kubeadm token create --print-join-command；抓到的命令存入所属组，供批量页一键下发".into(),
+            native: false,
+        },
+        // ---- join（worker 侧：执行命令）----
+        StepDef {
+            id: NATIVE_JOIN_WORKER.into(),
+            title: "加入集群 (join)".into(),
+            order: 95,
+            families: vec![],
+            roles: vec![Role::Worker],
+            ubuntu_only: false,
+            script: None,
+            template: String::new(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "执行所属组控制面抓到的 join 命令（先在控制面跑「生成 join 命令」）".into(),
+            native: true,
+        },
+        // ---- status ----
+        StepDef {
+            id: "status".into(),
+            title: "查看集群状态".into(),
+            order: 100,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} status".into(),
+            params: vec![],
+            needs_root: false,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "kubelet 状态 + kubectl get nodes".into(),
+            native: false,
+        },
+        // ---- reset ----
+        StepDef {
+            id: "reset".into(),
+            title: "销毁集群 (reset)".into(),
+            order: 110,
+            families: both.clone(),
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} reset".into(),
+            params: vec![],
+            needs_root: true,
+            pty: true,
+            confirm_token: Some("reset".into()),
+            danger: Danger::Destructive,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "kubeadm reset：删除本节点所有集群数据（GUI 代答确认词 reset）".into(),
+            native: false,
+        },
+    ];
+
+    // ---- KVM 系列（Ubuntu 宿主机，KVM 页使用）----
+    let kvm_base = |id: &str, title: &str, order: u32| -> StepDef {
+        StepDef {
+            id: id.into(),
+            title: title.into(),
+            order,
+            families: vec![],
+            roles: vec![],
+            ubuntu_only: true,
+            script: Some(ScriptSource::Embedded(ScriptName::KvmSetup)),
+            template: String::new(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: String::new(),
+            native: false,
+        }
+    };
+
+    let mut check = kvm_base("kvm-check", "KVM 硬件就绪检查", 10);
+    check.template = "bash {script} check".into();
+    check.needs_root = false;
+    check.description = "VT-x/AMD-V、嵌套虚拟化检查（不就绪时退出码 1）".into();
+
+    let mut oslist = kvm_base("kvm-oslist", "列出可用 os-variant", 12);
+    oslist.template = "bash {script} oslist".into();
+    oslist.needs_root = false;
+    oslist.description = "create -o 的合法值参考（输出原文展示）".into();
+
+    let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 20);
+    install.template = "bash {script} install {gui}".into();
+    install.params = vec![ParamDef::checkbox("gui", "安装图形管理界面 virt-manager", false, "--gui")];
+    install.description = "qemu-kvm + libvirt + virtinst，加入 libvirt/kvm 组".into();
+
+    let mut bridge = kvm_base("kvm-bridge", "桥接网卡 → br0", 30);
+    bridge.template = "bash {script} bridge -i {iface} -b {br}".into();
+    bridge.params = vec![
+        ParamDef::text("iface", "宿主机网卡", "", None, true),
+        ParamDef::text("br", "桥名", "br0", None, true),
+    ];
+    bridge.pty = true;
+    bridge.danger = Danger::Warn;
+    bridge.caps = caps(true);
+    bridge.description = "宿主机 IP 移到 br0，网络瞬断；netplan 路径有 60 秒回滚，nmcli 路径 GUI 代答 y".into();
+
+    let mut create = kvm_base("kvm-create", "创建虚拟机", 40);
+    create.template = "bash {script} create -n {name} -m {mem} -c {vcpu} -s {disk} -u {vmuser} {vmpass} {osvar} {net} {autostart} {source}".into();
+    create.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("mem", "内存 MB", "2048", None, true),
+        ParamDef::text("vcpu", "vCPU", "2", None, true),
+        ParamDef::text("disk", "磁盘 GB", "20", None, true),
+        ParamDef::text("vmuser", "登录用户", "ubuntu", None, true),
+        ParamDef::text("vmpass", "登录密码", "", Some("-p"), false)
+            .with_help("留空=自动生成（完成后从输出捕获并显示）"),
+        ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true),
+        ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0),
+        ParamDef::checkbox("autostart", "宿主机开机自启", false, "--autostart"),
+        ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
+            .with_help("留空=清华 TUNA 的 Ubuntu 24.04 官方云镜像"),
+        ParamDef::text("iso", "ISO 路径(可选)", "", None, false)
+            .with_help("与云镜像二选一；ISO 方式需进 console 手动安装"),
+    ];
+    create.caps = CapFlags { capture_vm_pass: true, ..CapFlags::default() };
+    create.danger = Danger::Warn;
+    create.description = "cloud-init 自动注入账号密码（免密 sudo）；随机密码完成后高亮显示".into();
+
+    let mut list = kvm_base("kvm-list", "虚拟机列表", 50);
+    list.template = "bash {script} list".into();
+    list.needs_root = false;
+
+    let mut start = kvm_base("kvm-start", "启动 VM", 60);
+    start.template = "bash {script} start {name}".into();
+    start.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
+
+    let mut stop = kvm_base("kvm-stop", "优雅关机 VM", 62);
+    stop.template = "bash {script} stop {name} {force}".into();
+    stop.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::checkbox("force", "强制断电 (-f，30 秒未关机也可直接勾)", false, "-f"),
+    ];
+
+    let mut destroy = kvm_base("kvm-destroy", "永久删除 VM", 64);
+    destroy.template = "bash {script} destroy {name} -y".into();
+    destroy.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
+    destroy.danger = Danger::Destructive;
+    destroy.description = "删除 VM 定义 + 磁盘，不可恢复（名字必须在前，-y 在后）".into();
+
+    let mut autostart = kvm_base("kvm-autostart", "开机自启开关", 66);
+    autostart.template = "bash {script} autostart {name} {state}".into();
+    autostart.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::select("state", "状态", &[("on", "on"), ("off", "off")], 0),
+    ];
+
+    let mut unbridge = kvm_base("kvm-unbridge", "撤销桥接", 70);
+    unbridge.template = "bash {script} unbridge -b {br}".into();
+    unbridge.params = vec![ParamDef::text("br", "桥名", "br0", None, true)];
+    unbridge.pty = true;
+    unbridge.danger = Danger::Warn;
+    unbridge.caps = caps(true);
+    unbridge.description = "网卡恢复直连 IP；netplan try 60 秒回滚由 GUI 倒计时接管".into();
+
+    let mut uninstall = kvm_base("kvm-uninstall", "卸载 KVM", 72);
+    uninstall.template = "bash {script} uninstall -y {purge}".into();
+    uninstall.params = vec![ParamDef::checkbox(
+        "purge",
+        "同时删除全部虚拟机磁盘",
+        false,
+        "--purge-disks",
+    )];
+    uninstall.danger = Danger::Destructive;
+    uninstall.confirm_token = Some("yes".into());
+    uninstall.pty = true;
+
+    // ---- 快照/克隆（清单行按钮也会自动填参数后调用）----
+    let mut snapshot = kvm_base("kvm-snapshot", "创建 VM 快照", 80);
+    snapshot.template = "bash {script} snapshot {name} {tag}".into();
+    snapshot.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("tag", "快照 tag", "", None, false)
+            .with_help("留空 = 自动生成 snap-<时间戳>"),
+    ];
+    snapshot.description = "virsh snapshot-create-as 内部快照（qcow2，运行中可打，含内存状态）".into();
+
+    let mut snap_list = kvm_base("kvm-snapshot-list", "列出 VM 快照", 81);
+    snap_list.template = "bash {script} snapshot-list {name}".into();
+    snap_list.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
+    snap_list.needs_root = false;
+
+    let mut snap_restore = kvm_base("kvm-snapshot-restore", "恢复 VM 快照", 82);
+    snap_restore.template = "bash {script} snapshot-restore {name} {tag} -y".into();
+    snap_restore.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("tag", "快照 tag", "", None, true),
+    ];
+    snap_restore.danger = Danger::Warn;
+    snap_restore.description = "virsh snapshot-revert：VM 回滚到快照时刻，之后的变更全部丢失".into();
+
+    let mut snap_delete = kvm_base("kvm-snapshot-delete", "删除 VM 快照", 83);
+    snap_delete.template = "bash {script} snapshot-delete {name} {tag}".into();
+    snap_delete.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("tag", "快照 tag", "", None, true),
+    ];
+
+    let mut clone = kvm_base("kvm-clone", "克隆 VM", 84);
+    clone.template = "bash {script} clone {src} -n {dst} -y".into();
+    clone.params = vec![
+        ParamDef::text("src", "源 VM", "", None, true),
+        ParamDef::text("dst", "新 VM 名称", "", None, true),
+    ];
+    clone.danger = Danger::Warn;
+    clone.description = "virt-clone 全量磁盘复制（源 VM 必须关机）；新 VM 的 machine-id 与源相同，\
+        同 NAT 段可能同 IP，登录后清一次 /etc/machine-id 即可".into();
+
+    v.extend([check, oslist, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
+        snapshot, snap_list, snap_restore, snap_delete, clone]);
+
+    // ---- docker 镜像备份系列（备份页使用；工作目录参数）----
+    let bk_base = |id: &str, title: &str, order: u32, script: ScriptSource| -> StepDef {
+        StepDef {
+            id: id.into(),
+            title: title.into(),
+            order,
+            families: vec![],
+            roles: vec![],
+            ubuntu_only: false,
+            script: Some(script),
+            template: String::new(),
+            params: vec![],
+            needs_root: false,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags { parse_summary: true, ..CapFlags::default() },
+            suggest_skip_if_direct: false,
+            description: String::new(),
+            native: false,
+        }
+    };
+
+    let mut bk_gen = bk_base("bk-gen", "生成镜像清单 images.txt", 10, ScriptSource::Embedded(ScriptName::BkGenImages));
+    bk_gen.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {out}".into();
+    bk_gen.needs_root = true;
+    bk_gen.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true)
+            .with_help("输出都在这个目录，脚本会自动创建"),
+        ParamDef::text("out", "输出文件名", "images.txt", None, false),
+    ];
+    bk_gen.description = "全量镜像清单（compose/k8s 里声明但缺失的以 # 注释列出）".into();
+
+    let mut checkimg = bk_base("bk-check", "预筛 blob 缺失镜像", 20, ScriptSource::Embedded(ScriptName::BkCheckImages));
+    checkimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {threshold}".into();
+    checkimg.needs_root = true;
+    checkimg.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true),
+        ParamDef::text("threshold", "阈值 %", "10", None, false)
+            .with_help("CONTENT < DISK×阈值% 视为缺 blob，导出必坏包"),
+    ];
+    checkimg.description = "containerd 存储的已知坑（moby#49473）；退出码 2=有嫌疑镜像".into();
+
+    let mut export = bk_base("bk-export", "导出镜像包", 30, ScriptSource::Embedded(ScriptName::BkExport));
+    export.template = "mkdir -p {workdir} && cd {workdir} && ALLOW_PULL={allow_pull} WITH_MERGED={with_merged} bash {script} {group}".into();
+    export.needs_root = true;
+    export.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true),
+        ParamDef::text("group", "组名", "", None, true).with_help("用于区分来源，如 测试组/机器名"),
+        ParamDef::checkbox("allow_pull", "缺失镜像尝试 docker pull（需能出网）", false, "1"),
+        ParamDef::checkbox("with_merged", "额外生成分片包（>2G 自动 split）", false, "1"),
+    ];
+    export.danger = Danger::Warn;
+    export.description = "退出码恒为 0，结果以日志汇总行（总计/成功/失败）为准".into();
+
+    let mut export_check = bk_base("bk-export-check", "校验已有导出包", 40, ScriptSource::Embedded(ScriptName::BkExport));
+    export_check.template = "mkdir -p {workdir} && cd {workdir} && bash {script} check {group}".into();
+    export_check.needs_root = true;
+    export_check.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true),
+        ParamDef::text("group", "组名(留空=全部)", "", None, false),
+    ];
+
+    let mut imp_check = bk_base("bk-import-check", "汇总机: 校验 submissions", 50, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_check.template = "mkdir -p {workdir} && cd {workdir} && bash {script} check {dir}".into();
+    imp_check.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-import", None, true),
+        ParamDef::text("dir", "包目录", "submissions", None, false),
+    ];
+
+    let mut imp_load = bk_base("bk-import-load", "汇总机: 校验并 docker load", 52, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_load.template = "mkdir -p {workdir} && cd {workdir} && bash {script} load-only {dir}".into();
+    imp_load.needs_root = true;
+    imp_load.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-import", None, true),
+        ParamDef::text("dir", "包目录", "submissions", None, false),
+    ];
+
+    let mut imp_registry = bk_base("bk-import-registry", "汇总机: load + push 到 registry", 54, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_registry.template = "mkdir -p {workdir} && cd {workdir} && bash {script} registry {dir} {url}".into();
+    imp_registry.needs_root = true;
+    imp_registry.danger = Danger::Warn;
+    imp_registry.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-import", None, true),
+        ParamDef::text("dir", "包目录", "submissions", None, false),
+        ParamDef::text("url", "registry 地址", "localhost:5000", None, true),
+    ];
+
+    let mut imp_harbor = bk_base("bk-import-harbor", "汇总机: load + push 到 Harbor", 56, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_harbor.template = "mkdir -p {workdir} && cd {workdir} && bash {script} harbor {dir} {url}".into();
+    imp_harbor.needs_root = true;
+    imp_harbor.danger = Danger::Warn;
+    imp_harbor.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-import", None, true),
+        ParamDef::text("dir", "包目录", "submissions", None, false),
+        ParamDef::text("url", "Harbor 地址/项目", "registry.internal:443/base", None, true)
+            .with_help("需先在机器上 docker login（非交互环境脚本拒绝代登录）"),
+    ];
+
+    v.extend([bk_gen, checkimg, export, export_check, imp_check, imp_load, imp_registry, imp_harbor]);
+
+    v.sort_by_key(|s| s.order);
+    v
+}
+
+/// 装机流水线模板：模板 id -> (名称, 默认勾选的步骤 id)
+pub fn templates() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
+    vec![
+        (
+            "basic",
+            "普通机器（换源 + Docker）",
+            vec![NATIVE_DETECT, "proxy", "mirror", "docker"],
+        ),
+        (
+            "k8s",
+            "K8s 节点（全链条）",
+            vec![
+                NATIVE_DETECT,
+                "static-ip",
+                "proxy",
+                "mirror",
+                "docker",
+                "k8s",
+                "runtime",
+                "init",
+                "cni",
+                "join-cp",
+                NATIVE_JOIN_WORKER,
+            ],
+        ),
+        (
+            "kvm",
+            "KVM 宿主机（Ubuntu）",
+            vec![NATIVE_DETECT, "proxy", "mirror", "docker"],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distro(family: Option<Family>, id: &str) -> DistroInfo {
+        DistroInfo {
+            family,
+            id: id.into(),
+            version: "1".into(),
+            codename: String::new(),
+            arch: "x86_64".into(),
+            pretty: String::new(),
+        }
+    }
+
+    #[test]
+    fn steps_unique_and_sorted() {
+        let v = builtin_steps();
+        let mut ids: Vec<_> = v.iter().map(|s| s.id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), v.len(), "步骤 id 重复");
+        let orders: Vec<_> = v.iter().map(|s| s.order).collect();
+        assert!(orders.windows(2).all(|w| w[0] <= w[1]), "声明顺序应按 order 排列");
+    }
+
+    #[test]
+    fn mirror_official_deb_vs_rhel() {
+        let mirror = builtin_steps().into_iter().find(|s| s.id == "mirror").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("restore_official".into(), "true".into());
+        let deb = command_for(&mirror, &p, Some(&distro(Some(Family::Deb), "ubuntu"))).unwrap();
+        assert!(deb.ends_with("mirror archive.ubuntu.com"), "{deb}");
+        let debian = command_for(&mirror, &p, Some(&distro(Some(Family::Deb), "debian"))).unwrap();
+        assert!(debian.ends_with("mirror deb.debian.org"));
+        assert!(command_for(&mirror, &p, Some(&distro(Some(Family::Rhel), "rocky"))).is_err());
+    }
+
+    #[test]
+    fn docker_four_on_rhel() {
+        let docker = builtin_steps().into_iter().find(|s| s.id == "docker").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("mirror".into(), "4".into());
+        p.insert("test".into(), "false".into());
+        let deb = command_for(&docker, &p, Some(&distro(Some(Family::Deb), "ubuntu"))).unwrap();
+        assert!(deb.ends_with("docker 4"), "{deb}");
+        let rhel = command_for(&docker, &p, Some(&distro(Some(Family::Rhel), "rocky"))).unwrap();
+        assert!(rhel.ends_with("docker download.docker.com"), "{rhel}");
+    }
+
+    #[test]
+    fn init_rhel_flags_dropped_on_deb() {
+        let init = builtin_steps().into_iter().find(|s| s.id == "init").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("cidr".into(), "10.244.0.0/16".into());
+        p.insert("disable_swap".into(), "true".into());
+        p.insert("disable_firewall".into(), "true".into());
+        p.insert("selinux_permissive".into(), "true".into());
+        let deb = command_for(&init, &p, Some(&distro(Some(Family::Deb), "ubuntu"))).unwrap();
+        assert!(!deb.contains("--disable-firewall"), "{deb}");
+        assert!(!deb.contains("--selinux-permissive"), "{deb}");
+        assert!(deb.contains("--disable-swap"));
+        let rhel = command_for(&init, &p, Some(&distro(Some(Family::Rhel), "almalinux"))).unwrap();
+        assert!(rhel.contains("--disable-firewall --selinux-permissive"), "{rhel}");
+    }
+
+    #[test]
+    fn detect_and_health_parse() {
+        let os = "ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n";
+        let out = format!("{os}\n---ARCH---\nx86_64\n---ROUTE---\ndefault via 192.168.40.1 dev enp2s0 src 192.168.40.91 metric 100");
+        let info = parse_detect(&out, "x86_64");
+        assert_eq!(info.family, Some(Family::Deb));
+        assert_eq!(info.arch, "x86_64");
+
+        let hout = "---DIRECT---\nHTTP/1.1 200 OK\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.1 200 OK\n---END---";
+        let h = parse_health(hout);
+        assert!(h.direct_ok && h.proxy_ok);
+        assert_eq!(h.proxy_needed(), Some(false));
+
+        let hout2 = "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.1 200 OK\n---END---";
+        let h2 = parse_health(hout2);
+        assert!(!h2.direct_ok && h2.proxy_ok);
+        assert_eq!(h2.proxy_needed(), Some(true));
+
+        let hout3 = "---DIRECT---\n\n---PROXYTCP---\nCLOSED\n---PROXY---\n\n---END---";
+        assert_eq!(parse_health(hout3).proxy_needed(), None);
+    }
+
+    #[test]
+    fn join_and_vm_pass_parse() {
+        let j = parse_join_command(
+            "Run this ON EACH WORKER node:\nkubeadm join 10.0.0.2:6443 --token abc.def --discovery-token-ca-cert-hash sha256:xyz",
+        );
+        assert!(j.unwrap().starts_with("kubeadm join 10.0.0.2:6443"));
+        assert!(parse_join_command("nothing here").is_none());
+
+        let out = "[ok] VM vm1 created and booting\n     login user : ubuntu\n     login pass : AbCdEf123456\n     find its IP: ...";
+        assert_eq!(parse_vm_password(out).unwrap(), "AbCdEf123456");
+    }
+}

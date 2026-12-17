@@ -1,0 +1,1200 @@
+//! 应用主体：状态、事件泵、步骤调度、连跑队列。
+
+use crate::history::{HistoryStore, NewJob};
+use crate::jobs::{JobEvent, JobManager};
+use crate::model::{AppState, AuthMethod, Machine, Role, StepState, StepStatus};
+use crate::settings::Settings;
+use crate::ssh::{ConnPool, ExecRequest};
+use crate::steps::schema::{ScriptSource, StepDef};
+use crate::steps::{builtin, custom, registry};
+use crate::util::{classify_line, LogLevel};
+use crate::{model, ui};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 一次批量执行（向导连跑 / 分组批量 / 巡检 / 失败重跑）的上下文。
+/// 记录每台机器的完整步骤序列，供「只重跑失败机器（从失败步骤起）」使用。
+#[derive(Clone, Debug)]
+pub(crate) struct BatchCtx {
+    pub id: i64,
+    pub kind: String,
+    /// machine_id -> 该机器的完整步骤序列
+    pub steps_by_machine: BTreeMap<String, Vec<String>>,
+}
+
+// ---------- 日志缓冲 ----------
+
+const LOG_CAP_BYTES: usize = 2 * 1024 * 1024;
+const JOB_OUT_CAP: usize = 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct LogBuffer {
+    pub lines: VecDeque<(LogLevel, String)>,
+    pub bytes: usize,
+}
+
+impl LogBuffer {
+    pub fn push(&mut self, text: &str) {
+        for line in text.split_inclusive('\n') {
+            let clean = crate::util::strip_ansi(line);
+            self.bytes += clean.len();
+            self.lines.push_back((classify_line(&clean), clean));
+        }
+        while self.bytes > LOG_CAP_BYTES {
+            if let Some((_, l)) = self.lines.pop_front() {
+                self.bytes -= l.len();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+// ---------- Tab ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tab {
+    Wizard,
+    Batch,
+    Kvm,
+    Ops,
+    Backup,
+    History,
+    ScriptCenter,
+    SettingsPage,
+}
+
+// ---------- 对话框 ----------
+
+pub(crate) struct MachineEdit {
+    pub id: Option<String>, // None = 新建
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub auth_kind: u8, // 0=密码 1=私钥
+    pub password: String,
+    pub key_path: String,
+    pub key_passphrase: String,
+    pub is_root: bool,
+    pub role: Role,
+    pub template_id: String,
+    pub group_idx: i32, // -1 = 无组
+    pub jump_via: String, // 空 = 直连；否则为跳板机 machine_id
+    pub remember_password: bool,
+    pub notes: String,
+}
+
+impl MachineEdit {
+    pub fn new() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            host: String::new(),
+            port: "22".into(),
+            username: "root".into(),
+            auth_kind: 0,
+            password: String::new(),
+            key_path: String::new(),
+            key_passphrase: String::new(),
+            is_root: true,
+            role: Role::Standalone,
+            template_id: "basic".into(),
+            group_idx: -1,
+            jump_via: String::new(),
+            remember_password: false,
+            notes: String::new(),
+        }
+    }
+
+    pub fn from_machine(m: &Machine, groups: &[crate::model::Group]) -> Self {
+        let (auth_kind, password, key_path, key_passphrase) = match &m.auth {
+            AuthMethod::Password { password } => {
+                (0u8, password.clone(), String::new(), String::new())
+            }
+            AuthMethod::KeyFile { path, passphrase } => (
+                1u8,
+                String::new(),
+                path.clone(),
+                passphrase.clone().unwrap_or_default(),
+            ),
+        };
+        Self {
+            id: Some(m.id.clone()),
+            name: m.name.clone(),
+            host: m.host.clone(),
+            port: m.port.to_string(),
+            username: m.username.clone(),
+            auth_kind,
+            password,
+            key_path,
+            key_passphrase,
+            is_root: m.is_root,
+            role: m.role,
+            template_id: m.template_id.clone(),
+            group_idx: m
+                .group_id
+                .as_ref()
+                .and_then(|g| groups.iter().position(|x| &x.id == g).map(|i| i as i32))
+                .unwrap_or(-1),
+            jump_via: m.jump_via.clone().unwrap_or_default(),
+            remember_password: m.remember_password,
+            notes: m.notes.clone(),
+        }
+    }
+}
+
+pub(crate) enum ConfirmAction {
+    /// 运维台任意命令（带确认的写操作）
+    RunRawCmd { machine_id: String, title: String, command: String },
+    DeleteMachine(String),
+    /// 清理 netplan 残留后继续执行 pending_step
+    CleanThenRun,
+    /// 仅清理残留锁
+    CleanLockOnly(String),
+    /// 通用：确认后执行步骤
+    RunStep { machine_id: String, step_id: String },
+    /// 删除 VM 前先打快照（快照失败则不动原 VM）
+    SnapshotThenDestroy { machine_id: String, vm: String, tag: String },
+}
+
+pub(crate) struct ConfirmDialog {
+    pub title: String,
+    pub body: String,
+    pub yes_label: String,
+    pub action: ConfirmAction,
+}
+
+#[derive(Clone)]
+pub(crate) struct NetplanDialog {
+    pub machine_id: String,
+    pub job_id: u64,
+    pub started: Instant,
+    pub seconds: u64,
+}
+
+/// 首配命令生成器（无 DHCP 的隔离内网，物理控制台粘贴用）
+pub(crate) struct FirstConfig {
+    pub iface: String,
+    pub ip: String,
+    pub gw: String,
+    pub dns: String,
+}
+
+// ---------- App ----------
+
+pub(crate) struct App {
+    pub state: AppState,
+    pub state_path: PathBuf,
+    pub pool: Arc<ConnPool>,
+    pub jobs: Arc<JobManager>,
+    pub registry: Vec<StepDef>,
+    /// 任务历史（SQLite + 日志归档；打开失败时内部降级为空库）
+    pub history: HistoryStore,
+
+    pub logs: BTreeMap<String, LogBuffer>,
+    /// job_id -> (machine_id, step_tag)
+    pub job_steps: HashMap<u64, (String, String)>,
+    /// job_id -> 累积输出（解析用）
+    pub job_out: HashMap<u64, String>,
+    /// job_id -> 批次 id（记录进历史；0 = 不属于任何批次）
+    job_batch: HashMap<u64, i64>,
+    /// machine_id -> 运行中作业数
+    pub running: BTreeMap<String, usize>,
+
+    pub selected: Option<String>,
+    pub tab: Tab,
+    dirty: bool,
+    last_save: Instant,
+
+    pub toasts: Vec<(Instant, String)>,
+    pub machine_edit: Option<MachineEdit>,
+    pub confirm: Option<ConfirmDialog>,
+    pub netplan: Option<NetplanDialog>,
+    pub first_cfg: Option<FirstConfig>,
+    /// 预检通过（清理后）待执行的步骤
+    pub pending_step: Option<(String, String)>,
+
+    pub wizard: ui::wizard::WizardState,
+    pub ops: ui::ops::OpsState,
+    /// 定时巡检
+    pub patrol_last_run: Instant,
+    pub patrol_pending: usize,
+    pub batch: ui::batch::BatchState,
+    pub kvm: ui::kvm::KvmState,
+    pub backup: ui::backup::BackupState,
+    pub scripts_page: ui::scriptcenter::ScriptsPageState,
+    pub history_page: ui::history::HistoryPage,
+    pub settings_draft: Settings,
+    pub settings_dirty: bool,
+    /// 进行中的批次上下文（begin_batch .. end_batch 之间有效）
+    pub batch_ctx: Option<BatchCtx>,
+    /// 最近一次完成的批次（历史页「只重跑失败机器」用）
+    pub last_batch: Option<BatchCtx>,
+    /// 每台机器自己的连跑队列（批量页多台机器并行时互不干扰）
+    pub run_queue: BTreeMap<String, VecDeque<String>>,
+    /// machine_id -> true = 失败即停（默认）；false = 失败继续
+    queue_nofail: BTreeMap<String, bool>,
+    pub continue_on_fail: bool,
+    pub log_view_machine: Option<String>,
+    /// KVM 操作完成后待刷新虚拟机清单（等该机器作业清零后触发）
+    pub kvm_refresh_after: bool,
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_jobs();
+
+        if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
+            self.save_now();
+        }
+        self.toasts.retain(|(t, _)| t.elapsed() < Duration::from_secs(7));
+
+        self.draw_top_bar(root);
+        self.draw_side_panel(root);
+        self.draw_central(root);
+        self.draw_logs_panel(root);
+        let ctx = root.ctx().clone();
+        self.draw_dialogs(&ctx);
+        self.draw_toasts(&ctx);
+
+        // 定时巡检
+        if self.state.patrol.enabled {
+            let interval =
+                Duration::from_secs(self.state.patrol.interval_min.max(1) as u64 * 60);
+            if self.patrol_last_run.elapsed() >= interval {
+                self.run_patrol_once();
+            }
+        }
+
+        let active = self.running.values().sum::<usize>() > 0
+            || self.state.patrol.enabled
+            || self.kvm.console.is_some();
+        ctx.request_repaint_after(if active {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(600)
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_now();
+    }
+}
+
+impl App {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let rt_handle = rt.handle().clone();
+        std::mem::forget(rt); // 进程生命周期内存活
+
+        let state_path = model::state_file_path();
+        let state = model::load_state(&state_path);
+        let max_parallel = state.settings.max_parallel.max(1);
+        let registry = registry(&state.settings);
+
+        // 任务历史库：与 state.json 同目录下的 history/ 子目录
+        let hist_base = state_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("history");
+        let history = match HistoryStore::open(&hist_base) {
+            Ok(h) => {
+                h.prune(5000);
+                h
+            }
+            Err(e) => {
+                eprintln!("[warn] 任务历史库打开失败({e})，历史功能降级为空库");
+                HistoryStore::degraded()
+            }
+        };
+
+        let mut app = Self {
+            state,
+            state_path,
+            pool: Arc::new(ConnPool::new()),
+            jobs: Arc::new(JobManager::new(max_parallel, rt_handle)),
+            registry,
+            history,
+            logs: Default::default(),
+            job_steps: Default::default(),
+            job_out: Default::default(),
+            job_batch: Default::default(),
+            running: Default::default(),
+            selected: None,
+            tab: Tab::Wizard,
+            dirty: false,
+            last_save: Instant::now(),
+            toasts: vec![],
+            machine_edit: None,
+            confirm: None,
+            netplan: None,
+            first_cfg: None,
+            pending_step: None,
+            wizard: Default::default(),
+            ops: Default::default(),
+            patrol_last_run: Instant::now(),
+            patrol_pending: 0,
+            batch: Default::default(),
+            kvm: Default::default(),
+            backup: Default::default(),
+            scripts_page: Default::default(),
+            history_page: Default::default(),
+            settings_draft: Settings::default(),
+            settings_dirty: false,
+            batch_ctx: None,
+            last_batch: None,
+            run_queue: Default::default(),
+            queue_nofail: Default::default(),
+            continue_on_fail: false,
+            log_view_machine: None,
+            kvm_refresh_after: false,
+        };
+        app.settings_draft = app.state.settings.clone();
+        app.pool.sync_machines(&app.state.machines);
+        app.selected = app.state.machines.first().map(|m| m.id.clone());
+        app
+    }
+
+
+    /// 立即对所有机器跑一轮探测/体检
+    pub(crate) fn run_patrol_once(&mut self) {
+        self.patrol_last_run = Instant::now();
+        let ids: Vec<String> = self.state.machines.iter().map(|m| m.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.patrol_pending += ids.len();
+        let total = ids.len();
+        self.begin_batch("patrol");
+        for id in ids {
+            self.launch_step(&id, builtin::NATIVE_DETECT);
+        }
+        self.end_batch();
+        self.toast(format!("定时巡检开始（{total} 台）"));
+    }
+
+    // ---------- 批次上下文（任务历史归属 + 失败重跑） ----------
+
+    pub(crate) fn begin_batch(&mut self, kind: &str) {
+        self.batch_ctx = Some(BatchCtx {
+            id: crate::util::now_unix_msecs(),
+            kind: kind.to_string(),
+            steps_by_machine: Default::default(),
+        });
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        if let Some(b) = self.batch_ctx.take() {
+            // 只在确实排了机器时记为"最近批次"，避免空批次覆盖可重跑的记录
+            if !b.steps_by_machine.is_empty() {
+                self.last_batch = Some(b);
+            }
+        }
+    }
+
+    /// 最近批次里失败的机器重新排队（从各自第一个失败步骤起跑到队尾）
+    pub(crate) fn rerun_last_batch_failed(&mut self) {
+        let Some(b) = self.last_batch.clone() else {
+            self.toast("还没有可重跑的批次");
+            return;
+        };
+        let failed = self.history.first_failed_of_batch(b.id).unwrap_or_default();
+        if failed.is_empty() {
+            self.toast("最近批次没有失败记录");
+            return;
+        }
+        self.begin_batch("rerun");
+        let mut n = 0;
+        for (mid, first_failed) in failed {
+            if let Some(steps) = b.steps_by_machine.get(&mid) {
+                let idx = steps.iter().position(|s| *s == first_failed).unwrap_or(0);
+                let rest: Vec<String> = steps[idx..].to_vec();
+                if !rest.is_empty() {
+                    self.start_run_queue_flagged(&mid, rest, true);
+                    n += 1;
+                }
+            }
+        }
+        self.end_batch();
+        if n == 0 {
+            self.toast("失败机器已不在机器列表中，无法重跑");
+        } else {
+            self.toast(format!("已为 {n} 台机器重新排队（从失败步骤起）"));
+        }
+    }
+
+    pub(crate) fn toast(&mut self, msg: impl Into<String>) {
+        self.toasts.push((Instant::now(), msg.into()));
+        if self.toasts.len() > 8 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub(crate) fn push_log(&mut self, machine_id: &str, text: &str) {
+        self.logs.entry(machine_id.to_string()).or_default().push(text);
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        // 同步跳板解析索引（轻量：机器数量级）
+        self.pool.sync_machines(&self.state.machines);
+    }
+
+    pub(crate) fn save_now(&mut self) {
+        if model::save_state(&self.state_path, self.state.clone()).is_ok() {
+            self.dirty = false;
+        }
+        self.last_save = Instant::now();
+    }
+
+    // ---------- 作业调度 ----------
+
+    /// 原始作业：登记 step_tag + 批次归属 + 运行计数
+    pub(crate) fn spawn_raw(
+        &mut self,
+        machine: Machine,
+        title: String,
+        step_tag: String,
+        req: ExecRequest,
+        uploads: Vec<(String, Vec<u8>)>,
+    ) -> u64 {
+        let machine_id = machine.id.clone();
+        let batch_id = self.batch_ctx.as_ref().map(|b| b.id).unwrap_or(0);
+        let job_id =
+            self.jobs
+                .spawn(self.pool.clone(), machine, title, req, uploads);
+        self.job_steps.insert(job_id, (machine_id.clone(), step_tag));
+        self.job_batch.insert(job_id, batch_id);
+        *self.running.entry(machine_id).or_insert(0) += 1;
+        job_id
+    }
+
+    /// 执行一个步骤（唯一入口；netplan 类操作自动前置预检）
+    pub(crate) fn launch_step(&mut self, machine_id: &str, step_id: &str) {
+        let Some(step) = self.registry.iter().find(|s| s.id == step_id).cloned() else {
+            return;
+        };
+        let Some(m) = self.state.machine(machine_id).cloned() else {
+            return;
+        };
+
+        // ---- netplan 类操作：先跑残留锁预检 ----
+        if step.caps.netplan_watch {
+            let pre = "echo '[preflight] netplan lock check'; (pgrep -af 'netplan try' || true); test -f /run/netplan/netplan-try.ready && echo LOCKED || echo CLEAN".to_string();
+            let req = ExecRequest {
+                command: pre,
+                stdin_data: String::new(),
+                pty: false,
+                timeout: Duration::from_secs(20),
+                no_output_watchdog: None,
+                cancel: None,
+            };
+            self.spawn_raw(
+                m,
+                format!("预检：{} 的 netplan 残留", step.title),
+                format!("preflight-lock:{step_id}"),
+                req,
+                vec![],
+            );
+            return;
+        }
+
+        let params = m.params.get(step_id).cloned().unwrap_or_default();
+        let inner = if step.id == builtin::NATIVE_DETECT {
+            format!(
+                "{}; echo ---HEALTH---; {}",
+                builtin::DETECT_CMD,
+                builtin::health_cmd(&self.state.settings.health_url, &self.state.settings.proxy)
+            )
+        } else if step.id == builtin::NATIVE_JOIN_WORKER {
+            match m.group_id.as_ref().and_then(|g| self.state.join_commands.get(g).cloned()) {
+                Some(jc) => jc,
+                None => {
+                    self.toast("所属组还没有 join 命令：先在控制面执行「生成 worker join 命令」");
+                    return;
+                }
+            }
+        } else {
+            match builtin::command_for(&step, &params, m.distro.as_ref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.toast(format!("命令构造失败: {e}"));
+                    return;
+                }
+            }
+        };
+
+        let use_sudo = step.needs_root && !m.is_root;
+        if use_sudo && m.login_password().map(|p| p.is_empty()).unwrap_or(true) {
+            self.toast("注意：非 root 登录但没有可用的 sudo 密码（sudo -S 需要密码）");
+        }
+        let final_cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
+
+        let mut stdin_data = String::new();
+        if use_sudo {
+            if let Some(pw) = m.login_password() {
+                if !pw.is_empty() {
+                    stdin_data.push_str(pw);
+                    stdin_data.push('\n');
+                }
+            }
+        }
+        if let Some(tok) = step.confirm_token.as_deref() {
+            stdin_data.push_str(tok);
+            stdin_data.push('\n');
+        }
+
+        // 上传清单
+        let mut uploads: Vec<(String, Vec<u8>)> = vec![];
+        if let Some(src) = &step.script {
+            match src {
+                ScriptSource::Custom(f) => match custom::custom_script_content(&self.state.settings, f) {
+                    Some(c) => uploads.push((f.clone(), c)),
+                    None => {
+                        self.toast(format!("自定义脚本缺失: {f}（脚本中心里检查目录）"));
+                        return;
+                    }
+                },
+                _ => {
+                    uploads = crate::scripts::prepare_uploads(
+                        &step.embedded_scripts(),
+                        &self.state.settings.proxy,
+                    );
+                }
+            }
+        }
+
+        let req = ExecRequest {
+            command: final_cmd,
+            stdin_data,
+            pty: step.pty,
+            timeout: Duration::from_secs(self.state.settings.exec_timeout_secs.max(30)),
+            no_output_watchdog: if step.caps.netplan_watch {
+                None
+            } else {
+                Some(Duration::from_secs(
+                    self.state.settings.no_output_watchdog_secs.max(30),
+                ))
+            },
+            cancel: None,
+        };
+
+        // 标记运行中
+        if let Some(mm) = self.state.machine_mut(machine_id) {
+            mm.step_states.insert(
+                step_id.to_string(),
+                StepState { status: StepStatus::Running, ..Default::default() },
+            );
+        }
+        self.mark_dirty();
+        let title = step.title.clone();
+        self.spawn_raw(m, title, step_id.to_string(), req, uploads);
+    }
+
+    /// 清理 netplan 残留（可附带"完成后执行"链）
+    pub(crate) fn run_netplan_clean(&mut self, machine_id: &str, then_step: Option<&str>) {
+        let Some(m) = self.state.machine(machine_id).cloned() else {
+            return;
+        };
+        let inner = "pkill -f 'netplan try' || true; sleep 1; rm -f /run/netplan/netplan-try.ready; netplan apply; echo ---VERIFY---; ip -br addr".to_string();
+        let use_sudo = !m.is_root;
+        let cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
+        let mut stdin_data = String::new();
+        if use_sudo {
+            if let Some(pw) = m.login_password() {
+                if !pw.is_empty() {
+                    stdin_data.push_str(pw);
+                    stdin_data.push('\n');
+                }
+            }
+        }
+        let req = ExecRequest {
+            command: cmd,
+            stdin_data,
+            pty: false,
+            timeout: Duration::from_secs(120),
+            no_output_watchdog: None,
+            cancel: None,
+        };
+        let tag = match then_step {
+            Some(s) => format!("netplan-clean:{s}"),
+            None => "netplan-clean".to_string(),
+        };
+        self.spawn_raw(m, "清理 netplan try 残留".into(), tag, req, vec![]);
+    }
+
+    /// 连跑：把勾选步骤按 order 排进该机器的队列并启动第一个
+    /// （失败即停策略跟随全局「失败继续」开关）
+    pub(crate) fn start_run_queue(&mut self, machine_id: &str, step_ids: Vec<String>) {
+        let fail_stop = !self.continue_on_fail;
+        self.start_run_queue_flagged(machine_id, step_ids, fail_stop);
+    }
+
+    /// 指定失败即停策略的连跑入口（快照→销毁链固定失败即停）
+    pub(crate) fn start_run_queue_flagged(
+        &mut self,
+        machine_id: &str,
+        step_ids: Vec<String>,
+        fail_stop: bool,
+    ) {
+        // 无显式批次时自动归入 single 批次（调用方可用 begin/end_batch 显式包裹）
+        if self.batch_ctx.is_none() {
+            self.begin_batch("single");
+        }
+        if let Some(b) = self.batch_ctx.as_mut() {
+            b.steps_by_machine.insert(machine_id.to_string(), step_ids.clone());
+        }
+        let q: VecDeque<String> = step_ids.into_iter().collect();
+        let first = q.front().cloned();
+        self.run_queue.insert(machine_id.to_string(), q);
+        self.queue_nofail.insert(machine_id.to_string(), fail_stop);
+        if let Some(sid) = first {
+            self.launch_step(machine_id, &sid);
+        }
+    }
+
+    /// 队首步骤完成后推进该机器的队列。仅当完成的正是队首步骤时推进，
+    /// 手动执行的其他作业不影响队列节奏
+    fn advance_run_queue(&mut self, machine_id: &str, step_tag: &str, success: bool) {
+        let fail_stop = self.queue_nofail.get(machine_id).copied().unwrap_or(true);
+        let Some(q) = self.run_queue.get_mut(machine_id) else { return };
+        let Some(front) = q.front().cloned() else {
+            self.run_queue.remove(machine_id);
+            self.queue_nofail.remove(machine_id);
+            self.finish_batch_if_idle();
+            return;
+        };
+        if front != step_tag {
+            return;
+        }
+        q.pop_front();
+        if !success && fail_stop {
+            self.run_queue.remove(machine_id);
+            self.queue_nofail.remove(machine_id);
+            if self.continue_on_fail {
+                // 全局开关是"失败继续"但仍中断：只可能是显式 fail_stop 的链（快照→销毁）
+                self.toast("链式执行中断（前置步骤失败，后续步骤不执行）");
+            } else {
+                self.toast("连跑中断（失败即停，可勾选「失败继续」）");
+            }
+            self.finish_batch_if_idle();
+            return;
+        }
+        match q.front().cloned() {
+            Some(next) => self.launch_step(machine_id, &next),
+            None => {
+                self.run_queue.remove(machine_id);
+                self.queue_nofail.remove(machine_id);
+                self.finish_batch_if_idle();
+            }
+        }
+    }
+
+    /// UI 手动清空队列时同步移除失败即停标志
+    pub(crate) fn queue_nofail_remove(&mut self, machine_id: &str) {
+        self.queue_nofail.remove(machine_id);
+    }
+
+    /// 所有队列清空后，把自动开启的批次收尾为"最近批次"（重跑入口用）。
+    /// 注意：显式 begin/end 的调用方（批量页等）自己控制生命周期。
+    pub(crate) fn finish_batch_if_idle(&mut self) {
+        if self.run_queue.is_empty() && self.batch_ctx.is_some() {
+            self.end_batch();
+        }
+    }
+
+    // ---------- 事件泵 ----------
+
+    fn drain_jobs(&mut self) {
+        for ev in self.jobs.drain() {
+            match ev {
+                JobEvent::Log { machine_id, job_id, text } => {
+                    // 串行控制台会话：流量单独走控制台窗口，不进机器日志/输出累积
+                    let is_console = self.kvm.console.as_ref().map(|c| c.job_id) == Some(job_id);
+                    if is_console {
+                        if let Some(c) = self.kvm.console.as_mut() {
+                            c.buf.push(&text);
+                        }
+                        continue;
+                    }
+                    if let Some(e) = self.job_out.get_mut(&job_id) {
+                        if e.len() < JOB_OUT_CAP {
+                            e.push_str(&text);
+                        }
+                    } else {
+                        self.job_out.insert(job_id, text.clone());
+                    }
+                    self.push_log(&machine_id, &text);
+                }
+                JobEvent::NetplanPrompt { machine_id, job_id } => {
+                    if self.netplan.as_ref().map(|d| d.job_id) != Some(job_id) {
+                        self.netplan = Some(NetplanDialog {
+                            machine_id,
+                            job_id,
+                            started: Instant::now(),
+                            seconds: 60,
+                        });
+                    }
+                }
+                JobEvent::Finished { machine_id, job_id, title, result } => {
+                    let out = self.job_out.remove(&job_id).unwrap_or_default();
+                    self.handle_finished(machine_id, job_id, title, result, out);
+                }
+                JobEvent::ImagesTxt { machine_id: _, content } => {
+                    self.backup.editor_text = content;
+                    self.backup.editor_fetching = false;
+                }
+                JobEvent::FilePulled { machine_id: _, hint, data } => {
+                    self.ops.files_pulled = Some((hint, data));
+                    self.toast("文件已拉取，选择保存位置…");
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_finished(
+        &mut self,
+        machine_id: String,
+        job_id: u64,
+        title: String,
+        result: anyhow::Result<crate::ssh::ExecOutcome>,
+        out_text: String,
+    ) {
+        // 取消标记与启动时间须在 remove_handle 之前读取
+        let canceled = self.jobs.was_canceled(job_id);
+        let started = self
+            .jobs
+            .started_unix_of(job_id)
+            .unwrap_or_else(crate::util::now_unix_secs);
+        self.jobs.remove_handle(job_id);
+        if let Some(c) = self.running.get_mut(&machine_id) {
+            *c = c.saturating_sub(1);
+        }
+        if self.netplan.as_ref().map(|d| d.job_id) == Some(job_id) {
+            self.netplan = None;
+        }
+        let step_ctx = self.job_steps.remove(&job_id);
+        let batch_id = self.job_batch.remove(&job_id).unwrap_or(0);
+        let outcome = result.ok();
+        let exit_ok = outcome.as_ref().map(|o| o.ok()).unwrap_or(false);
+
+        let msg = match &outcome {
+            None => format!("[完成] {title}: 执行异常（连接中断？）\n"),
+            Some(o) if o.timed_out => format!("[完成] {title}: 总超时（日志可见进度）\n"),
+            Some(o) if o.watchdog_fired => {
+                format!("[完成] {title}: 无输出超时（疑似卡住；可试「维护操作」清理 netplan 残留）\n")
+            }
+            Some(o) => format!("[完成] {title}: {}\n", o.summary()),
+        };
+        self.push_log(&machine_id, &msg);
+
+        let Some((mid, step_tag)) = step_ctx else { return };
+
+        // ---- 状态判定 ----
+        let mut status = crate::history::classify_outcome(outcome.as_ref(), canceled, &out_text);
+        // 退出码不可靠的步骤（备份系列）：退出 0 但汇总行有失败 → 判失败。
+        // 必须在历史入库前完成，保证历史/徽标/队列三者口径一致
+        if status == crate::history::S_OK {
+            if let Some(step) = self.registry.iter().find(|s| s.id == step_tag) {
+                if step.caps.parse_summary {
+                    if let Some(n) = parse_fail_count(&out_text) {
+                        if n > 0 {
+                            status = crate::history::S_FAILED;
+                        }
+                    }
+                }
+            }
+        }
+        let duration_ms =
+            (crate::util::now_unix_secs().saturating_sub(started)).saturating_mul(1000);
+        let machine_name = self
+            .state
+            .machine(&mid)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| mid.clone());
+        let is_console = step_tag.starts_with("kvm-console");
+        let archive_text = if is_console { String::new() } else { format!("{out_text}{msg}") };
+        let log_name = self
+            .history
+            .archive_log(batch_id, job_id, &step_tag, &archive_text)
+            .unwrap_or_default();
+        let base_summary = match &outcome {
+            None => "执行异常".to_string(),
+            Some(o) => o.summary(),
+        };
+        let hist_summary = if is_console {
+            "串行控制台会话".to_string()
+        } else {
+            match status {
+                crate::history::S_CHANGED => format!("changed ({base_summary})"),
+                crate::history::S_SKIPPED => "skipped".to_string(),
+                _ => base_summary.clone(),
+            }
+        };
+        let _ = self.history.insert(&NewJob {
+            batch_id,
+            machine_id: mid.clone(),
+            machine_name,
+            step_id: step_tag.clone(),
+            title: title.clone(),
+            status,
+            summary: hist_summary,
+            started,
+            duration_ms,
+            log_path: log_name,
+        });
+        // 失败即时提醒（巡检等静默批次除外，那些已有专门提示）
+        if status == crate::history::S_FAILED && !is_console && self.patrol_pending == 0 {
+            let name = self.state.machine(&mid).map(|m| m.name.clone()).unwrap_or_default();
+            self.toast(format!("失败：{name} · {title}"));
+        }
+
+        // ---- 特殊 tag：串行控制台 ----
+        if is_console {
+            if self.kvm.console.as_ref().map(|c| c.job_id) == Some(job_id) {
+                self.kvm.console = None;
+            }
+            self.toast("串行控制台已断开");
+            return;
+        }
+
+        // ---- 特殊 tag：运维台作业 ----
+        if step_tag.starts_with("ops-") {
+            crate::ui::ops::handle_ops_finished(self, &step_tag, &mid, &out_text, exit_ok);
+            return;
+        }
+
+        // ---- 特殊 tag：netplan 预检链 ----
+        if let Some(orig) = step_tag.strip_prefix("preflight-lock:") {
+            if !exit_ok {
+                self.toast("netplan 预检执行失败，已跳过本次操作");
+                return;
+            }
+            if out_text.contains("LOCKED") {
+                self.pending_step = Some((mid.clone(), orig.to_string()));
+                self.confirm = Some(ConfirmDialog {
+                    title: "检测到 netplan try 残留".into(),
+                    body: "存在残留的 netplan try 进程/锁（/run/netplan/netplan-try.ready），\n会挡住本次网络操作（正是之前 unbridge 卡死的原因）。\n\n将执行清理三步：pkill netplan try → 删除 ready 锁 → netplan apply，然后继续执行原操作？"
+                        .into(),
+                    yes_label: "清理并继续".into(),
+                    action: ConfirmAction::CleanThenRun,
+                });
+            } else {
+                self.launch_step(&mid, orig);
+            }
+            return;
+        }
+        if let Some(orig) = step_tag.strip_prefix("netplan-clean:") {
+            let ok = exit_ok && out_text.contains("---VERIFY---");
+            if ok {
+                self.toast("netplan 残留已清理（详见日志）");
+                let orig = orig.to_string();
+                self.launch_step(&mid, &orig);
+            } else {
+                self.toast("清理未完成，请查看日志（可能需要物理控制台处理）");
+            }
+            return;
+        }
+        if step_tag == "netplan-clean" {
+            if exit_ok {
+                self.toast("netplan 残留已清理（详见日志）");
+            } else {
+                self.toast("清理未完成，请查看日志");
+            }
+            return;
+        }
+
+        // ---- 特殊 tag：KVM 虚拟机清单 ----
+        if step_tag == "kvm-inventory" {
+            self.kvm.inventory_loading = false;
+            let vms = crate::ui::kvm::parse_inventory(&out_text);
+            let n = vms.len();
+            self.kvm.inventory.insert(mid.clone(), vms);
+            self.kvm.storage.insert(mid.clone(), crate::ui::kvm::parse_storage(&out_text));
+            self.toast(format!("虚拟机清单已更新（{n} 台）"));
+            self.push_log(&mid, &format!("[ok] 虚拟机清单：{n} 台\n"));
+            return;
+        }
+
+        // 仅注册表中的真实步骤继续走徽标/钩子/队列逻辑
+        if !self.registry.iter().any(|s| s.id == step_tag) {
+            return;
+        }
+
+        // 状态契约：ok/changed/skipped 都算成功（parse_summary 复核已提前完成）
+        let success = matches!(
+            status,
+            crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
+        );
+
+        if success {
+            match step_tag.as_str() {
+                builtin::NATIVE_DETECT => {
+                    let quiet = self.patrol_pending > 0;
+                    if quiet {
+                        self.patrol_pending -= 1;
+                    }
+                    self.apply_detect_result_quiet(&mid, &out_text, quiet);
+                }
+                "static-ip" => self.apply_host_update(&mid),
+                "join-cp" => self.apply_join_capture(&mid, &out_text),
+                "kvm-create" => self.apply_vm_pass(&mid, &out_text),
+                _ => {}
+            }
+        }
+
+        if !success && step_tag == builtin::NATIVE_DETECT && self.patrol_pending > 0 {
+            self.patrol_pending -= 1;
+            self.push_log(&mid, "[ERROR] 巡检：探测/体检失败\n");
+            let name = self
+                .state
+                .machine(&mid)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.toast(format!("巡检异常：机器 {name} 探测失败（看日志）"));
+        }
+
+        if let Some(m) = self.state.machine_mut(&mid) {
+            let summary = match status {
+                crate::history::S_CHANGED => format!("changed ({base_summary})"),
+                crate::history::S_SKIPPED => "skipped".to_string(),
+                _ => base_summary.clone(),
+            };
+            let st = match status {
+                crate::history::S_OK => StepStatus::Ok,
+                crate::history::S_CHANGED => StepStatus::Changed,
+                crate::history::S_SKIPPED => StepStatus::Skipped,
+                crate::history::S_CANCELED => StepStatus::Canceled,
+                _ => StepStatus::Failed,
+            };
+            m.step_states.insert(
+                step_tag.clone(),
+                StepState {
+                    status: st,
+                    finished_at: crate::util::now_string(),
+                    exit_code: outcome.as_ref().and_then(|o| o.exit_code),
+                    summary,
+                },
+            );
+        }
+        self.mark_dirty();
+        // KVM 生命周期操作成功后待刷新清单（等该机器作业清零再触发）
+        if step_tag.starts_with("kvm-")
+            && matches!(status, crate::history::S_OK | crate::history::S_CHANGED)
+        {
+            self.kvm_refresh_after = true;
+        }
+        self.advance_run_queue(&mid, &step_tag, success);
+    }
+
+    fn apply_detect_result_quiet(
+        &mut self,
+        machine_id: &str,
+        out: &str,
+        quiet: bool,
+    ) {
+        if !quiet {
+            return self.apply_detect_result(machine_id, out);
+        }
+        let arch = out
+            .split("---ARCH---")
+            .nth(1)
+            .and_then(|s| s.split("---ROUTE---").next())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let os_part = out.split("---ARCH---").next().unwrap_or("");
+        let mut info = crate::scripts::parse_os_release(os_part);
+        info.arch = arch;
+        if info.pretty.is_empty() {
+            info.pretty = format!("{} {}", info.id, info.version);
+        }
+        let health = out
+            .split("---HEALTH---")
+            .nth(1)
+            .map(crate::steps::builtin::parse_health)
+            .unwrap_or_default();
+        let (dok, pok) = (health.direct_ok, health.proxy_ok);
+        if let Some(m) = self.state.machine_mut(machine_id) {
+            m.distro = Some(info);
+            m.health = Some(health);
+        }
+        self.mark_dirty();
+        if !dok && !pok {
+            let name = self
+                .state
+                .machine(machine_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.toast(format!("巡检异常：{name} 直连与代理均不通"));
+        } else {
+            self.push_log(
+                machine_id,
+                &format!(
+                    "[ok] 巡检通过：直连:{} 代理:{}\n",
+                    if dok { "✓" } else { "✗" },
+                    if pok { "✓" } else { "✗" }
+                ),
+            );
+        }
+    }
+
+    fn apply_detect_result(&mut self, machine_id: &str, out: &str) {
+        let arch = out
+            .split("---ARCH---")
+            .nth(1)
+            .and_then(|s| s.split("---ROUTE---").next())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let os_part = out.split("---ARCH---").next().unwrap_or("");
+        let mut info = crate::scripts::parse_os_release(os_part);
+        info.arch = arch;
+        if info.pretty.is_empty() {
+            info.pretty = format!("{} {}", info.id, info.version);
+        }
+        let health = out
+            .split("---HEALTH---")
+            .nth(1)
+            .map(crate::steps::builtin::parse_health)
+            .unwrap_or_default();
+
+        let reg = self.registry.clone();
+        let mut summary = String::new();
+        if let Some(m) = self.state.machine_mut(machine_id) {
+            m.distro = Some(info.clone());
+            m.health = Some(health.clone());
+            if let Some(need) = health.proxy_needed() {
+                if need {
+                    m.enabled_steps.insert("proxy".into());
+                } else {
+                    m.enabled_steps.remove("proxy");
+                }
+            }
+            for sid in m.enabled_steps.clone() {
+                crate::steps::ensure_params(m, &sid, &reg);
+            }
+            summary = format!(
+                "{} · {}；直连:{} 代理:{}",
+                info.pretty,
+                info.arch,
+                if health.direct_ok { "✓" } else { "✗" },
+                if health.proxy_ok { "✓" } else { "✗" }
+            );
+        }
+        self.mark_dirty();
+        self.toast(format!("探测完成: {summary}"));
+    }
+
+    fn apply_host_update(&mut self, machine_id: &str) {
+        let new_ip = self
+            .state
+            .machine(machine_id)
+            .and_then(|m| m.params.get("static-ip").and_then(|p| p.get("ip")).cloned())
+            .map(|v| v.split('/').next().unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(ip) = new_ip else { return };
+        let changed = self
+            .state
+            .machine(machine_id)
+            .map(|m| m.host != ip)
+            .unwrap_or(false);
+        if changed {
+            if let Some(m) = self.state.machine_mut(machine_id) {
+                m.host = ip.clone();
+            }
+            self.mark_dirty();
+            let mid = machine_id.to_string();
+            let pool = self.pool.clone();
+            self.jobs_rt_spawn(async move { pool.drop_machine(&mid).await });
+            self.toast(format!("静态 IP 已生效：机器地址更新为 {ip}，连接池已重置"));
+        }
+    }
+
+    fn apply_join_capture(&mut self, machine_id: &str, out: &str) {
+        let Some(jc) = builtin::parse_join_command(out) else {
+            self.toast("未在输出中找到 kubeadm join 命令");
+            return;
+        };
+        let gid = self.state.machine(machine_id).and_then(|m| m.group_id.clone());
+        match gid {
+            Some(g) => {
+                self.state.join_commands.insert(g, jc.clone());
+                self.mark_dirty();
+                self.toast("已捕获 join 命令并存入所属组（批量页可一键下发 worker）");
+                self.push_log(machine_id, &format!("[ok] join 命令: {jc}\n"));
+            }
+            None => {
+                self.toast("机器未分组，join 命令无法保存（先给它分组）");
+            }
+        }
+    }
+
+    fn apply_vm_pass(&mut self, machine_id: &str, out: &str) {
+        if let Some(pw) = builtin::parse_vm_password(out) {
+            let note = format!("[VM 随机密码] {pw}（{}）\n", crate::util::now_string());
+            if let Some(m) = self.state.machine_mut(machine_id) {
+                m.notes.push_str(&note);
+            }
+            self.mark_dirty();
+            self.toast(format!("VM 创建完成，随机密码: {pw}（已存入机器备注）"));
+        }
+    }
+
+    fn jobs_rt_spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.jobs.spawn_future(fut);
+    }
+
+    // ---------- 顶层绘制（实现在 ui/ 模块） ----------
+
+    fn draw_top_bar(&mut self, root: &mut egui::Ui) {
+        ui::draw_top_bar(self, root);
+    }
+    fn draw_side_panel(&mut self, root: &mut egui::Ui) {
+        ui::machines::side_panel(self, root);
+    }
+    fn draw_central(&mut self, root: &mut egui::Ui) {
+        ui::draw_central(self, root);
+    }
+    fn draw_logs_panel(&mut self, root: &mut egui::Ui) {
+        ui::logs::bottom_panel(self, root);
+    }
+    fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        ui::draw_dialogs(self, ctx);
+    }
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        ui::draw_toasts(self, ctx);
+    }
+}
+
+/// 解析备份脚本汇总行里的 "失败: N"（兼容 "失败:12" 与 "失败: 12" 两种排版）
+pub(crate) fn parse_fail_count(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for (i, t) in toks.iter().enumerate() {
+            if *t == "失败:" {
+                if let Some(next) = toks.get(i + 1) {
+                    if let Ok(n) = next.parse::<u32>() {
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            } else if let Some(r) = t.strip_prefix("失败:") {
+                if let Ok(n) = r.parse::<u32>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}

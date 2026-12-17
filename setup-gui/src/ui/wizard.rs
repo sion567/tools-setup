@@ -1,0 +1,422 @@
+//! 单机装机向导：步骤卡片（三态）、连跑、参数表单。
+//! step_card 是共享渲染器，KVM/备份页复用。
+
+use crate::app::App;
+use crate::model::{StepStatus};
+use crate::steps::builtin;
+use crate::steps::schema::{ParamType, StepDef};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub struct WizardState {
+    pub expanded: BTreeSet<String>,
+    pub preview: Option<(String, String)>,
+}
+
+pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
+    let Some(machine_id) = app.selected.clone() else {
+        ui.vertical_centered(|ui| {
+            ui.add_space(60.0);
+            ui.label("← 从左侧添加或选择一台机器");
+        });
+        return;
+    };
+    let Some(m) = app.state.machine(&machine_id).cloned() else {
+        return;
+    };
+
+    // ---- 机器头 ----
+    ui.horizontal(|ui| {
+        ui.heading(format!("{}", m.name));
+        if let Some(d) = &m.distro {
+            let (family_tag, color) = match d.family {
+                Some(crate::model::Family::Deb) => ("apt 系", egui::Color32::from_rgb(80, 140, 220)),
+                Some(crate::model::Family::Rhel) => ("yum/dnf 系", egui::Color32::from_rgb(220, 130, 60)),
+                None => ("未知家族", egui::Color32::GRAY),
+            };
+            ui.label(
+                egui::RichText::new(format!(" {family_tag} "))
+                    .color(egui::Color32::WHITE)
+                    .background_color(color),
+            );
+            ui.label(egui::RichText::new(format!("{} · {}", d.pretty, d.arch)).weak());
+        } else {
+            ui.label(egui::RichText::new("（未探测发行版，先跑「探测 + 连通性体检」）").weak());
+        }
+        if let Some(h) = &m.health {
+            let tag = if h.direct_ok {
+                "直连 ✓"
+            } else if h.proxy_ok {
+                "仅代理可达"
+            } else {
+                "均不通"
+            };
+            let color = if h.direct_ok || h.proxy_ok {
+                egui::Color32::from_rgb(60, 160, 90)
+            } else {
+                egui::Color32::from_rgb(200, 70, 70)
+            };
+            ui.label(egui::RichText::new(format!(" {tag} ")).color(egui::Color32::WHITE).background_color(color))
+                .on_hover_text(&h.detail);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(format!("{}@{}:{}", m.username, m.host, m.port)).on_hover_text(&m.notes);
+        // 模板切换（本地值，变化即应用）
+        let mut tpl = m.template_id.clone();
+        egui::ComboBox::from_id_salt(("tpl", machine_id.clone()))
+            .selected_text(
+                builtin::templates()
+                    .iter()
+                    .find(|(id, _, _)| *id == tpl)
+                    .map(|(_, l, _)| *l)
+                    .unwrap_or(tpl.as_str()),
+            )
+            .show_ui(ui, |ui| {
+                for (id, label, _) in builtin::templates() {
+                    ui.selectable_value(&mut tpl, id.to_string(), label);
+                }
+            });
+        if ui.small_button("重新探测/体检").clicked() {
+            app.launch_step(&machine_id, builtin::NATIVE_DETECT);
+        }
+        if tpl != m.template_id {
+            let reg = app.registry.clone();
+            if let Some(mm) = app.state.machine_mut(&machine_id) {
+                mm.template_id = tpl.clone();
+                crate::steps::apply_template(mm, &reg, &tpl);
+            }
+            app.mark_dirty();
+            app.toast(format!("已应用模板：{}", tpl));
+        }
+    });
+    ui.separator();
+
+    // ---- 连跑控制 ----
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut app.continue_on_fail, "失败继续");
+        if ui.button("连跑勾选步骤").clicked() {
+            let reg_order: Vec<String> = app.registry.iter().map(|s| s.id.clone()).collect();
+            let m2 = app.state.machine(&machine_id).cloned();
+            if let Some(m2) = m2 {
+                let steps: Vec<String> = reg_order
+                    .into_iter()
+                    .filter(|sid| m2.enabled_steps.contains(sid))
+                    .collect();
+                if steps.is_empty() {
+                    app.toast("没有勾选任何步骤");
+                } else {
+                    // start_run_queue 会替换该机器的队列；不动其他机器的队列
+                    app.start_run_queue(&machine_id, steps);
+                }
+            }
+        }
+        let queued = app.run_queue.get(&machine_id).map(|q| q.len()).unwrap_or(0);
+        if queued > 0 {
+            ui.label(format!("队列 {queued} 步…"));
+            if ui.small_button("× 清空队列").clicked() {
+                app.run_queue.remove(&machine_id);
+                app.queue_nofail_remove(&machine_id);
+                app.finish_batch_if_idle();
+            }
+        }
+        let running = app.running.get(&machine_id).copied().unwrap_or(0);
+        if running > 0 && ui.button(format!("停止全部作业({running})")).clicked() {
+            app.jobs.cancel_all_for_machine(&machine_id);
+        }
+    });
+    ui.separator();
+
+    // ---- 步骤卡片 ----
+    let registry = app.registry.clone();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for step in &registry {
+            // 向导只显示流水线步骤（KVM/备份在各自页）
+            if step.id.starts_with("kvm-") || step.id.starts_with("bk-") {
+                continue;
+            }
+            if !step.applies_to(m.distro.as_ref(), m.role) {
+                continue;
+            }
+            step_card(app, ui, &machine_id, step);
+            ui.add_space(4.0);
+        }
+    });
+}
+
+// ---------- 共享步骤卡片 ----------
+
+fn status_badge(
+    ui: &mut egui::Ui,
+    state: Option<&crate::model::StepState>,
+    running_now: bool,
+) {
+    let (text, color) = match state.map(|s| s.status) {
+        _ if running_now => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
+        Some(StepStatus::Ok) => ("成功", egui::Color32::from_rgb(70, 180, 100)),
+        Some(StepStatus::Changed) => ("已变更", egui::Color32::from_rgb(60, 180, 190)),
+        Some(StepStatus::Failed) => ("失败", egui::Color32::from_rgb(220, 80, 80)),
+        Some(StepStatus::Skipped) => ("已跳过", egui::Color32::GRAY),
+        Some(StepStatus::Canceled) => ("已取消", egui::Color32::from_rgb(220, 160, 70)),
+        Some(StepStatus::Running) => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
+        _ => ("未执行", egui::Color32::GRAY),
+    };
+    ui.label(egui::RichText::new(text).color(color));
+}
+
+/// 渲染一个步骤卡片（向导 / KVM / 备份页共用）
+pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step: &StepDef) {
+    let Some(m) = app.state.machine(machine_id).cloned() else { return };
+    let enabled = m.enabled_steps.contains(&step.id);
+    let state = m.step_states.get(&step.id);
+    let running_now = state.map(|s| s.status == StepStatus::Running).unwrap_or(false);
+
+    let mut changed = false;
+    let mut enabled2 = enabled;
+
+    egui::Grid::new(("card", machine_id, step.id.clone()))
+        .num_columns(3)
+        .spacing([6.0, 2.0])
+        .show(ui, |ui| {
+            if ui.checkbox(&mut enabled2, "").changed() {
+                changed = true;
+            }
+            status_badge(ui, state, running_now);
+            // 标题行（点击标题展开/收起）
+            ui.horizontal(|ui| {
+                let expanded = app.wizard.expanded.contains(&step.id);
+                let title = egui::RichText::new(step.title.as_str()).strong();
+                if ui.selectable_label(expanded, title).clicked() {
+                    if expanded {
+                        app.wizard.expanded.remove(&step.id);
+                    } else {
+                        app.wizard.expanded.insert(step.id.clone());
+                    }
+                }
+                // 体检驱动的代理建议徽标
+                if step.suggest_skip_if_direct {
+                    if let Some(h) = &m.health {
+                        if h.direct_ok {
+                            ui.label(
+                                egui::RichText::new(" 直连可达·建议跳过 ")
+                                    .small()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(60, 160, 90)),
+                            );
+                        } else if h.proxy_ok {
+                            ui.label(
+                                egui::RichText::new(" 建议执行 ")
+                                    .small()
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(210, 140, 40)),
+                            );
+                        }
+                    }
+                }
+                if let Some(s) = state {
+                    if !s.summary.is_empty() {
+                        let (txt, color) = match s.status {
+                            StepStatus::Ok => (s.summary.clone(), egui::Color32::from_rgb(70, 180, 100)),
+                            StepStatus::Failed => (s.summary.clone(), egui::Color32::from_rgb(220, 80, 80)),
+                            _ => (s.summary.clone(), egui::Color32::GRAY),
+                        };
+                        ui.label(egui::RichText::new(txt).color(color).small());
+                        if !s.finished_at.is_empty() {
+                            ui.label(egui::RichText::new(s.finished_at.as_str()).weak().small());
+                        }
+                    }
+                }
+                if running_now {
+                    ui.spinner();
+                }
+            });
+            ui.end_row();
+        });
+
+    if changed {
+        let reg = app.registry.clone();
+        if let Some(mm) = app.state.machine_mut(machine_id) {
+            if enabled2 {
+                mm.enabled_steps.insert(step.id.clone());
+            } else {
+                mm.enabled_steps.remove(&step.id);
+            }
+        }
+        if enabled2 {
+            if let Some(mm) = app.state.machine_mut(machine_id) {
+                crate::steps::ensure_params(mm, &step.id, &reg);
+            }
+        }
+        app.mark_dirty();
+    }
+
+    // ---- 展开区 ----
+    if app.wizard.expanded.contains(&step.id) {
+        #[allow(deprecated)] // ui.indent 需要 Id
+        let indent_id = egui::Id::new(("indent", machine_id.to_string(), step.id.clone()));
+        ui.indent(indent_id, |ui| {
+            if !step.description.is_empty() {
+                ui.label(egui::RichText::new(step.description.as_str()).weak());
+            }
+            ui.add_space(2.0);
+
+            // 参数表单
+            if !step.params.is_empty() {
+                let mut params = m.params.get(&step.id).cloned().unwrap_or_default();
+                egui::Grid::new(("params", machine_id, step.id.clone()))
+                    .num_columns(2)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        for p in &step.params {
+                            ui.label(&p.label);
+                            let mut val =
+                                params.get(&p.key).cloned().unwrap_or_else(|| p.default_value());
+                            match &p.ptype {
+                                ParamType::Text { prefix, .. } => {
+                                    let mut fe = egui::TextEdit::singleline(&mut val)
+                                        .desired_width(240.0);
+                                    if !p.help.is_empty() {
+                                        fe = fe.hint_text(&p.help);
+                                    }
+                                    ui.add(fe);
+                                    if let Some(px) = prefix {
+                                        ui.label(egui::RichText::new(format!("(前缀 {px})")).weak().small());
+                                    }
+                                }
+                                ParamType::Select { options } => {
+                                    egui::ComboBox::from_id_salt(("param", machine_id.to_string(), step.id.clone(), p.key.clone()))
+                                        .selected_text(
+                                            options
+                                                .iter()
+                                                .find(|(v, _)| *v == val)
+                                                .map(|(_, l)| l.as_str())
+                                                .unwrap_or(&val),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in options {
+                                                ui.selectable_value(&mut val, v.clone(), l);
+                                            }
+                                        });
+                                }
+                                ParamType::Checkbox { flag, .. } => {
+                                    let mut b = val == "true";
+                                    ui.checkbox(&mut b, flag);
+                                    val = if b { "true".into() } else { "false".into() };
+                                }
+                            }
+                            params.insert(p.key.clone(), val);
+                            ui.end_row();
+                        }
+                    });
+                if params != m.params.get(&step.id).cloned().unwrap_or_default() {
+                    if let Some(mm) = app.state.machine_mut(machine_id) {
+                        mm.params.insert(step.id.clone(), params.clone());
+                    }
+                    app.mark_dirty();
+                }
+            }
+
+            ui.horizontal(|ui| {
+                if ui.button("预览命令").clicked() {
+                    let cmd = preview_command(app, machine_id, step);
+                    app.wizard.preview = Some((step.id.clone(), cmd));
+                }
+                let run_label = match step.danger {
+                    crate::steps::schema::Danger::Destructive => {
+                        egui::RichText::new("! 执行此步骤（有风险）").color(egui::Color32::from_rgb(230, 90, 90))
+                    }
+                    crate::steps::schema::Danger::Warn => {
+                        egui::RichText::new("执行此步骤").color(egui::Color32::from_rgb(230, 170, 60))
+                    }
+                    _ => egui::RichText::new("▶ 执行此步骤"),
+                };
+                if ui.button(run_label).clicked() {
+                    request_run(app, machine_id, &step.id);
+                }
+            });
+
+            if let Some((sid, cmd)) = &app.wizard.preview {
+                if sid == &step.id {
+                    let mut shown = cmd.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut shown)
+                            .code_editor()
+                            .desired_rows(2)
+                            .desired_width(720.0),
+                    );
+                }
+            }
+        });
+        ui.separator();
+    }
+}
+
+fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
+    let Some(m) = app.state.machine(machine_id) else { return String::new() };
+    if step.native {
+        if step.id == builtin::NATIVE_DETECT {
+            return format!(
+                "{}; echo ---HEALTH---; {}",
+                builtin::DETECT_CMD,
+                builtin::health_cmd(&app.state.settings.health_url, &app.state.settings.proxy)
+            );
+        }
+        if step.id == builtin::NATIVE_JOIN_WORKER {
+            return m
+                .group_id
+                .as_ref()
+                .and_then(|g| app.state.join_commands.get(g).cloned())
+                .unwrap_or_else(|| "<所属组尚无 join 命令>".into());
+        }
+        return String::new();
+    }
+    let params = m.params.get(&step.id).cloned().unwrap_or_default();
+    match builtin::command_for(step, &params, m.distro.as_ref()) {
+        Ok(c) => crate::steps::schema::wrap_final(
+            &c,
+            step.needs_root && !m.is_root,
+            false,
+        ),
+        Err(e) => format!("<构造失败: {e}>"),
+    }
+}
+
+/// 执行入口：危险操作先弹确认
+pub(crate) fn request_run(app: &mut App, machine_id: &str, step_id: &str) {
+    let Some(step) = app.registry.iter().find(|s| s.id == step_id).cloned() else { return };
+    let m = app.state.machine(machine_id).cloned();
+    use crate::steps::schema::Danger;
+    match step.danger {
+        Danger::Normal => app.launch_step(machine_id, step_id),
+        Danger::Warn => {
+            app.confirm = Some(crate::app::ConfirmDialog {
+                title: format!("执行：{}", step.title),
+                body: format!("{}可能修改机器配置（脚本会自动备份原配置）。继续？", step.description),
+                yes_label: "执行".into(),
+                action: crate::app::ConfirmAction::RunStep {
+                    machine_id: machine_id.to_string(),
+                    step_id: step_id.to_string(),
+                },
+            });
+        }
+        Danger::Destructive => {
+            let body = if step_id == "reset" {
+                "kubeadm reset 会销毁该节点上的整个集群（工作负载/证书/etcd）。确认执行？".to_string()
+            } else if step_id == "kvm-uninstall" {
+                "卸载 KVM（可选删除全部 VM 磁盘）。确认执行？".to_string()
+            } else {
+                format!("{} 是不可恢复操作。确认执行？", step.title)
+            };
+            app.confirm = Some(crate::app::ConfirmDialog {
+                title: format!("! {}", step.title),
+                body,
+                yes_label: "确认执行".into(),
+                action: crate::app::ConfirmAction::RunStep {
+                    machine_id: machine_id.to_string(),
+                    step_id: step_id.to_string(),
+                },
+            });
+        }
+    }
+    let _ = m;
+}

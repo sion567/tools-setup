@@ -1,0 +1,5 @@
+# 脚本和清单要在 Linux 上执行，强制 LF；
+# 否则 Windows 上 core.autocrlf=true 会在 checkout 时把文件转成 CRLF，脚本在 Linux 上报错
+*.sh               text eol=lf
+images.txt         text eol=lf
+images.txt.example text eol=lf

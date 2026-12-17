@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# ============================================================
+# setup-deb.sh —— Debian/Ubuntu 系工具链
+#                 apt 换源 + Docker + Kubernetes
+# （与 RHEL 系的 setup-rhel.sh 结构对称，一个文件管全家）
+#
+# 用法:
+#   sudo bash setup-deb.sh mirror [1|2|3|4|域名]    # apt 源换国内镜像
+#        1)阿里(默认) 2)清华 3)中科大 4)官方(恢复)
+#   sudo bash setup-deb.sh docker [1|2|3|4|域名] [--test]   # 装 Docker CE
+#        1)阿里 2)清华 3)中科大 4)download.docker.com(官方)
+#   sudo bash setup-deb.sh k8s [-k 1.34]            # 装 kubelet/kubeadm/kubectl
+#   sudo bash setup-deb.sh runtime                  # containerd 配置(必做!)
+#   sudo bash setup-deb.sh init [-a IP] [-c CIDR] [--disable-swap]
+#   sudo bash setup-deb.sh cni | join | status | reset [-y] | version | help
+#
+# 支持发行版: Ubuntu 18.04+ / Debian 11+（含 ID_LIKE 衍生版识别）
+# Debian 10 及更老不支持（安全源命名规则不同）
+#
+# 三条通道自动打通:
+#   apt 源           -> deb822 文件（国内镜像可选）
+#   GPG/文件下载      -> 自动复用 apt 已配置的代理（95proxy）
+#   docker/k8s 镜像   -> daemon 代理 + registry.aliyuncs.com/google_containers
+#
+# 注意: 本文件注释为中文；运行时输出保持英文，避免终端乱码
+# ============================================================
+set -Eeuo pipefail
+
+VERSION="1.0"
+K8S_SERIES_DEFAULT="1.34"
+PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
+IMAGE_REPO="registry.aliyuncs.com/google_containers"
+CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+
+# 调试模式: sudo DEBUG=1 bash setup-deb.sh <action> ...
+if [ "${DEBUG:-0}" = "1" ]; then
+    set -x
+fi
+
+die() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+on_error() {
+    local rc=$1 cmd=$2 line=$3
+    echo "" >&2
+    echo "[ERROR] setup-deb.sh v$VERSION aborted (exit code $rc) at line $line" >&2
+    echo "        failed command: $cmd" >&2
+    echo "        debug: sudo DEBUG=1 bash $0 <action> ..." >&2
+    exit "$rc"
+}
+trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
+}
+
+# ---------- 识别发行版（mirror/docker/k8s 三个动作都要用） ----------
+detect_distro() {
+    [ -r /etc/os-release ] || die "/etc/os-release not found"
+    . /etc/os-release
+    DIST="${ID:-}"
+    case $DIST in
+        ubuntu|debian) ;;
+        *)
+            case "${ID_LIKE:-}" in
+                *ubuntu*) DIST=ubuntu ;;
+                *debian*) DIST=debian ;;
+                *) die "Ubuntu/Debian only, detected: ${DIST:-unknown} ${VERSION_ID:-}" ;;
+            esac ;;
+    esac
+    CODENAME="${VERSION_CODENAME:-}"
+    [ -n "$CODENAME" ] || die "Cannot read VERSION_CODENAME"
+    if [ "$DIST" = "debian" ]; then
+        MAJOR="${VERSION_ID%%.*}"
+        [[ "$MAJOR" =~ ^[0-9]+$ ]] || MAJOR=13
+        (( MAJOR >= 11 )) || die "Debian $MAJOR not supported (security suite naming changed in 11)"
+    fi
+}
+
+# 复用 apt 已配置的代理（95proxy）: curl/wget 只认环境变量，sudo 会丢 export
+use_apt_proxy() {
+    local p
+    p=$(apt-config dump 2>/dev/null \
+        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    [ -z "$p" ] && p=$(apt-config dump 2>/dev/null \
+        | awk '$1 ~ /^Acquire::https::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    if [ -n "$p" ]; then
+        export http_proxy="$p" https_proxy="$p"
+        echo "Using apt-configured proxy for downloads: $p"
+    fi
+}
+
+# ---------- mirror: apt 源换国内镜像 ----------
+do_mirror() {
+    need_root "$@"
+    detect_distro
+
+    # 官方源地址按发行版自动区分
+    local official="archive.ubuntu.com"
+    [ "$DIST" = "debian" ] && official="deb.debian.org"
+
+    # 仓库布局按发行版分支（Ubuntu 的 security 与主仓库同路径；Debian 独立）
+    local repo_path="/ubuntu" sec_path="/ubuntu" keyring="ubuntu-archive-keyring.gpg"
+    local components="main restricted universe multiverse"
+    if [ "$DIST" = "debian" ]; then
+        repo_path="/debian"
+        sec_path="/debian-security"
+        keyring="debian-archive-keyring.gpg"
+        components="main contrib non-free non-free-firmware"
+        (( MAJOR >= 12 )) || components="main contrib non-free"
+    fi
+
+    # 选镜像
+    local arg="${1:-}" choice MIRROR=""
+    case "$arg" in
+        "")
+            if [[ -t 0 ]]; then
+                echo "Select apt mirror:"
+                echo "  1) mirrors.aliyun.com             (Aliyun, default)"
+                echo "  2) mirrors.tuna.tsinghua.edu.cn   (Tsinghua TUNA)"
+                echo "  3) mirrors.ustc.edu.cn            (USTC)"
+                echo "  4) $official   (official, restore)"
+                echo "  0) enter a custom host"
+                read -r -p "Choice [1]: " choice || choice=""
+                case "${choice:-1}" in
+                    1|"") MIRROR="mirrors.aliyun.com" ;;
+                    2)    MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+                    3)    MIRROR="mirrors.ustc.edu.cn" ;;
+                    4)    MIRROR="$official" ;;
+                    0)    read -r -p "Mirror host: " choice
+                          [ -n "$choice" ] || die "Empty host"
+                          MIRROR="$choice" ;;
+                    *)    die "Invalid choice: $choice" ;;
+                esac
+            else
+                MIRROR="mirrors.aliyun.com"
+                echo "Non-interactive session, using default mirror: $MIRROR"
+            fi ;;
+        1) MIRROR="mirrors.aliyun.com" ;;
+        2) MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+        3) MIRROR="mirrors.ustc.edu.cn" ;;
+        4) MIRROR="$official" ;;
+        *) MIRROR="$arg" ;;
+    esac
+    echo "[setup-deb.sh v$VERSION]"
+    echo "Detected: $DIST ${VERSION_ID:-?} ($CODENAME) -> mirror: $MIRROR"
+
+    use_apt_proxy
+
+    # 备份（带时间戳，重复运行不覆盖旧备份）
+    local deb822="/etc/apt/sources.list.d/${DIST}.sources" legacy=/etc/apt/sources.list
+    local ts backup_dir
+    ts=$(date +%Y%m%d-%H%M%S)
+    backup_dir="/etc/apt/sources-backup-$ts"
+    mkdir -p "$backup_dir"
+    [ -f "$deb822" ] && cp -a "$deb822" "$backup_dir/" || true
+    [ -f "$legacy" ] && cp -a "$legacy" "$backup_dir/" || true
+    echo "Backed up to $backup_dir"
+
+    # 停用遗留的一行式源，避免新旧两套并存导致源重复
+    if [ -f "$legacy" ] && grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]' "$legacy"; then
+        mv "$legacy" "$legacy.disabled"
+        echo "Renamed $legacy -> $legacy.disabled"
+    fi
+
+    mkdir -p /etc/apt/sources.list.d
+    cat > "$deb822" <<EOF
+Types: deb
+URIs: https://${MIRROR}${repo_path}/
+Suites: ${CODENAME} ${CODENAME}-updates ${CODENAME}-backports
+Components: ${components}
+Signed-By: /usr/share/keyrings/${keyring}
+
+Types: deb
+URIs: https://${MIRROR}${sec_path}/
+Suites: ${CODENAME}-security
+Components: ${components}
+Signed-By: /usr/share/keyrings/${keyring}
+EOF
+    chmod 644 "$deb822"
+    echo "New sources written -> $deb822"
+
+    echo "Running apt-get update ..."
+    apt-get update
+}
+
+# ---------- docker: 安装 Docker CE ----------
+do_docker() {
+    need_root "$@"
+    detect_distro
+
+    local arg="" test=0 choice MIRROR=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --test) test=1 ;;
+            *) arg=$1 ;;
+        esac
+        shift
+    done
+    case "$arg" in
+        "")
+            if [[ -t 0 ]]; then
+                echo "Select Docker apt mirror:"
+                echo "  1) mirrors.aliyun.com             (Aliyun, default)"
+                echo "  2) mirrors.tuna.tsinghua.edu.cn   (Tsinghua TUNA)"
+                echo "  3) mirrors.ustc.edu.cn            (USTC)"
+                echo "  4) download.docker.com            (official)"
+                read -r -p "Choice [1]: " choice || choice=""
+                case "${choice:-1}" in
+                    1|"") MIRROR="mirrors.aliyun.com" ;;
+                    2)    MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+                    3)    MIRROR="mirrors.ustc.edu.cn" ;;
+                    4)    MIRROR="download.docker.com" ;;
+                    *)    die "Invalid choice: $choice" ;;
+                esac
+            else
+                MIRROR="mirrors.aliyun.com"
+                echo "Non-interactive session, using default mirror: $MIRROR"
+            fi ;;
+        1) MIRROR="mirrors.aliyun.com" ;;
+        2) MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+        3) MIRROR="mirrors.ustc.edu.cn" ;;
+        4) MIRROR="download.docker.com" ;;
+        *) MIRROR="$arg" ;;
+    esac
+
+    # docker-ce 仓库路径按发行版分支: linux/ubuntu 与 linux/debian
+    local repo_os="$DIST"
+
+    use_apt_proxy
+
+    echo "Installing prerequisites (ca-certificates curl gnupg) ..."
+    apt-get install -y ca-certificates curl gnupg
+
+    local backup_dir="/var/backups/docker-config/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$backup_dir" /etc/apt/keyrings
+    [ -f /etc/apt/sources.list.d/docker.sources ] \
+        && cp -a /etc/apt/sources.list.d/docker.sources "$backup_dir/" || true
+
+    # 代号新旧回退: Ubuntu 回 noble、Debian 回 bookworm（镜像站同步滞后的通行做法）
+    local suite="$CODENAME" fallback="noble"
+    [ "$DIST" = "debian" ] && fallback="bookworm"
+    if command -v wget >/dev/null 2>&1; then
+        if ! wget -q --spider --tries=1 --timeout=8 \
+            "https://${MIRROR}/docker-ce/linux/${repo_os}/dists/${suite}/Release"; then
+            if [ "$suite" != "$fallback" ]; then
+                echo "WARNING: dists/${suite} not found on ${MIRROR}; falling back to ${fallback}"
+                suite="$fallback"
+            fi
+        fi
+    fi
+
+    local keyring=/etc/apt/keyrings/docker.asc
+    curl --connect-timeout 5 --max-time 60 -fsSL \
+        "https://${MIRROR}/docker-ce/linux/${repo_os}/gpg" -o "$keyring"
+    chmod a+r "$keyring"
+
+    cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://${MIRROR}/docker-ce/linux/${repo_os}
+Suites: ${suite}
+Components: stable
+Signed-By: ${keyring}
+EOF
+    chmod 644 /etc/apt/sources.list.d/docker.sources
+    echo "Repo written: $MIRROR (suite: $suite)"
+
+    apt-get update
+    apt-get install -y docker-ce docker-ce-cli containerd.io \
+        docker-buildx-plugin docker-compose-plugin
+
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
+        usermod -aG docker "${SUDO_USER}" 2>/dev/null || true
+        echo "Added ${SUDO_USER} to docker group - re-login to use docker without sudo"
+    fi
+
+    # 守护进程代理: docker pull 不走 apt 也不走 shell 环境变量，必须单独配
+    local p
+    p=$(apt-config dump 2>/dev/null \
+        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    if [ -n "$p" ]; then
+        mkdir -p /etc/systemd/system/docker.service.d
+        cat > /etc/systemd/system/docker.service.d/proxy.conf <<EOF
+[Service]
+Environment="HTTP_PROXY=${p}"
+Environment="HTTPS_PROXY=${p}"
+Environment="NO_PROXY=localhost,127.0.0.1,::1"
+EOF
+        systemctl daemon-reload
+        echo "[ok] docker daemon proxy -> /etc/systemd/system/docker.service.d/proxy.conf"
+    fi
+
+    systemctl enable --now docker
+    systemctl restart docker
+    sleep 2
+
+    echo ""
+    echo "== docker info (proxy lines mean the daemon can pull) =="
+    docker info 2>/dev/null | grep -i proxy || echo "(no proxy on daemon - docker pull may fail in proxy-only networks)"
+    if [ "$test" -eq 1 ]; then
+        echo ""
+        echo "== final test: docker run --rm hello-world =="
+        if docker run --rm hello-world; then
+            echo "[ok] full chain works (apt -> daemon -> registry)"
+        else
+            echo "[warn] hello-world failed; check daemon proxy / registry reachability"
+        fi
+    fi
+    echo ""
+    echo "Docker $(docker --version | awk '{print $3}' | tr -d ,) installed."
+}
+
+# ---------- k8s: kubelet/kubeadm/kubectl ----------
+do_k8s() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    local base="https://pkgs.k8s.io/core:/stable:/v${series}/deb"
+    echo "Kubernetes apt repo (official pkgs.k8s.io, series v$series):"
+    echo "  $base"
+    use_apt_proxy
+
+    apt-get install -y gnupg
+    mkdir -p /etc/apt/keyrings
+    curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+    chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+    cat > /etc/apt/sources.list.d/kubernetes.sources <<EOF
+Types: deb
+URIs: $base/
+Suites: /
+Signed-By: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+EOF
+    chmod 644 /etc/apt/sources.list.d/kubernetes.sources
+
+    apt-get update
+    apt-get install -y kubelet kubeadm kubectl
+    # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
+    apt-mark hold kubelet kubeadm kubectl
+    systemctl enable kubelet
+
+    echo ""
+    echo "[ok] kubelet/kubeadm/kubectl installed (versions held)"
+    echo "Next: sudo bash $0 runtime"
+}
+
+# ---------- runtime: containerd 配置 ----------
+do_runtime() {
+    need_root "$@"
+    command -v containerd >/dev/null 2>&1 || die "containerd not found - run: sudo bash $0 docker"
+
+    local backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p /etc/containerd "$backup_dir"
+    [ -f /etc/containerd/config.toml ] && cp -a /etc/containerd/config.toml "$backup_dir/" || true
+
+    # 从 containerd 默认模板生成，再改两处:
+    #   SystemdCgroup=true -> 与 kubelet 的 cgroup 驱动一致(kubeadm 硬要求)
+    #   sandbox_image      -> 指向国内仓库，pause 组件免代理直拉
+    containerd config default > /etc/containerd/config.toml
+    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+    sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
+
+    systemctl restart containerd
+    if systemctl is-active --quiet docker; then
+        systemctl restart docker
+        echo "(docker restarted to re-attach to containerd)"
+    fi
+    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
+    echo "Next: sudo bash $0 init"
+}
+
+# ---------- init: 初始化控制平面 ----------
+do_init() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
+    local advertise="" cidr="10.244.0.0/16" disable_swap=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -a) advertise=$2; shift 2 ;;
+            -c) cidr=$2; shift 2 ;;
+            --disable-swap) disable_swap=1 ;;
+            *) die "init: unknown option $1 (supported: -a IP, -c CIDR, --disable-swap)" ;;
+        esac
+        shift
+    done
+
+    # swap: kubeadm 硬要求关闭；默认不自动动系统，需显式授权
+    if [ -n "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
+        if [ "$disable_swap" -eq 1 ]; then
+            swapoff -a
+            cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
+            sed -i '/\sswap\s/s/^/#/' /etc/fstab
+            echo "[ok] swap disabled now and in /etc/fstab (backup: /etc/fstab.k8s-bak)"
+        else
+            die "swap is ON - kubeadm refuses to run. Re-run with --disable-swap"
+        fi
+    fi
+
+    modprobe overlay 2>/dev/null || true
+    modprobe br_netfilter 2>/dev/null || true
+    cat > /etc/sysctl.d/k8s.conf <<EOF
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+
+    local extra=()
+    [ -n "$advertise" ] && extra+=(--apiserver-advertise-address "$advertise")
+
+    echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
+    echo "This downloads ~300 MB of images - takes several minutes."
+    kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"
+
+    # kubeconfig: root 直接可用; 普通用户复制一份
+    local home
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    mkdir -p "$HOME/.kube"
+    cp -a /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    chown "$(id -u):$(id -g)" "$HOME/.kube/config"
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ] && [ -n "$home" ]; then
+        sudo -u "${SUDO_USER}" mkdir -p "$home/.kube" 2>/dev/null || true
+        cp -a /etc/kubernetes/admin.conf "$home/.kube/config"
+        chown -R "${SUDO_USER}:${SUDO_USER}" "$home/.kube"
+    fi
+
+    echo ""
+    echo "[ok] control plane initialized. Next:"
+    echo "  1) sudo bash $0 cni        (install flannel network plugin)"
+    echo "  2) kubectl get nodes       (Ready after CNI is up)"
+    echo "  3) workers: run docker + k8s + runtime on them, then: sudo bash $0 join"
+}
+
+# ---------- cni: 安装 flannel ----------
+do_cni() {
+    need_root "$@"
+    command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
+    use_apt_proxy
+    local f=/tmp/kube-flannel.yml
+    curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
+        || die "download failed: $CNI_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
+    kubectl apply -f "$f"
+    echo ""
+    echo "[ok] flannel applied. Check readiness:"
+    echo "  kubectl get nodes    # STATUS should become Ready in ~1 min"
+    echo "  kubectl get pods -A  # kube-flannel pods should be Running"
+}
+
+# ---------- join: 打印 worker 加入命令 ----------
+do_join() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    echo "Run this ON EACH WORKER node (workers need: docker + k8s + runtime first):"
+    kubeadm token create --print-join-command
+}
+
+# ---------- status ----------
+do_status() {
+    command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
+    systemctl is-active --quiet kubelet && echo "kubelet: running" || echo "kubelet: NOT running"
+    kubectl get nodes -o wide 2>/dev/null || echo "kubectl: cluster not reachable (init done?)"
+}
+
+# ---------- reset: 清空集群 ----------
+do_reset() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    local assume=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) assume=1 ;;
+            *) die "reset: unknown option $1 (usage: reset [-y])" ;;
+        esac
+        shift
+    done
+    local reply
+    echo "This will DESTROY the cluster on this node (all workloads, certs, etcd)."
+    if [ "$assume" -eq 1 ]; then
+        echo "Non-interactive run confirmed via -y."
+    elif [[ -t 0 ]]; then
+        read -r -p "Type 'reset' to confirm: " reply
+        [ "$reply" = "reset" ] || die "Cancelled"
+    else
+        die "Non-interactive; add -y to confirm"
+    fi
+    kubeadm reset -f
+    echo "[ok] cluster reset. Manual leftovers if needed:"
+    echo "  rm -rf ~/.kube /etc/cni/net.d   ; flush iptables if rules linger"
+}
+
+# ---------- 主流程 ----------
+usage() {
+    echo "setup-deb.sh v$VERSION"
+    cat <<'EOF'
+Usage: sudo bash setup-deb.sh <action> [options]
+
+  mirror [1|2|3|4|host]  switch apt sources to a domestic mirror (or restore)
+  docker [1|2|3|4|host] [--test]   install Docker CE (+containerd.io)
+  k8s [-k 1.34]          install kubelet/kubeadm/kubectl (official pkgs.k8s.io)
+  runtime                configure containerd (SystemdCgroup + China pause image)
+  init [-a IP] [-c CIDR] [--disable-swap]   initialize the control plane
+  cni                    apply flannel network plugin
+  join                   print worker join command
+  status                 show nodes and kubelet state
+  reset [-y]             destroy the cluster on this node
+  version | help
+
+Supported: Ubuntu 18.04+ / Debian 11+ (apt family)
+Typical single-node flow:
+  mirror -> docker -> k8s -> runtime -> init -> cni -> status
+EOF
+}
+
+main() {
+    local action="${1:-help}"
+    shift || true
+    case "$action" in
+        mirror)  do_mirror "$@" ;;
+        docker)  do_docker "$@" ;;
+        k8s)     do_k8s "$@" ;;
+        runtime) do_runtime "$@" ;;
+        init)    do_init "$@" ;;
+        cni)     do_cni ;;
+        join)    do_join ;;
+        status)  do_status ;;
+        reset)   do_reset "$@" ;;
+        version|-V|--version) echo "setup-deb.sh v$VERSION" ;;
+        help|-h|--help) usage ;;
+        *)       usage; die "unknown action: $action" ;;
+    esac
+}
+
+main "$@"

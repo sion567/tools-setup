@@ -1,0 +1,317 @@
+//! 脚本嵌入与上传。
+//!
+//! 原则：不修改磁盘上的原始脚本。脚本通过 include_str! 打进 exe；
+//! 唯一的运行时加工是把 setup-proxy.sh 头部的代理常量块替换为全局设置里的值。
+
+use crate::settings::ProxyConfig;
+
+pub const SETUP_DEB: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-deb.sh"));
+pub const SETUP_RHEL: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-rhel.sh"));
+pub const SETUP_IP: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-ip.sh"));
+pub const SETUP_PROXY: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-proxy.sh"));
+pub const KVM_SETUP: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kvm-setup.sh"));
+pub const BK_EXPORT: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/export.sh"));
+pub const BK_IMPORT: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/import.sh"));
+pub const BK_GEN_IMAGES: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/gen-images.sh"));
+pub const BK_CHECK_IMAGES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../docker_bakcup_scripts/check-images.sh"
+));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScriptName {
+    SetupDeb,
+    SetupRhel,
+    SetupIp,
+    SetupProxy,
+    KvmSetup,
+    BkExport,
+    BkImport,
+    BkGenImages,
+    BkCheckImages,
+}
+
+impl ScriptName {
+    pub fn file_name(&self) -> &'static str {
+        match self {
+            ScriptName::SetupDeb => "setup-deb.sh",
+            ScriptName::SetupRhel => "setup-rhel.sh",
+            ScriptName::SetupIp => "setup-ip.sh",
+            ScriptName::SetupProxy => "setup-proxy.sh",
+            ScriptName::KvmSetup => "kvm-setup.sh",
+            ScriptName::BkExport => "export.sh",
+            ScriptName::BkImport => "import.sh",
+            ScriptName::BkGenImages => "gen-images.sh",
+            ScriptName::BkCheckImages => "check-images.sh",
+        }
+    }
+
+    pub fn content(&self) -> &'static str {
+        match self {
+            ScriptName::SetupDeb => SETUP_DEB,
+            ScriptName::SetupRhel => SETUP_RHEL,
+            ScriptName::SetupIp => SETUP_IP,
+            ScriptName::SetupProxy => SETUP_PROXY,
+            ScriptName::KvmSetup => KVM_SETUP,
+            ScriptName::BkExport => BK_EXPORT,
+            ScriptName::BkImport => BK_IMPORT,
+            ScriptName::BkGenImages => BK_GEN_IMAGES,
+            ScriptName::BkCheckImages => BK_CHECK_IMAGES,
+        }
+    }
+
+
+    /// 从脚本内容解析 VERSION="x" 行
+    pub fn version_of(content: &str) -> String {
+        for line in content.lines().take(60) {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("VERSION=") {
+                return rest.trim_matches('"').trim_matches('\'').to_string();
+            }
+        }
+        "?".into()
+    }
+}
+
+/// 远端脚本存放目录（登录用户家目录下，XDG 惯例，重启不丢）
+pub const APP_DIR: &str = ".config/linux-setup-gui";
+
+/// 命令里引用的脚本路径：双引号让远端 shell 展开 $HOME
+pub fn remote_path(name: &str) -> String {
+    format!("\"$HOME/{APP_DIR}/{name}\"")
+}
+
+/// 上传用的绝对路径（需先解析家目录）
+pub fn abs_remote_path(home: &str, name: &str) -> String {
+    format!("{home}/{APP_DIR}/{name}")
+}
+
+/// 各机器已解析的家目录缓存（machine_id -> home）
+pub fn home_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static HOMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    HOMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 经 backend 解析登录用户家目录（优先取缓存）
+pub async fn resolve_home_cached(
+    backend: &mut dyn crate::ssh::SshBackend,
+    machine_id: &str,
+) -> String {
+    if let Some(h) = home_cache().lock().ok().and_then(|m| m.get(machine_id).cloned()) {
+        return h;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (_stx, srx) = tokio::sync::mpsc::channel(4);
+    let req = crate::ssh::ExecRequest {
+        command: "printf '%s' \"$HOME\"".into(),
+        stdin_data: String::new(),
+        pty: false,
+        timeout: std::time::Duration::from_secs(10),
+        no_output_watchdog: None,
+        cancel: None,
+    };
+    let home = match backend.exec_stream(&req, tx, srx).await {
+        Ok(_) => {
+            let mut text = String::new();
+            while let Ok(chunk) = rx.try_recv() {
+                text.push_str(&chunk);
+            }
+            let h = text.trim().to_string();
+            if h.starts_with('/') {
+                h
+            } else {
+                "/root".to_string()
+            }
+        }
+        Err(_) => "/root".to_string(),
+    };
+    if let Ok(mut m) = home_cache().lock() {
+        m.insert(machine_id.to_string(), home.clone());
+    }
+    home
+}
+
+/// URL userinfo 段的安全编码：仅保留 unreserved 字符，其余 %XX。
+/// （脚本注释特别说明 `!` 必须写成 `%21`）
+pub fn percent_encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 替换 setup-proxy.sh 头部的代理常量块（仅这几行，别的不动）。
+fn set_const(content: &str, key: &str, value: impl AsRef<str>) -> String {
+    let value_s = value.as_ref();
+    // 行形如：PROXY_HOST="192.168.40.198"
+    let needle_prefix = format!("{key}=\"");
+    let mut replaced = false;
+    let mut lines: Vec<String> = Vec::with_capacity(content.lines().count());
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && trimmed.starts_with(&needle_prefix) {
+            lines.push(format!("{key}=\"{value_s}\""));
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        eprintln!("[warn] setup-proxy.sh 中未找到常量 {key}，未替换");
+    }
+    let mut out = lines.join("\n");
+    if !content.ends_with('\n') {
+        // 保持原文件末尾无换行的形态
+    } else {
+        out.push('\n');
+    }
+    out
+}
+
+/// 按全局设置生成可上传的 setup-proxy.sh 副本
+pub fn render_proxy_script(proxy: &ProxyConfig) -> String {
+    let c = SETUP_PROXY;
+    let c = set_const(c, "PROXY_HOST", &proxy.host);
+    let c = set_const(&c, "HTTP_PORT", &proxy.http_port.to_string());
+    let c = set_const(&c, "PROXY_USER", &proxy.user);
+    let c = set_const(&c, "PROXY_PASS_ENC", &percent_encode_userinfo(&proxy.password_plain));
+    set_const(&c, "NO_PROXY_LIST", &proxy.no_proxy)
+}
+
+/// 需要上传的脚本清单 -> (脚本文件名, 内容)；绝对路径在拿到家目录后由 jobs 层计算
+pub fn prepare_uploads(
+    names: &[ScriptName],
+    proxy: &ProxyConfig,
+) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for n in names {
+        let content = if *n == ScriptName::SetupProxy {
+            render_proxy_script(proxy)
+        } else {
+            n.content().to_string()
+        };
+        out.push((n.file_name().to_string(), content.into_bytes()));
+    }
+    out
+}
+
+/// 解析 os-release 文本 -> DistroInfo
+pub fn parse_os_release(text: &str) -> crate::model::DistroInfo {
+    use crate::model::{DistroInfo, Family};
+    let mut info = DistroInfo::default();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim_matches('"').to_string();
+            match k {
+                "ID" => info.id = v,
+                "VERSION_ID" => info.version = v,
+                "VERSION_CODENAME" => info.codename = v,
+                "PRETTY_NAME" => info.pretty = v,
+                "ID_LIKE" => info.codename = info.codename.clone() + "|" + &v,
+                _ => {}
+            }
+        }
+    }
+    info.family = match info.id.as_str() {
+        "ubuntu" | "debian" | "linuxmint" | "pop" => Some(Family::Deb),
+        "rocky" | "almalinux" | "rhel" | "centos" | "fedora" => Some(Family::Rhel),
+        _ => {
+            // ID_LIKE 兜底
+            let like = format!("{}|{}", info.codename, info.id);
+            if like.contains("ubuntu") || like.contains("debian") {
+                Some(Family::Deb)
+            } else if like.contains("rhel")
+                || like.contains("fedora")
+                || like.contains("centos")
+            {
+                Some(Family::Rhel)
+            } else {
+                None
+            }
+        }
+    };
+    info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_encode() {
+        assert_eq!(percent_encode_userinfo("Password123!"), "Password123%21");
+        assert_eq!(percent_encode_userinfo("abc-_.~"), "abc-_.~");
+        assert_eq!(percent_encode_userinfo("a@b#c"), "a%40b%23c");
+    }
+
+    #[test]
+    fn test_inject_proxy() {
+        let proxy = ProxyConfig {
+            host: "10.0.0.9".into(),
+            http_port: 3128,
+            socks_port: 1080,
+            user: "u1".into(),
+            password_plain: "p!ss".into(),
+            no_proxy: "localhost".into(),
+        };
+        let out = render_proxy_script(&proxy);
+        assert!(out.contains("PROXY_HOST=\"10.0.0.9\""));
+        assert!(out.contains("HTTP_PORT=\"3128\""));
+        assert!(out.contains("PROXY_USER=\"u1\""));
+        assert!(out.contains("PROXY_PASS_ENC=\"p%21ss\""));
+        assert!(out.contains("NO_PROXY_LIST=\"localhost\""));
+        // 原始常量行不再出现（脚本头注释里的历史 IP 不管）
+        assert!(!out.contains("PROXY_HOST=\"192.168.40.198\""));
+        assert!(!out.contains("PROXY_USER=\"puser\""));
+        // 脚本其余部分还在
+        assert!(out.contains("do_apply"));
+        // 原脚本常量未被改动
+        assert!(SETUP_PROXY.contains("PROXY_HOST=\"192.168.40.198\""));
+    }
+
+    #[test]
+    fn test_parse_os_release() {
+        let ubuntu = parse_os_release(
+            "ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nPRETTY_NAME=\"Ubuntu 24.04\"\n",
+        );
+        assert_eq!(ubuntu.family, Some(crate::model::Family::Deb));
+        assert_eq!(ubuntu.codename, "noble");
+        let rocky = parse_os_release(
+            "ID=\"rocky\"\nVERSION_ID=\"9.4\"\nPRETTY_NAME=\"Rocky Linux 9.4\"\n",
+        );
+        assert_eq!(rocky.family, Some(crate::model::Family::Rhel));
+        let mint = parse_os_release("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
+        assert_eq!(mint.family, Some(crate::model::Family::Deb));
+    }
+
+    #[test]
+    fn test_versions() {
+        assert_eq!(ScriptName::version_of(SETUP_DEB), "1.0");
+        assert_eq!(ScriptName::version_of(SETUP_IP), "1.1");
+    }
+
+    #[test]
+    fn test_remote_paths() {
+        assert_eq!(
+            remote_path("setup-deb.sh"),
+            "\"$HOME/.config/linux-setup-gui/setup-deb.sh\""
+        );
+        assert_eq!(
+            abs_remote_path("/home/dev", "setup-deb.sh"),
+            "/home/dev/.config/linux-setup-gui/setup-deb.sh"
+        );
+    }
+}

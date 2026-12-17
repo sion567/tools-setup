@@ -1,0 +1,135 @@
+//! 设置页：代理参数（注入 setup-proxy.sh）、默认值、执行参数。
+
+use crate::app::App;
+
+pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut dirty = false;
+        let s = &mut app.settings_draft;
+
+        ui.heading("代理服务器（注入 setup-proxy.sh 头部常量）");
+        ui.label(egui::RichText::new("脚本里代理参数是硬编码常量；GUI 在上传前自动替换为这里的值。").weak());
+        egui::Grid::new("proxy_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+            ui.label("主机");
+            field(ui, &mut dirty, &mut s.proxy.host);
+            ui.end_row();
+            ui.label("HTTP 端口");
+            num_u16(ui, &mut dirty, &mut s.proxy.http_port);
+            ui.end_row();
+            ui.label("SOCKS 端口");
+            num_u16(ui, &mut dirty, &mut s.proxy.socks_port);
+            ui.end_row();
+            ui.label("用户");
+            field(ui, &mut dirty, &mut s.proxy.user);
+            ui.end_row();
+            ui.label("密码");
+            let mut pw = s.proxy.password_plain.clone();
+            if ui.add(egui::TextEdit::singleline(&mut pw).password(true).desired_width(220.0)).changed() {
+                s.proxy.password_plain = pw;
+                dirty = true;
+            }
+            ui.end_row();
+            ui.label("no_proxy");
+            field(ui, &mut dirty, &mut s.proxy.no_proxy)
+                .on_hover_text("写具体主机名/IP，不要用 CIDR（大多数工具不认）");
+            ui.end_row();
+        });
+        ui.separator();
+
+        ui.heading("默认参数");
+        egui::Grid::new("defaults_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+            ui.label("K8s 大版本");
+            field(ui, &mut dirty, &mut s.k8s_series);
+            ui.end_row();
+            ui.label("Pod CIDR");
+            field(ui, &mut dirty, &mut s.pod_cidr);
+            ui.end_row();
+            ui.label("默认 DNS");
+            field(ui, &mut dirty, &mut s.default_dns);
+            ui.end_row();
+            ui.label("体检 URL");
+            field(ui, &mut dirty, &mut s.health_url);
+            ui.end_row();
+        });
+        ui.separator();
+
+        ui.heading("执行参数");
+        egui::Grid::new("exec_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+            ui.label("总超时（秒）");
+            num_field(ui, &mut dirty, &mut s.exec_timeout_secs, 1_000_000.0);
+            ui.end_row();
+            ui.label("无输出看门狗（秒）");
+            num_field(ui, &mut dirty, &mut s.no_output_watchdog_secs, 100_000.0)
+                .on_hover_text("超过该时长没有任何输出则中止作业；netplan 类操作不受此限制");
+            ui.end_row();
+            ui.label("并行作业上限");
+            num_field(ui, &mut dirty, &mut s.max_parallel, 64.0);
+            ui.end_row();
+            ui.label("自定义脚本目录");
+            let mut d = s.custom_scripts_dir.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut d).desired_width(300.0)).changed() {
+                s.custom_scripts_dir = if d.is_empty() { None } else { Some(d) };
+                dirty = true;
+            }
+            ui.end_row();
+        });
+        ui.separator();
+
+        ui.heading("存储");
+        ui.label(format!("状态文件: {}", app.state_path.display()));
+        ui.label(egui::RichText::new("state.json 为明文 JSON：密码仅在机器条目勾选「记住密码」时写入。").weak());
+        ui.separator();
+
+        let dirty_now = dirty;
+        let draft = app.settings_draft.clone();
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new("保存设置").strong()).clicked() {
+                let maxp = draft.max_parallel.max(1);
+                app.state.settings = draft.clone();
+                app.jobs.set_parallel(maxp);
+                app.mark_dirty();
+                app.settings_dirty = false;
+                app.toast("设置已保存（并行上限即时生效）");
+            }
+            if ui.button("还原未保存修改").clicked() {
+                app.settings_draft = app.state.settings.clone();
+                app.settings_dirty = false;
+                app.toast("已还原");
+            }
+            if dirty_now {
+                ui.label(egui::RichText::new("有未保存修改").color(egui::Color32::from_rgb(240, 190, 90)));
+            }
+        });
+    });
+}
+
+fn field<'a>(ui: &'a mut egui::Ui, dirty: &mut bool, value: &'a mut String) -> egui::Response {
+    let resp = ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+    if resp.changed() {
+        *dirty = true;
+    }
+    resp
+}
+
+fn num_field<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    dirty: &mut bool,
+    value: &mut N,
+    max: f64,
+) -> egui::Response {
+    let resp = ui.add(egui::DragValue::new(value).range(1.0..=max).speed(0.5));
+    if resp.changed() {
+        *dirty = true;
+    }
+    resp
+}
+
+fn num_u16(ui: &mut egui::Ui, dirty: &mut bool, value: &mut u16) -> egui::Response {
+    let mut v = *value as u32;
+    let resp = ui.add(egui::DragValue::new(&mut v).range(1..=65535).speed(0.5));
+    if resp.changed() {
+        *value = v as u16;
+        *dirty = true;
+    }
+    resp
+}

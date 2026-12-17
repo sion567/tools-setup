@@ -1,0 +1,27 @@
+# ============================================================
+# Docker 镜像清单模板
+# 文件名：images.txt（不要改名字，脚本固定读这个）
+# 格式：镜像名:标签
+# 注释以 # 开头
+# ============================================================
+
+# ---- 基础镜像 ----
+# 格式：镜像:标签
+# 示例：
+# nginx:1.25-alpine
+# redis:7.2
+
+# ---- 项目镜像 ----
+# 你们的私有镜像也写在这里
+# registry.xxx.com/项目名/服务名:版本
+
+
+# 
+# 一行命令从 compose 文件提取镜像名
+# grep 'image:' docker-compose.yml | awk '{print $2}' | sort -u > images.txt
+# 从当前命名空间所有 deployment 提取
+# kubectl get deployments -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' | sort -u > images.txt
+# 或者从所有命名空间
+# kubectl get pods --all-namespaces -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' | sort -u > images.txt
+# 正在跑的容器直接扒
+# docker ps --format '{{.Image}}' | sort -u > images.txt

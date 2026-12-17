@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# ============================================================
+# setup-rhel.sh —— RHEL 系(Rocky/AlmaLinux) 工具链
+#                 dnf/yum 换源 + Docker + Kubernetes
+#
+# 等价于 apt 系的 apt-mirror.sh + install-docker.sh + install-k8s.sh。
+# 支持: Rocky Linux 8/9、AlmaLinux 8/9（CentOS Stream 部分兼容）。
+# RHEL 本体需要订阅，不在支持范围。
+#
+# 用法:
+#   sudo bash setup-rhel.sh mirror [1|2|3|域名]    # 基础仓库换国内镜像
+#   sudo bash setup-rhel.sh docker [1|2|3|域名] [--test]   # 装 Docker CE
+#   sudo bash setup-rhel.sh k8s [-k 1.34]          # 装 kubelet/kubeadm/kubectl
+#   sudo bash setup-rhel.sh runtime                # containerd 配置(必做!)
+#   sudo bash setup-rhel.sh init [-a IP] [-c CIDR] [--disable-swap]
+#                                  [--disable-firewall] [--selinux-permissive]
+#   sudo bash setup-rhel.sh cni | join | status
+#   sudo bash setup-rhel.sh reset [-y] | version | help
+#
+# RHEL 系和 apt 系的三条通道对照:
+#   apt 源          -> /etc/yum.repos.d/*.repo (dnf)
+#   容器镜像仓库     -> containerd sandbox + --image-repository (同 apt 系)
+#   出网代理         -> /etc/environment 的 http(s)_proxy (setup-proxy.sh 同款)
+#
+# 注意:
+#   * firewalld/SELinux 是 RHEL 系默认开启的，init 时需要显式放行或关闭
+#   * 本文件注释为中文；运行时输出保持英文，避免终端乱码
+# ============================================================
+set -Eeuo pipefail
+
+VERSION="1.0"
+K8S_SERIES_DEFAULT="1.34"
+PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
+IMAGE_REPO="registry.aliyuncs.com/google_containers"
+CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+
+# 调试模式: sudo DEBUG=1 bash setup-rhel.sh <action> ...
+if [ "${DEBUG:-0}" = "1" ]; then
+    set -x
+fi
+
+die() {
+    echo "[ERROR] $*" >&2
+    exit 1
+}
+
+on_error() {
+    local rc=$1 cmd=$2 line=$3
+    echo "" >&2
+    echo "[ERROR] setup-rhel.sh v$VERSION aborted (exit code $rc) at line $line" >&2
+    echo "        failed command: $cmd" >&2
+    echo "        debug: sudo DEBUG=1 bash $0 <action> ..." >&2
+    exit "$rc"
+}
+trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
+}
+
+# dnf 优先，老系统回退 yum
+PKG() {
+    if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi
+}
+
+# 从 /etc/environment 读代理（setup-proxy.sh 写入的；sudo 会丢 export）
+env_proxy() {
+    grep -E '^https_proxy=' /etc/environment 2>/dev/null | head -n1 \
+        | sed -E 's/^[^=]+=?"?([^"]*)"?.*/\1/'
+}
+
+# curl/wget 只认环境变量，sudo 下会丢——从 /etc/environment 补回来。
+# 与 apt 系的 use_apt_proxy 对应：下载通道（docker-ce.repo、flannel.yml 等）必须走代理
+use_env_proxy() {
+    local p
+    p=$(env_proxy || true)
+    if [ -n "$p" ]; then
+        export http_proxy="$p" https_proxy="$p"
+        echo "Using proxy from /etc/environment for downloads: $p"
+    fi
+}
+
+# ---------- 识别发行版 ----------
+detect_distro() {
+    [ -r /etc/os-release ] || die "/etc/os-release not found"
+    . /etc/os-release
+    DIST="${ID:-}"
+    case $DIST in
+        rocky|almalinux|rhel|centos) ;;
+        *) die "Rocky/AlmaLinux/RHEL/CentOS only, detected: $DIST ${VERSION_ID:-}" ;;
+    esac
+    MAJOR="${VERSION_ID%%.*}"
+    [[ "$MAJOR" =~ ^[0-9]+$ ]] || die "Cannot parse VERSION_ID"
+    (( MAJOR >= 8 )) || die "Only RHEL-family 8+ supported (dnf era)"
+}
+
+# ---------- 镜像选择（菜单或参数） ----------
+pick_mirror() {
+    local input="$1" choice
+    case "$input" in
+        "")
+            if [[ -t 0 ]]; then
+                echo "Select mirror:"
+                echo "  1) mirrors.aliyun.com             (Aliyun, default)"
+                echo "  2) mirrors.tuna.tsinghua.edu.cn   (Tsinghua TUNA)"
+                echo "  3) mirrors.ustc.edu.cn            (USTC)"
+                echo "  4) keep official                  (no change)"
+                read -r -p "Choice [1]: " choice || choice=""
+                case "${choice:-1}" in
+                    1|"") MIRROR="mirrors.aliyun.com" ;;
+                    2)    MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+                    3)    MIRROR="mirrors.ustc.edu.cn" ;;
+                    4)    MIRROR="" ;;
+                    *)    die "Invalid choice: $choice" ;;
+                esac
+            else
+                MIRROR="mirrors.aliyun.com"
+                echo "Non-interactive session, using default mirror: $MIRROR"
+            fi
+            ;;
+        1) MIRROR="mirrors.aliyun.com" ;;
+        2) MIRROR="mirrors.tuna.tsinghua.edu.cn" ;;
+        3) MIRROR="mirrors.ustc.edu.cn" ;;
+        *) MIRROR="$input" ;;
+    esac
+}
+
+# ---------- mirror: 基础仓库换源 ----------
+do_mirror() {
+    need_root "$@"
+    detect_distro
+    local arg="${1:-}"
+    pick_mirror "$arg"
+    if [ -z "$MIRROR" ]; then
+        echo "Official repos kept, nothing to do."
+        return 0
+    fi
+
+    local url_path
+    case $DIST in
+        rocky)
+            url_path="rockylinux"
+            ;;
+        almalinux)
+            url_path="almalinux"
+            ;;
+        *)
+            die "mirror switching supports Rocky/AlmaLinux only (detected: $DIST)"
+            ;;
+    esac
+
+    mkdir -p "/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
+    cp -a /etc/yum.repos.d "/var/backups/rhel-config/" 2>/dev/null || true
+    echo "Backed up /etc/yum.repos.d -> $(ls -d /var/backups/rhel-config/* | tail -n1)"
+
+    # 官方标准改法: 注释掉 mirrorlist，把 baseurl 指向国内镜像
+    if [ "$DIST" = "rocky" ]; then
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
+            -e "s|^#baseurl=http://dl.rockylinux.org/\\\$contentdir|baseurl=https://${MIRROR}/rockylinux|g" \
+            /etc/yum.repos.d/Rocky-*.repo
+    else
+        sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
+            -e "s|^baseurl=https://repo.almalinux.org/almalinux|baseurl=https://${MIRROR}/almalinux|g" \
+            /etc/yum.repos.d/almalinux*.repo
+    fi
+
+    echo "Switched base repos to https://${MIRROR}/${url_path}"
+    "$(PKG)" clean all
+    echo "Building cache ..."
+    "$(PKG)" makecache
+    echo "[ok] mirror applied. Test with: $(PKG) repolist"
+}
+
+# ---------- docker ----------
+do_docker() {
+    need_root "$@"
+    detect_distro
+    local arg="" test=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --test) test=1 ;;
+            *) arg=$1 ;;
+        esac
+        shift
+    done
+    pick_mirror "$arg"
+
+    # RHEL 系的 docker-ce 仓库统一挂在 centos 路径下(Rocky/Alma 二进制兼容)
+    local repo_url="https://download.docker.com/linux/centos/docker-ce.repo"
+    if [ -n "$MIRROR" ]; then
+        repo_url="https://${MIRROR}/docker-ce/linux/centos/docker-ce.repo"
+    fi
+
+    echo "Fetching docker-ce repo: $repo_url"
+    use_env_proxy
+    curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
+        -o /etc/yum.repos.d/docker-ce.repo \
+        || die "download failed (proxy needed? check /etc/environment)"
+    # 从官方文件来的才需要指向镜像; 镜像站的 repo 文件已经自带正确 baseurl
+    if [ "$repo_url" = "https://download.docker.com/linux/centos/docker-ce.repo" ] && [ -n "$MIRROR" ]; then
+        sed -i "s|https://download.docker.com|https://${MIRROR}/docker-ce|g" /etc/yum.repos.d/docker-ce.repo
+    fi
+
+    "$(PKG)" makecache
+    "$(PKG)" install -y docker-ce docker-ce-cli containerd.io \
+        docker-buildx-plugin docker-compose-plugin
+
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
+        usermod -aG docker "${SUDO_USER}" 2>/dev/null || true
+        echo "Added ${SUDO_USER} to docker group - re-login to take effect"
+    fi
+
+    # 守护进程代理: 从 /etc/environment 读（有就配，没有跳过）
+    local p
+    p=$(env_proxy || true)
+    if [ -n "$p" ]; then
+        mkdir -p /etc/systemd/system/docker.service.d
+        cat > /etc/systemd/system/docker.service.d/proxy.conf <<EOF
+[Service]
+Environment="HTTP_PROXY=${p}"
+Environment="HTTPS_PROXY=${p}"
+Environment="NO_PROXY=localhost,127.0.0.1,::1"
+EOF
+        systemctl daemon-reload
+        echo "[ok] docker daemon proxy -> /etc/systemd/system/docker.service.d/proxy.conf"
+    fi
+
+    systemctl enable --now docker
+    systemctl restart docker
+    sleep 2
+
+    if [ "$test" -eq 1 ]; then
+        echo "== final test: docker run --rm hello-world =="
+        if docker run --rm hello-world; then
+            echo "[ok] full chain works"
+        else
+            echo "[warn] hello-world failed; check daemon proxy / registry reachability"
+        fi
+    fi
+    echo ""
+    echo "Docker $(docker --version | awk '{print $3}' | tr -d ,) installed."
+    echo "Next: sudo bash $0 k8s   (if building a k8s node)"
+}
+
+# ---------- k8s: kubelet/kubeadm/kubectl ----------
+do_k8s() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    local base="https://pkgs.k8s.io/core:/stable:/v${series}/rpm"
+    echo "Kubernetes yum repo (official pkgs.k8s.io, series v$series):"
+    echo "  $base"
+    cat > /etc/yum.repos.d/kubernetes.repo <<EOF
+[kubernetes]
+name=Kubernetes
+baseurl=$base/
+enabled=1
+gpgcheck=1
+gpgkey=$base/repodata/repomd.xml.key
+exclude=kubelet kubeadm kubectl
+EOF
+
+    "$(PKG)" makecache
+    # exclude 已写在 repo 文件里，安装时必须显式 --disableexcludes
+    "$(PKG)" install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+    systemctl enable kubelet
+
+    echo ""
+    echo "[ok] kubelet/kubeadm/kubectl installed (versions held via repo exclude)"
+    echo "Next: sudo bash $0 runtime   (configure containerd for kubeadm)"
+}
+
+# ---------- runtime: containerd 配置 ----------
+do_runtime() {
+    need_root "$@"
+    command -v containerd >/dev/null 2>&1 || die "containerd not found - run: sudo bash $0 docker"
+
+    mkdir -p /etc/containerd
+    containerd config default > /etc/containerd/config.toml
+    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
+    sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
+
+    systemctl restart containerd
+    if systemctl is-active --quiet docker; then
+        systemctl restart docker
+        echo "(docker restarted to re-attach to containerd)"
+    fi
+    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
+    echo "Next: sudo bash $0 init"
+}
+
+# ---------- init: 初始化控制平面 ----------
+do_init() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
+    local advertise="" cidr="10.244.0.0/16"
+    local disable_swap=0 disable_fw=0 selinux=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -a) advertise=$2; shift 2 ;;
+            -c) cidr=$2; shift 2 ;;
+            --disable-swap) disable_swap=1 ;;
+            --disable-firewall) disable_fw=1 ;;
+            --selinux-permissive) selinux=1 ;;
+            *) die "init: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    # RHEL 系特有: firewalld 默认开启，会拦 6443/10250 等端口
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+        if [ "$disable_fw" -eq 1 ]; then
+            systemctl disable --now firewalld
+            echo "[ok] firewalld disabled"
+        else
+            die "firewalld is ACTIVE and would block k8s ports (6443/10250/...). Re-run with --disable-firewall (lab) or open the ports yourself"
+        fi
+    fi
+
+    # RHEL 系特有: SELinux 默认 Enforcing，kubeadm 官方建议 permissive
+    if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = "Enforcing" ]; then
+        if [ "$selinux" -eq 1 ]; then
+            setenforce 0
+            sed -i.bak -E 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config 2>/dev/null || true
+            echo "[ok] SELinux set to permissive (runtime + config)"
+        else
+            die "SELinux is Enforcing. Re-run with --selinux-permissive (lab) or configure policies yourself"
+        fi
+    fi
+
+    # swap: 与 apt 系相同的处理
+    if [ -n "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
+        if [ "$disable_swap" -eq 1 ]; then
+            swapoff -a
+            cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
+            sed -i '/\sswap\s/s/^/#/' /etc/fstab
+            echo "[ok] swap disabled (backup: /etc/fstab.k8s-bak)"
+        else
+            die "swap is ON. Re-run with --disable-swap"
+        fi
+    fi
+
+    modprobe overlay 2>/dev/null || true
+    modprobe br_netfilter 2>/dev/null || true
+    cat > /etc/sysctl.d/k8s.conf <<EOF
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+
+    local extra=()
+    [ -n "$advertise" ] && extra+=(--apiserver-advertise-address "$advertise")
+
+    echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
+    echo "This downloads ~300 MB of images - takes several minutes."
+    kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"
+
+    local home
+    home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    mkdir -p "$HOME/.kube"
+    cp -a /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    chown "$(id -u):$(id -g)" "$HOME/.kube/config"
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ] && [ -n "$home" ]; then
+        sudo -u "${SUDO_USER}" mkdir -p "$home/.kube" 2>/dev/null || true
+        cp -a /etc/kubernetes/admin.conf "$home/.kube/config"
+        chown -R "${SUDO_USER}:${SUDO_USER}" "$home/.kube"
+    fi
+
+    echo ""
+    echo "[ok] control plane initialized. Next:"
+    echo "  1) sudo bash $0 cni      (flannel)"
+    echo "  2) kubectl get nodes     (Ready after CNI)"
+    echo "  3) workers: mirror + docker + k8s + runtime, then: sudo bash $0 join"
+}
+
+# ---------- cni / join / status / reset ----------
+do_cni() {
+    need_root "$@"
+    command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
+    use_env_proxy
+    local f=/tmp/kube-flannel.yml
+    curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
+        || die "download failed: $CNI_URL (needs proxy; check /etc/environment)"
+    kubectl apply -f "$f"
+    echo ""
+    echo "[ok] flannel applied. Verify: kubectl get nodes"
+}
+
+do_join() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    echo "Run this ON EACH WORKER node (workers need: mirror + docker + k8s + runtime):"
+    kubeadm token create --print-join-command
+}
+
+do_status() {
+    command -v kubectl >/dev/null 2>&1 || die "kubectl not found"
+    systemctl is-active --quiet kubelet && echo "kubelet: running" || echo "kubelet: NOT running"
+    kubectl get nodes -o wide 2>/dev/null || echo "kubectl: cluster not reachable (init done?)"
+}
+
+do_reset() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    local assume=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) assume=1 ;;
+            *) die "reset: unknown option $1 (usage: reset [-y])" ;;
+        esac
+        shift
+    done
+    local reply
+    echo "This will DESTROY the cluster on this node."
+    if [ "$assume" -eq 1 ]; then
+        echo "Non-interactive run confirmed via -y."
+    elif [[ -t 0 ]]; then
+        read -r -p "Type 'reset' to confirm: " reply
+        [ "$reply" = "reset" ] || die "Cancelled"
+    else
+        die "Non-interactive; add -y to confirm"
+    fi
+    kubeadm reset -f
+    echo "[ok] cluster reset. Leftovers: rm -rf ~/.kube /etc/cni/net.d ; iptables flush if needed"
+}
+
+# ---------- 主流程 ----------
+usage() {
+    echo "setup-rhel.sh v$VERSION"
+    cat <<'EOF'
+Usage: sudo bash setup-rhel.sh <action> [options]
+
+  mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma)
+  docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
+  k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo)
+  runtime              configure containerd (SystemdCgroup + China pause image)
+  init [-a IP] [-c CIDR] [--disable-swap] [--disable-firewall] [--selinux-permissive]
+  cni                  apply flannel network plugin
+  join                 print worker join command
+  status               show nodes and kubelet state
+  reset [-y]           destroy the cluster on this node
+  version | help
+
+Typical flow: mirror -> docker -> k8s -> runtime -> init -> cni -> status
+EOF
+}
+
+main() {
+    local action="${1:-help}"
+    shift || true
+    case "$action" in
+        mirror)  do_mirror "$@" ;;
+        docker)  do_docker "$@" ;;
+        k8s)     do_k8s "$@" ;;
+        runtime) do_runtime "$@" ;;
+        init)    do_init "$@" ;;
+        cni)     do_cni ;;
+        join)    do_join ;;
+        status)  do_status ;;
+        reset)   do_reset "$@" ;;
+        version|-V|--version) echo "setup-rhel.sh v$VERSION" ;;
+        help|-h|--help) usage ;;
+        *)       usage; die "unknown action: $action" ;;
+    esac
+}
+
+main "$@"

@@ -1,0 +1,43 @@
+[package]
+name = "linux-setup-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+dirs = "7.0.0"
+# 双渲染后端：优先 Glow(OpenGL)，RDP/无 GL 环境自动回退 Wgpu(DX12)
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wgpu",
+    "clipboard",
+    "links",
+] }
+egui = "0.38"
+rfd = "0.18.0"
+# ring 后端：避免 aws-lc-sys 在 Windows 上要求 NASM
+russh = { version = "0.66.2", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
+# 任务历史落盘（bundled: 自带 sqlite3.c，不依赖系统库）
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 历史时间戳的本地时间格式化（无 tz 数据库依赖的 default 特性即可）
+chrono = "0.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "sync"] }
+toml = "1.2.3"
+uuid = { version = "1.29.3", features = ["v4"] }
