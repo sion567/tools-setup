@@ -1182,6 +1182,12 @@ impl App {
                 _ => {}
             }
         }
+        // KVM 基础组件装/卸完成后（无论成败）自动重探测：刷新 probe.kvm_installed/libvirtd/vm_count，
+        // KVM 管理页宿主机下拉（is_kvm_host）随之放行/收回这台机。
+        // 失败的安装也可能留下半套组件（qemu 在、libvirtd 没起来），不重探测下拉就会拿过期数据误判
+        if matches!(step_tag.as_str(), "kvm-install" | "kvm-uninstall") {
+            self.launch_step(&mid, builtin::NATIVE_DETECT);
+        }
 
         if !success && step_tag == builtin::NATIVE_DETECT && self.patrol_pending > 0 {
             self.patrol_pending -= 1;

@@ -114,6 +114,11 @@ fn try_run(native: eframe::NativeOptions) -> eframe::Result<()> {
         "Linux 装机助手",
         native,
         Box::new(|cc| {
+            // 本应用整套配色（日志文字/状态徽标/toast/终端）都是深色底设计。
+            // egui 0.3x 默认 ThemePreference::System 跟随系统：Windows 浅色模式下
+            // 面板底板变白，浅灰色的日志文字几乎不可见（"日志看不清"的根因），
+            // 因此锁定深色主题，不跟随系统。
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             install_fonts(&cc.egui_ctx);
             Ok(Box::new(app::App::new(cc)))
         }),

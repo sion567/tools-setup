@@ -198,7 +198,10 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     let order: Vec<String> = reg
                         .iter()
                         .filter(|s| {
-                            !s.id.starts_with("kvm-") && !s.id.starts_with("bk-")
+                            // KVM 基础三步属于向导流水线，随批量执行；其余 kvm-* 与备份在各自页
+                            (!s.id.starts_with("kvm-")
+                                || crate::steps::builtin::is_kvm_basic_step(&s.id))
+                                && !s.id.starts_with("bk-")
                                 && s.applies_to(m.distro.as_ref(), m.role)
                         })
                         .map(|s| s.id.clone())
@@ -297,7 +300,10 @@ fn result_matrix(app: &mut App, ui: &mut egui::Ui, included: &[crate::model::Mac
     let mut cols: Vec<String> = Vec::new();
     for m in included {
         for s in &reg {
-            if s.id.starts_with("kvm-") || s.id.starts_with("bk-") {
+            if s.id.starts_with("kvm-") && !crate::steps::builtin::is_kvm_basic_step(&s.id) {
+                continue;
+            }
+            if s.id.starts_with("bk-") {
                 continue;
             }
             if m.enabled_steps.contains(&s.id) && !cols.contains(&s.id) {

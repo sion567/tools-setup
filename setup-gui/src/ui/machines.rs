@@ -195,8 +195,9 @@ fn machine_row(
         crate::model::Role::Worker => " [W]",
         crate::model::Role::Standalone => "",
     };
-    // KVM 宿主机候选：探测到已装 KVM，或已有清单缓存
-    let kvm_host = m.probe.as_ref().map(|p| p.kvm_installed).unwrap_or(false)
+    // KVM 宿主机候选：与 KVM 页下拉同一口径（qemu 已装 + libvirtd 运行中），
+    // 或已有清单缓存（刚装完探测还没跟上时树不闪没）
+    let kvm_host = crate::ui::kvm::is_kvm_host(m)
         || app.kvm.inventory.contains_key(&m.id);
     let expanded = app.kvm.tree_expanded.contains(&m.id);
     ui.horizontal(|ui| {

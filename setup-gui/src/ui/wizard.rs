@@ -82,7 +82,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             .response
             .on_hover_text(
                 "预设只决定向导里初始勾选哪些步骤；切换时只追加勾选，不清除已有勾选。\n\
-                 注意：KVM 用途无需切换预设——直接在「KVM 管理」页选择此机作为宿主机",
+                 要把这台机用作 KVM 宿主机：切「KVM 宿主机」预设执行「安装 KVM」，\
+                 成功后自动出现在「KVM 管理」页的宿主机下拉里",
             );
         if tpl != before {
             let reg = app.registry.clone();
@@ -146,8 +147,12 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     let registry = app.registry.clone();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for step in &registry {
-            // 向导只显示流水线步骤（KVM/备份在各自页）
-            if step.id.starts_with("kvm-") || step.id.starts_with("bk-") {
+            // 向导显示流水线步骤：含 KVM 基础三步（硬件检查/os-variant/安装 KVM）；
+            // 其余 KVM 操作在 KVM 管理页、备份在备份页
+            if step.id.starts_with("bk-") {
+                continue;
+            }
+            if step.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&step.id) {
                 continue;
             }
             if !step.applies_to(m.distro.as_ref(), m.role) {

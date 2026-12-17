@@ -12,6 +12,15 @@ use std::collections::BTreeMap;
 pub const NATIVE_DETECT: &str = "detect";
 pub const NATIVE_JOIN_WORKER: &str = "join-worker";
 
+/// KVM 基础三步：归属装机向导（宿主机从"没有 KVM"到"能用"的全部前置动作）。
+/// 其余 kvm-* 步骤（桥接/创建/生命周期管理）仍只在 KVM 管理页出现。
+pub const KVM_WIZARD_STEPS: [&str; 3] = ["kvm-check", "kvm-oslist", "kvm-install"];
+
+/// 步骤 id 是否属于 KVM 基础三步（向导/批量页与 KVM 管理页用它划分归属）
+pub fn is_kvm_basic_step(id: &str) -> bool {
+    KVM_WIZARD_STEPS.contains(&id)
+}
+
 // ---------- 探测 / 体检命令 ----------
 
 /// 发行版 + 架构 + 会话网卡探测，附带现状采集：网卡 IP / 软件源 / Docker。
@@ -757,7 +766,9 @@ pub fn builtin_steps() -> Vec<StepDef> {
         },
     ];
 
-    // ---- KVM 系列（Ubuntu 宿主机，KVM 页使用）----
+    // ---- KVM 系列（Ubuntu 宿主机）----
+    // 基础三步（check/oslist/install）在装机向导展示；其余由 KVM 管理页使用。
+    // 三步 order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。
     let kvm_base = |id: &str, title: &str, order: u32| -> StepDef {
         StepDef {
             id: id.into(),
@@ -780,20 +791,21 @@ pub fn builtin_steps() -> Vec<StepDef> {
         }
     };
 
-    let mut check = kvm_base("kvm-check", "KVM 硬件就绪检查", 10);
+    let mut check = kvm_base("kvm-check", "KVM 硬件就绪检查", 35);
     check.template = "bash {script} check".into();
     check.needs_root = false;
     check.description = "VT-x/AMD-V、嵌套虚拟化检查（不就绪时退出码 1）".into();
 
-    let mut oslist = kvm_base("kvm-oslist", "列出可用 os-variant", 12);
+    let mut oslist = kvm_base("kvm-oslist", "列出可用 os-variant", 36);
     oslist.template = "bash {script} oslist".into();
     oslist.needs_root = false;
     oslist.description = "create -o 的合法值参考（输出原文展示）".into();
 
-    let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 20);
+    let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 38);
     install.template = "bash {script} install {gui}".into();
     install.params = vec![ParamDef::checkbox("gui", "安装图形管理界面 virt-manager", false, "--gui")];
-    install.description = "qemu-kvm + libvirt + virtinst，加入 libvirt/kvm 组".into();
+    install.description = "qemu-kvm + libvirt + virtinst，加入 libvirt/kvm 组；\
+        装完自动重探测，成功后在「KVM 管理」页的宿主机下拉里可选".into();
 
     let mut bridge = kvm_base("kvm-bridge", "桥接网卡 → br0", 30);
     bridge.template = "bash {script} bridge -i {iface} -b {br}".into();
@@ -1050,8 +1062,14 @@ pub fn templates() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
                 NATIVE_JOIN_WORKER,
             ],
         ),
-        // 不设 "KVM 宿主机" 预设：KVM 用途不依赖向导勾选——
-        // KVM 管理页按"已探测为 Ubuntu"列出宿主机，独立成体系（安装/桥接/创建 VM 都在那页）
+        // KVM 宿主机预设：向导里勾「硬件检查 + 安装 KVM」；
+        // 安装成功后 GUI 自动重探测，probe.kvm_installed 置位，
+        // 该机随即出现在「KVM 管理」页的宿主机下拉里（is_kvm_host 口径）
+        (
+            "kvm",
+            "KVM 宿主机（虚拟化平台）",
+            vec![NATIVE_DETECT, "kvm-check", "kvm-install"],
+        ),
     ]
 }
 
@@ -1204,5 +1222,28 @@ mod tests {
         assert_eq!(p.primary_ip, ""); // 无 route 行时容错
         assert_eq!(p.docker_version, "");
         assert!(p.docker_mirrors.is_empty());
+    }
+
+    #[test]
+    fn kvm_basic_steps_and_presets_consistent() {
+        let reg = builtin_steps();
+        // 基础三步必须真实存在
+        for id in KVM_WIZARD_STEPS {
+            assert!(reg.iter().any(|s| s.id == *id), "缺 KVM 基础步骤 {id}");
+            assert!(is_kvm_basic_step(id));
+        }
+        assert!(!is_kvm_basic_step("kvm-bridge"), "桥接仍归属 KVM 管理页");
+        assert!(!is_kvm_basic_step("kvm-create"), "创建 VM 仍归属 KVM 管理页");
+        // 所有预设引用的步骤 id 都在注册表里（app 启动迁移 known_templates 也依赖预设表）
+        let ids: Vec<_> = reg.iter().map(|s| s.id.as_str()).collect();
+        for (tid, _, steps) in templates() {
+            assert!(!steps.is_empty(), "预设 {tid} 没有勾选任何步骤");
+            for s in steps {
+                assert!(ids.contains(&s), "预设 {tid} 引用了不存在的步骤 {s}");
+            }
+        }
+        // KVM 宿主机预设 = 探测 + 硬件检查 + 安装
+        let kvm_tpl = templates().into_iter().find(|(id, _, _)| *id == "kvm").unwrap();
+        assert_eq!(kvm_tpl.2, vec![NATIVE_DETECT, "kvm-check", "kvm-install"]);
     }
 }

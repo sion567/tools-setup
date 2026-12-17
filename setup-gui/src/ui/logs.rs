@@ -6,8 +6,8 @@ use crate::util::{LogLevel, ansi_layout_job};
 /// 行级语义色（脚本未着色时整行使用，也作为 ANSI 默认前景的回退色）。
 fn semantic_color(level: LogLevel) -> egui::Color32 {
     match level {
-        // 与串行控制台保持一致：前景更亮、对比更强，运维长时间盯屏也不费眼。
-        LogLevel::Info => egui::Color32::from_rgb(220, 223, 228),
+        // 与串行控制台同一基色（util::TERM_FG），共用一套 ANSI 渲染。
+        LogLevel::Info => crate::util::TERM_FG,
         LogLevel::Ok => egui::Color32::from_rgb(152, 230, 160),
         LogLevel::Warn => egui::Color32::from_rgb(250, 205, 110),
         LogLevel::Error => egui::Color32::from_rgb(255, 130, 130),
@@ -16,7 +16,8 @@ fn semantic_color(level: LogLevel) -> egui::Color32 {
 }
 
 /// 日志面板正文字号：与串行控制台/状态栏一致，避免 12.5 太小看不清。
-const LOG_FONT_SIZE: f32 = 14.0;
+/// 串行控制台渲染时也取这个值，保证两处字号不漂移。
+pub(crate) const LOG_FONT_SIZE: f32 = 14.0;
 
 pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
     // 按机器的运行日志只对"执行类"页面有意义；

@@ -12,7 +12,7 @@ pub mod settings;
 pub mod wizard;
 
 
-use crate::app::{App, ConfirmAction, MachineEdit, Tab};
+use crate::app::{App, ConfirmAction, FirstConfig, MachineEdit, Tab};
 
 pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
     egui::Panel::top("top_bar").show(root, |ui| {
@@ -342,8 +342,8 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                 }
                 item(ui, p.docker_summary(), if docker_good { ok } else { warn }, docker_tip);
                 ui.separator();
-                // KVM
-                let kvm_good = p.kvm_installed && (p.libvirtd == "active" || p.libvirtd.is_empty());
+                // KVM（与 KVM 页宿主机下拉同口径：qemu 已装 + libvirtd 运行中才算"可用"）
+                let kvm_good = p.kvm_installed && p.libvirtd == "active";
                 let mut kvm_text = if p.kvm_installed {
                     "KVM 已装".to_string()
                 } else {
@@ -364,7 +364,7 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                             if p.libvirtd.is_empty() { "未知" } else { p.libvirtd.as_str() }
                         )
                     } else {
-                        "未检测到 qemu。需要虚拟机：在该页执行「硬件检查 / 安装 KVM」".to_string()
+                        "未检测到 qemu。需要虚拟机：切「KVM 宿主机」预设，在装机向导执行「KVM 硬件就绪检查 / 安装 KVM」，装完本条变绿并可进 KVM 管理".to_string()
                     }
                 );
                 let kvm_resp = ui
@@ -372,7 +372,10 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                     .on_hover_text(kvm_tip);
                 if kvm_resp.clicked() {
                     app.tab = crate::app::Tab::Kvm;
-                    app.kvm.machine_sel = mid.clone();
+                    // 宿主机下拉只收「Ubuntu + 已装 KVM」；未装的不抢占当前选择
+                    if crate::ui::kvm::is_kvm_host(m) {
+                        app.kvm.machine_sel = mid.clone();
+                    }
                 }
                 if kvm_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -848,6 +851,32 @@ fn netplan_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// 首配命令全文：U盘挂载段 + netplan 静态 IP 段。
+/// 用途：GUI 与目标机无网络路径，命令经 U 盘带到目标机——
+/// 装完系统插 U 盘，按生成文本里的顺序 lsblk → 挂载到 /mnt/usb → cd 过去 → 配静态 IP。
+/// 显示与「复制命令」共用这一个构造，保证两处永远一致。
+fn first_config_cmd(fc: &FirstConfig) -> String {
+    let iface = if fc.iface.trim().is_empty() { "<网卡>" } else { fc.iface.trim() };
+    let ip = if fc.ip.trim().is_empty() { "<IP/前缀>" } else { fc.ip.trim() };
+    let gw = if fc.gw.trim().is_empty() { "<网关>" } else { fc.gw.trim() };
+    let dns = if fc.dns.trim().is_empty() { "223.5.5.5,114.114.114.114" } else { fc.dns.trim() };
+    let yaml = format!(
+        "network:\n  version: 2\n  ethernets:\n    {iface}:\n      dhcp4: false\n      addresses: [{ip}]\n      routes:\n        - to: default\n          via: {gw}\n      nameservers:\n        addresses: [{dns}]\n"
+    );
+    format!(
+        "# ---- U盘段：本命令先拷进U盘；目标机插U盘后逐行执行 ----\n\
+         lsblk                                  # 找U盘分区：按容量认，一般是 sdb1\n\
+         sudo mkdir -p /mnt/usb\n\
+         sudo mount /dev/sdX1 /mnt/usb          # sdX1 换成上一步 lsblk 看到的U盘分区\n\
+         cd /mnt/usb\n\
+         # ---- 静态 IP 首配（存成 .sh 可整段执行；也可直接逐段粘贴控制台）----\n\
+         sudo sh -c 'mkdir -p /etc/netplan && cat > /etc/netplan/99-console-static.yaml <<EOF'\n\
+         {yaml}\
+         EOF\n\
+         sudo sh -c 'chmod 600 /etc/netplan/99-console-static.yaml && netplan apply'"
+    )
+}
+
 fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(mut fc) = app.first_cfg.take() else { return };
     let mut open = true;
@@ -856,7 +885,8 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .resizable(true)
         .show(ctx, |ui| {
-            ui.label("GUI 需要机器 SSH 可达。新机器有 DHCP 时先用租约 IP 连接即可；完全隔离时在本页填好参数，把生成的命令拿到物理控制台粘贴。");
+            ui.label("GUI 需要机器 SSH 可达。新机器有 DHCP 时先用租约 IP 连接即可；完全隔离时在本页填好参数，\
+            把生成的命令拷进U盘带到目标机执行（文本自带 U 盘挂载步骤），或直接拿到物理控制台粘贴。");
             ui.separator();
             egui::Grid::new("first_cfg_grid").num_columns(2).show(ui, |ui| {
                 ui.label("网卡");
@@ -872,42 +902,23 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add(egui::TextEdit::singleline(&mut fc.dns).hint_text("223.5.5.5,114.114.114.114"));
                 ui.end_row();
             });
-            let iface = if fc.iface.trim().is_empty() { "<网卡>" } else { fc.iface.trim() };
-            let ip = if fc.ip.trim().is_empty() { "<IP/前缀>" } else { fc.ip.trim() };
-            let gw = if fc.gw.trim().is_empty() { "<网关>" } else { fc.gw.trim() };
-            let dns = if fc.dns.trim().is_empty() { "223.5.5.5,114.114.114.114" } else { fc.dns.trim() };
-            let yaml = format!(
-                "network:\n  version: 2\n  ethernets:\n    {iface}:\n      dhcp4: false\n      addresses: [{ip}]\n      routes:\n        - to: default\n          via: {gw}\n      nameservers:\n        addresses: [{dns}]\n"
-            );
-            let cmd = format!(
-                "sudo sh -c 'mkdir -p /etc/netplan && cat > /etc/netplan/99-console-static.yaml <<EOF'\n{yaml}EOF\nsudo sh -c 'chmod 600 /etc/netplan/99-console-static.yaml && netplan apply'"
-            );
+            let cmd = first_config_cmd(&fc);
             ui.separator();
-            ui.label("控制台粘贴命令（heredoc）：");
+            ui.label("首配命令（U盘挂载 + 静态 IP）：");
             let mut shown = cmd.clone();
-            ui.add(egui::TextEdit::multiline(&mut shown).code_editor().desired_rows(6));
+            ui.add(egui::TextEdit::multiline(&mut shown).code_editor().desired_rows(10));
             ui.horizontal(|ui| {
                 if ui.button("复制命令").clicked() {
                     copy = true;
                 }
-                ui.label(egui::RichText::new("粘贴执行后，用新 IP 添加机器即可接管").weak());
+                ui.label(egui::RichText::new("执行后用新 IP 添加机器即可接管").weak());
             });
         });
     if !open {
         return; // 丢弃
     }
     if copy {
-        let iface = if fc.iface.trim().is_empty() { "<网卡>" } else { fc.iface.trim() };
-        let ip = if fc.ip.trim().is_empty() { "<IP/前缀>" } else { fc.ip.trim() };
-        let gw = if fc.gw.trim().is_empty() { "<网关>" } else { fc.gw.trim() };
-        let dns = if fc.dns.trim().is_empty() { "223.5.5.5,114.114.114.114" } else { fc.dns.trim() };
-        let yaml = format!(
-            "network:\n  version: 2\n  ethernets:\n    {iface}:\n      dhcp4: false\n      addresses: [{ip}]\n      routes:\n        - to: default\n          via: {gw}\n      nameservers:\n        addresses: [{dns}]\n"
-        );
-        let cmd = format!(
-            "sudo sh -c 'mkdir -p /etc/netplan && cat > /etc/netplan/99-console-static.yaml <<EOF'\n{yaml}EOF\nsudo sh -c 'chmod 600 /etc/netplan/99-console-static.yaml && netplan apply'"
-        );
-        ctx.copy_text(cmd);
+        ctx.copy_text(first_config_cmd(&fc));
     }
     app.first_cfg = Some(fc);
 }
@@ -999,5 +1010,40 @@ pub(crate) fn draw_toasts(app: &mut App, ctx: &egui::Context) {
             .filter(|(i, _)| !to_close.contains(i))
             .map(|(_, v)| v.clone())
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_fc() -> FirstConfig {
+        FirstConfig {
+            iface: "enp2s0".into(),
+            ip: "192.168.1.100/24".into(),
+            gw: "192.168.1.1".into(),
+            dns: String::new(), // 空 → 默认 DNS 兜底
+        }
+    }
+
+    #[test]
+    fn first_config_cmd_usb_and_heredoc() {
+        let cmd = first_config_cmd(&sample_fc());
+        // U盘段四步齐全且有序：lsblk → mkdir → mount → cd
+        let ls = cmd.find("lsblk").expect("缺 lsblk");
+        let mkdir = cmd.find("mkdir -p /mnt/usb").expect("缺挂载点");
+        let mount = cmd.find("mount /dev/sdX1 /mnt/usb").expect("缺 mount");
+        let cd = cmd.find("cd /mnt/usb").expect("缺 cd");
+        assert!(ls < mkdir && mkdir < mount && mount < cd);
+        // netplan 参数落位；空 DNS 用默认兜底
+        assert!(cmd.contains("addresses: [192.168.1.100/24]"));
+        assert!(cmd.contains("223.5.5.5,114.114.114.114"));
+        // heredoc 粘贴把戏保持：起始行 EOF 在引号内、结束行独立、收尾 chmod+apply
+        assert!(cmd.contains("<<EOF'\nnetwork:"));
+        assert!(cmd.contains("\nEOF\nsudo sh -c 'chmod 600"));
+        // 空字段回退占位符（提示操作者必须替换）
+        let mut fc = sample_fc();
+        fc.iface = "  ".into();
+        assert!(first_config_cmd(&fc).contains("<网卡>"));
     }
 }

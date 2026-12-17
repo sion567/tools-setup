@@ -283,16 +283,41 @@ pub(crate) fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key
     app.mark_dirty();
 }
 
-/// KVM 宿主机候选：Ubuntu 且探测到已安装 KVM（qemu）。
-/// 只装了 Ubuntu、没装 KVM 的机器（例如 NAT 段的普通 VM）不应出现在宿主机下拉里——
-/// 否则误选后 virsh 查不到任何 VM，会被误判成"宿主机上的 VM 清单丢失"。
+/// KVM 宿主机候选：Ubuntu 且探测到 qemu 已装 + libvirtd 运行中。
+/// 只装了 Ubuntu、没装 KVM 的机器（例如 NAT 段的普通 VM）不应出现在宿主机下拉里；
+/// 只看 qemu 二进制还不够——apt 半路失败/服务没起来的机器 qemu 也在，
+/// 选中后 virsh 查不到任何东西，会被误判成"宿主机上的 VM 清单丢失"。
+/// KVM 页的全部功能（清单/生命周期/控制台）都走 virsh↔libvirtd，
+/// 所以判定标准就是"libvirtd 活着"。
+/// 安装入口在装机向导（kvm-install 完成——无论成败——GUI 都会自动重探测刷新本判定）。
 pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
     let ubuntu = m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false);
-    let kvm_installed = m.probe.as_ref().map(|p| p.kvm_installed).unwrap_or(false);
-    ubuntu && kvm_installed
+    let Some(p) = m.probe.as_ref() else { return false };
+    ubuntu && p.kvm_installed && p.libvirtd == "active"
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
+    // 未达宿主机条件的 Ubuntu 机，列出名字和原因——
+    // "vm2 明明装了 KVM 怎么不出现"基本都是探测数据还是安装前的快照，重探测即进下拉
+    let not_ready: Vec<String> = app
+        .state
+        .machines
+        .iter()
+        .filter(|m| m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false))
+        .filter(|m| !is_kvm_host(m))
+        .map(|m| {
+            let why = match m.probe.as_ref() {
+                None => "未探测".to_string(),
+                Some(p) if !p.kvm_installed => "未装 KVM".to_string(),
+                Some(p) => format!(
+                    "libvirtd {}",
+                    if p.libvirtd.is_empty() { "未运行" } else { p.libvirtd.as_str() }
+                ),
+            };
+            format!("{}（{}）", m.name, why)
+        })
+        .collect();
+
     // 机器选择：仅列已探测并安装 KVM 的 Ubuntu 宿主机
     ui.horizontal(|ui| {
         ui.label("宿主机：");
@@ -308,7 +333,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
         if ubuntu.is_empty() {
             ui.label(
-                egui::RichText::new("（没有已探测并安装 KVM 的 Ubuntu 宿主机；先在向导里跑「探测」并安装 KVM）").weak(),
+                egui::RichText::new(
+                    "（没有可用的 Ubuntu 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
+                ).weak(),
             );
             return;
         }
@@ -325,18 +352,21 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.kvm.machine_sel, id.clone(), name);
                 }
             });
-        if ui.small_button("硬件检查").clicked() {
-            let mid = app.kvm.machine_sel.clone();
-            app.launch_step(&mid, "kvm-check");
-        }
-        if ui.small_button("os-variant 列表").clicked() {
-            let mid = app.kvm.machine_sel.clone();
-            app.launch_step(&mid, "kvm-oslist");
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut app.kvm.snap_before_destroy, "删除 VM 前先打快照");
         });
     });
+    if !not_ready.is_empty() {
+        ui.label(
+            egui::RichText::new(format!("未列入：{}", not_ready.join("  ")))
+                .weak()
+                .small(),
+        )
+        .on_hover_text(
+            "成为宿主机的条件：Ubuntu + qemu 已装 + libvirtd 运行中（下拉只收 virsh 可用的机器）。\n\
+             手动装过 KVM 的：选中该机 → 装机向导 → 点「重新执行探测」，刷新后自动进下拉"
+        );
+    }
     ui.separator();
 
     let machine_sel = app.kvm.machine_sel.clone();
@@ -364,6 +394,11 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         for step in &registry {
             if !step.id.starts_with("kvm-") {
+                continue;
+            }
+            // 基础三步（硬件检查/os-variant/安装 KVM）已移入装机向导：
+            // 没装 KVM 的机器在 KVM 页根本选不进下拉，装 KVM 的入口必须在向导
+            if crate::steps::builtin::is_kvm_basic_step(&step.id) {
                 continue;
             }
             crate::ui::wizard::step_card(app, ui, &machine_sel.clone(), step);
@@ -395,7 +430,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
     }
 
     let Some(vms) = app.kvm.inventory.get(machine_sel).cloned() else {
-        ui.label(egui::RichText::new("（未加载，点「刷新」获取；virsh 不可用时先跑「安装 KVM」）").weak());
+        ui.label(egui::RichText::new("（未加载，点「刷新」获取；virsh 不可用时先在装机向导执行「安装 KVM」）").weak());
         return;
     };
     if vms.is_empty() {
@@ -566,117 +601,6 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
 
 // ---------- 控制台窗口 ----------
 
-/// ANSI SGR 颜色（One Dark 观感的终端配色，参考 MobaXterm 深色主题）
-fn ansi_color(code: u8, bold: bool) -> egui::Color32 {
-    let normal = [
-        egui::Color32::from_rgb(110, 118, 130),   // 0 black
-        egui::Color32::from_rgb(224, 108, 117),// 1 red
-        egui::Color32::from_rgb(152, 195, 121),// 2 green
-        egui::Color32::from_rgb(229, 192, 123),// 3 yellow
-        egui::Color32::from_rgb(97, 175, 239), // 4 blue
-        egui::Color32::from_rgb(198, 120, 221),// 5 magenta
-        egui::Color32::from_rgb(86, 182, 194), // 6 cyan
-        egui::Color32::from_rgb(171, 178, 191),// 7 white
-    ];
-    let bright = [
-        egui::Color32::from_rgb(154, 163, 174),
-        egui::Color32::from_rgb(240, 113, 120),
-        egui::Color32::from_rgb(174, 214, 166),
-        egui::Color32::from_rgb(240, 205, 150),
-        egui::Color32::from_rgb(130, 190, 250),
-        egui::Color32::from_rgb(214, 148, 236),
-        egui::Color32::from_rgb(120, 200, 210),
-        egui::Color32::from_rgb(220, 223, 228),
-    ];
-    match code {
-        30..=37 => {
-            let c = normal[(code - 30) as usize];
-            if bold { bright[(code - 30) as usize] } else { c }
-        }
-        90..=97 => bright[(code - 90) as usize],
-        _ => {
-            if bold {
-                egui::Color32::from_rgb(240, 242, 246)
-            } else {
-                egui::Color32::from_rgb(220, 223, 228)
-            }
-        }
-    }
-}
-
-/// 把含 ANSI 转义的终端文本解析成 egui LayoutJob（SGR 颜色 + 粗体；其余 CSI 序列丢弃）
-fn terminal_job(text: &str, wrap_width: f32) -> egui::text::LayoutJob {
-    let default_fg = egui::Color32::from_rgb(220, 223, 228);
-    let mut job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping {
-            max_width: wrap_width.max(200.0),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut run = String::new();
-    let mut fg = default_fg;
-    let mut bold = false;
-    let mut chars = text.chars().peekable();
-    let flush = |run: &mut String, fg: &mut egui::Color32, job: &mut egui::text::LayoutJob| {
-        if !run.is_empty() {
-            job.append(
-                run,
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::monospace(14.0),
-                    color: *fg,
-                    ..Default::default()
-                },
-            );
-            run.clear();
-        }
-        let _ = fg;
-    };
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            // 读到 CSI 终止字节（@-~）
-            let mut seq = String::new();
-            let mut final_byte = 'm';
-            while let Some(c) = chars.next() {
-                final_byte = c;
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-                seq.push(c);
-            }
-            flush(&mut run, &mut fg, &mut job);
-            if final_byte == 'm' {
-                // SGR
-                for p in seq.split([';', ':']).filter(|s| !s.is_empty()) {
-                    match p.parse::<u8>() {
-                        Ok(0) => {
-                            fg = default_fg;
-                            bold = false;
-                        }
-                        Ok(1) => bold = true,
-                        Ok(2) => bold = false, // dim：简化当普通
-                        Ok(n @ 30..=37) => fg = ansi_color(n, bold),
-                        Ok(n @ 90..=97) => fg = ansi_color(n, false),
-                        Ok(39) => fg = default_fg,
-                        _ => {} // 背景色/光标类忽略
-                    }
-                }
-            }
-            continue;
-        }
-        if run.is_empty() || run.chars().count() < 8192 {
-            run.push(ch);
-        } else {
-            flush(&mut run, &mut fg, &mut job);
-            run.push(ch);
-        }
-    }
-    flush(&mut run, &mut fg, &mut job);
-    job
-}
-
 pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
     let Some(c) = app.kvm.console.as_ref() else { return };
     let job_id = c.job_id;
@@ -721,7 +645,13 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     let wrap_width = ui.available_width() - 4.0;
-                    let job = terminal_job(term_text, wrap_width);
+                    // 与日志面板共用同一 ANSI 渲染入口（util::ansi_layout_job）
+                    let job = crate::util::ansi_layout_job(
+                        term_text,
+                        wrap_width,
+                        crate::util::TERM_FG,
+                        crate::ui::logs::LOG_FONT_SIZE,
+                    );
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
@@ -1253,25 +1183,35 @@ vm4|shut off|||N/A
     }
 
     #[test]
-    fn kvm_host_filter_requires_ubuntu_and_kvm_installed() {
+    fn kvm_host_filter_requires_ubuntu_and_working_libvirtd() {
         use crate::model::ProbeReport;
 
-        // Ubuntu + 已装 KVM → 宿主机候选
+        // Ubuntu + 已装 KVM + libvirtd 运行中 → 宿主机候选
         assert!(is_kvm_host(&machine_for_host_filter(
+            true,
+            Some(ProbeReport { kvm_installed: true, libvirtd: "active".into(), ..Default::default() }),
+        )));
+        // qemu 在但 libvirtd 没起来（apt 半路失败/服务未启动的典型残留）→ 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter(
+            true,
+            Some(ProbeReport { kvm_installed: true, libvirtd: "inactive".into(), ..Default::default() }),
+        )));
+        // libvirtd 状态未知（systemctl 无输出）→ 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter(
             true,
             Some(ProbeReport { kvm_installed: true, ..Default::default() }),
         )));
         // Ubuntu + 没装 KVM（如 vm2 这种 NAT VM）→ 不刷出来
         assert!(!is_kvm_host(&machine_for_host_filter(
             true,
-            Some(ProbeReport { kvm_installed: false, ..Default::default() }),
+            Some(ProbeReport { kvm_installed: false, libvirtd: "inactive".into(), ..Default::default() }),
         )));
         // Ubuntu + 未探测 → 不刷出来
         assert!(!is_kvm_host(&machine_for_host_filter(true, None)));
         // 非 Ubuntu + 装了 KVM → 保持原范围，不刷出来
         assert!(!is_kvm_host(&machine_for_host_filter(
             false,
-            Some(ProbeReport { kvm_installed: true, ..Default::default() }),
+            Some(ProbeReport { kvm_installed: true, libvirtd: "active".into(), ..Default::default() }),
         )));
     }
 }

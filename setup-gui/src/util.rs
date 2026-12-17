@@ -60,6 +60,11 @@ pub fn strip_ansi(s: &str) -> String {
 
 // ---------- ANSI 富文本（透传脚本自带颜色）----------
 
+/// 终端"无色文本"的默认前景色（One Dark 观感的亮灰白）。
+/// 串行控制台与日志面板共用：未带 ANSI 色的输出统一用这个基色，
+/// 保证两处观感一致（深色背景上对比充足）。
+pub const TERM_FG: egui::Color32 = egui::Color32::from_rgb(220, 223, 228);
+
 /// ANSI 前景色。Default 表示未指定，渲染时回退到调用方的语义色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnsiFg {
@@ -223,8 +228,11 @@ fn ansi_index_color(idx: u8, bold: bool) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// 把含 ANSI 的文本渲染成单行 LayoutJob；Default 前景片段使用 `default_color`。
-/// 调用方逐行传入（内部已过滤 \n），适合日志面板与串行控制台共用。
+/// ANSI 富文本的统一渲染入口：把含 ANSI 的文本渲染成 LayoutJob。
+/// 日志面板（逐行）与串行控制台（整段缓冲）共用这一个实现，
+/// Default 前景片段使用 `default_color`（控制台/日志传 util::TERM_FG）。
+/// 支持多行（\n 保留为换行）。注意 egui 0.38 的 LayoutJob::append 会把
+/// 无间隔、同样式的相邻段自动合并，所以无须也无法自行按长度分段控制粒度。
 pub fn ansi_layout_job(
     text: &str,
     wrap_width: f32,
@@ -404,5 +412,34 @@ mod tests {
         for i in [0u8, 7, 8, 15, 16, 231, 232, 255] {
             let _ = ansi_index_color(i, false);
         }
+    }
+
+    #[test]
+    fn ansi_layout_job_long_text() {
+        // 控制台 64K 尾部缓冲场景：超长文本完整进入 job（egui 会把同样式段合并，
+        // 所以这里只关心内容不丢、入口不 panic）
+        let job = ansi_layout_job(&"x".repeat(9000), 400.0, TERM_FG, 14.0);
+        assert_eq!(job.text.len(), 9000);
+        assert!(job.wrap.max_width >= 400.0);
+        // 短文本单段
+        let job = ansi_layout_job("ok", 400.0, TERM_FG, 14.0);
+        assert_eq!(job.sections.len(), 1);
+    }
+
+    #[test]
+    fn ansi_layout_job_multiline_and_colors() {
+        // 串行控制台整段缓冲场景：多行 + 带色行 + 末尾无换行
+        let text = "plain\n\x1b[36mechoed\x1b[0m\nprompt> ";
+        let job = ansi_layout_job(text, 400.0, TERM_FG, 14.0);
+        assert_eq!(job.text, "plain\nechoed\nprompt> ");
+        let colored = job
+            .sections
+            .iter()
+            .find(|s| {
+                let r = usize::from(s.byte_range.start)..usize::from(s.byte_range.end);
+                &job.text[r] == "echoed"
+            })
+            .expect("echoed 段落缺失");
+        assert_eq!(colored.format.color, ansi_index_color(6, false)); // 36 -> cyan
     }
 }
