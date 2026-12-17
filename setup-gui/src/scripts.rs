@@ -5,23 +5,31 @@
 
 use crate::settings::ProxyConfig;
 
-pub const SETUP_DEB: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-deb.sh"));
+pub const SETUP_DEB: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-deb.sh"));
 pub const SETUP_RHEL: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-rhel.sh"));
-pub const SETUP_IP: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-ip.sh"));
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-rhel.sh"));
+pub const SETUP_IP: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-ip.sh"));
 pub const SETUP_PROXY: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../setup-proxy.sh"));
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-proxy.sh"));
 pub const KVM_SETUP: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kvm-setup.sh"));
-pub const BK_EXPORT: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/export.sh"));
-pub const BK_IMPORT: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/import.sh"));
-pub const BK_GEN_IMAGES: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../docker_bakcup_scripts/gen-images.sh"));
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/kvm-setup.sh"));
+pub const BK_EXPORT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/export.sh"
+));
+pub const BK_IMPORT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/import.sh"
+));
+pub const BK_GEN_IMAGES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/gen-images.sh"
+));
 pub const BK_CHECK_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../docker_bakcup_scripts/check-images.sh"
+    "/../scripts/docker_bakcup_scripts/check-images.sh"
 ));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

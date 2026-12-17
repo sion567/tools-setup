@@ -1,6 +1,6 @@
 # Linux 装机助手（setup-gui）
 
-Rust + egui 桌面应用：通过 SSH 远程执行上级目录的装机脚本（setup-deb.sh / setup-rhel.sh /
+Rust + egui 桌面应用：通过 SSH 远程执行 `scripts/` 目录的装机脚本（setup-deb.sh / setup-rhel.sh /
 setup-ip.sh / setup-proxy.sh / kvm-setup.sh / docker_bakcup_scripts），点点点完成新机器初始化。
 不修改任何原始脚本；脚本随 exe 内嵌分发，上传前仅在内存中做代理常量注入。
 
