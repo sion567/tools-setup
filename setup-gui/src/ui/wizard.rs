@@ -166,10 +166,29 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
 
 // ---------- 共享步骤卡片 ----------
 
+/// 未执行过的步骤，若探测现状显示"目标已满足"，用蓝色徽标替代灰「未执行」：
+/// 让"这台机这件事已经成了/信息已拿到"与"还没任何信息"区分开（用户不必再惦记执行）
+fn probe_satisfied(step_id: &str, m: &crate::model::Machine) -> Option<&'static str> {
+    let p = m.probe.as_ref()?;
+    match step_id {
+        // 当前 IP/网关已探测到并预填进参数表单（无论 DHCP 还是静态，信息已在）
+        "static-ip" if !p.primary_ip.is_empty() => Some("已设置"),
+        // 已是国内镜像源，换源目标已达成
+        "mirror" if p.mirror_is_domestic() => Some("已设置"),
+        // Docker 已安装
+        "docker" if !p.docker_version.is_empty() => Some("已安装"),
+        // qemu 已装（libvirtd 是否在跑由 KVM 页下拉判定）
+        "kvm-install" if p.kvm_installed => Some("已安装"),
+        _ => None,
+    }
+}
+
 fn status_badge(
     ui: &mut egui::Ui,
     state: Option<&crate::model::StepState>,
     running_now: bool,
+    m: &crate::model::Machine,
+    step_id: &str,
 ) {
     let (text, color) = match state.map(|s| s.status) {
         _ if running_now => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
@@ -179,7 +198,18 @@ fn status_badge(
         Some(StepStatus::Skipped) => ("已跳过", egui::Color32::GRAY),
         Some(StepStatus::Canceled) => ("已取消", egui::Color32::from_rgb(220, 160, 70)),
         Some(StepStatus::Running) => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
-        _ => ("未执行", egui::Color32::GRAY),
+        None | Some(StepStatus::Pending) => {
+            // 从未有效执行过：探测显示目标已满足 → 蓝「已设置/已安装」；否则灰「未执行」
+            if let Some(text) = probe_satisfied(step_id, m) {
+                ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(90, 170, 250)))
+                    .on_hover_text(
+                        "探测到目标已满足（IP 已填入参数 / 已是国内源 / 软件已在），\
+                        蓝色 = 无需执行，不是「未执行」；仍可手动执行，脚本会按现状自行处理",
+                    );
+                return;
+            }
+            ("未执行", egui::Color32::GRAY)
+        }
     };
     ui.label(egui::RichText::new(text).color(color));
 }
@@ -201,7 +231,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
             if ui.checkbox(&mut enabled2, "").changed() {
                 changed = true;
             }
-            status_badge(ui, state, running_now);
+            status_badge(ui, state, running_now, &m, &step.id);
             // 标题行（点击标题展开/收起）
             ui.horizontal(|ui| {
                 let expanded = app.wizard.expanded.contains(&step.id);
@@ -484,4 +514,41 @@ pub(crate) fn request_run(app: &mut App, machine_id: &str, step_id: &str) {
         }
     }
     let _ = m;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_satisfied_badges() {
+        let mut m = crate::model::Machine::new("t", "127.0.0.1");
+        // 未探测：所有步骤都是灰「未执行」
+        assert_eq!(probe_satisfied("static-ip", &m), None);
+        assert_eq!(probe_satisfied("mirror", &m), None);
+        assert_eq!(probe_satisfied("docker", &m), None);
+        assert_eq!(probe_satisfied("kvm-install", &m), None);
+        // 探测到现状已满足：IP 已知 / 已是国内源 / Docker 已在 / qemu 已装
+        m.probe = Some(crate::model::ProbeReport {
+            primary_ip: "192.168.40.241".into(),
+            mirror_kind: "domestic".into(),
+            docker_version: "Docker version 27.5.1".into(),
+            kvm_installed: true,
+            ..Default::default()
+        });
+        assert_eq!(probe_satisfied("static-ip", &m), Some("已设置"));
+        assert_eq!(probe_satisfied("mirror", &m), Some("已设置"));
+        assert_eq!(probe_satisfied("docker", &m), Some("已安装"));
+        assert_eq!(probe_satisfied("kvm-install", &m), Some("已安装"));
+        // 官方源 / 未装 Docker：目标未达成，保持灰「未执行」
+        m.probe = Some(crate::model::ProbeReport {
+            mirror_kind: "official".into(),
+            ..Default::default()
+        });
+        assert_eq!(probe_satisfied("mirror", &m), None);
+        assert_eq!(probe_satisfied("docker", &m), None);
+        assert_eq!(probe_satisfied("static-ip", &m), None);
+        // 已执行过的步骤不受影响（状态由 step_states 表达，badge 不会走到 probe_satisfied）
+        assert_eq!(probe_satisfied("reset", &m), None);
+    }
 }

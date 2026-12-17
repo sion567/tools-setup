@@ -29,6 +29,12 @@ pub struct KvmState {
     pub cred_dlg: Option<CredDialog>,
     /// 删除 VM 前先自动打快照
     pub snap_before_destroy: bool,
+    /// 宿主机活性探测在途的 machine_id（进页自动触发，防止叠加下发）
+    pub host_probing: std::collections::BTreeSet<String>,
+    /// machine_id -> 最近一轮探测失败原因（SSH 不可达等）；下拉据此临时移出该机
+    pub probe_failed: BTreeMap<String, String>,
+    /// 上一轮宿主机探测的启动时刻（冷却 180 秒内不自动复测）
+    pub last_host_probe: Option<std::time::Instant>,
 }
 
 /// “记录凭据”对话框：为命令行创建的 VM 登记账号密码，按 IP 建/复用装机目标 Machine
@@ -296,16 +302,57 @@ pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
     ubuntu && p.kvm_installed && p.libvirtd == "active"
 }
 
+/// 下拉的活性保障：进页面/冷却结束自动对候选机静默探测一轮。
+/// 探测成功 → probe 刷新（vm2 这类"装好了但快照过期"的自动上架）；
+/// 探测失败 → 记入 probe_failed（91 这类连不上的自动下架，未列入行给原因）。
+/// force=true（「重测」按钮）跳过冷却；在途时不叠加。
+pub(crate) fn start_host_probe(app: &mut App, force: bool) {
+    if !app.kvm.host_probing.is_empty() {
+        return;
+    }
+    if !force
+        && app
+            .kvm
+            .last_host_probe
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(180))
+    {
+        return;
+    }
+    app.kvm.last_host_probe = Some(std::time::Instant::now());
+    app.kvm.probe_failed.clear();
+    let ids: Vec<String> = app
+        .state
+        .machines
+        .iter()
+        // 候选 = Ubuntu 或未探测（已知非 Ubuntu 的永远当不了宿主机，不浪费连接）
+        .filter(|m| m.distro.as_ref().map_or(true, |d| d.id == "ubuntu"))
+        .map(|m| m.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    for id in ids {
+        app.kvm.host_probing.insert(id.clone());
+        app.launch_host_probe(&id);
+    }
+}
+
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
-    // 未达宿主机条件的 Ubuntu 机，列出名字和原因——
-    // "vm2 明明装了 KVM 怎么不出现"基本都是探测数据还是安装前的快照，重探测即进下拉
+    // 进入页面/冷却结束：自动静默探测一轮候选宿主机（下拉保活的机制入口）
+    start_host_probe(app, false);
+
+    // 未列入提示：Ubuntu 但未达标，或最近一轮探测失败的机器，带原因——
+    // "vm2 装了怎么不出现"（快照过期）和"91 连不上怎么还在"（已移出）在这里一目了然
     let not_ready: Vec<String> = app
         .state
         .machines
         .iter()
         .filter(|m| m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false))
-        .filter(|m| !is_kvm_host(m))
+        .filter(|m| !is_kvm_host(m) || app.kvm.probe_failed.contains_key(&m.id))
         .map(|m| {
+            if let Some(reason) = app.kvm.probe_failed.get(&m.id) {
+                return format!("{}（{reason}）", m.name);
+            }
             let why = match m.probe.as_ref() {
                 None => "未探测".to_string(),
                 Some(p) if !p.kvm_installed => "未装 KVM".to_string(),
@@ -318,25 +365,32 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         })
         .collect();
 
-    // 机器选择：仅列已探测并安装 KVM 的 Ubuntu 宿主机
+    let mut retest = false;
+    // 机器选择：仅列 达标（Ubuntu + qemu + libvirtd 运行中）且本轮探测未失败的宿主机
     ui.horizontal(|ui| {
         ui.label("宿主机：");
         let ubuntu: Vec<_> = app
             .state
             .machines
             .iter()
-            .filter(|m| is_kvm_host(m))
+            .filter(|m| is_kvm_host(m) && !app.kvm.probe_failed.contains_key(&m.id))
             .map(|m| (m.id.clone(), m.name.clone()))
             .collect();
-        if app.kvm.machine_sel.is_empty() {
+        // 选中失效（探测后掉出下拉，如原选中的 91 变不可达）时自动改选第一台
+        if !ubuntu.iter().any(|(id, _)| *id == app.kvm.machine_sel) {
             app.kvm.machine_sel = ubuntu.first().map(|(id, _)| id.clone()).unwrap_or_default();
         }
         if ubuntu.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "（没有可用的 Ubuntu 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
-                ).weak(),
-            );
+            if !app.kvm.host_probing.is_empty() {
+                ui.spinner();
+                ui.label(egui::RichText::new("候选机检测中…").weak());
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "（没有可用的 Ubuntu 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
+                    ).weak(),
+                );
+            }
             return;
         }
         egui::ComboBox::from_id_salt("kvm_machine")
@@ -352,10 +406,24 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.kvm.machine_sel, id.clone(), name);
                 }
             });
+        if !app.kvm.host_probing.is_empty() {
+            ui.spinner()
+                .on_hover_text("宿主机候选检测中：成功自动上架，连不上的自动移出");
+        }
+        if ui
+            .small_button("重测")
+            .on_hover_text("立即对候选机静默探测一轮，刷新下拉与不可达标记（页面打开和每 3 分钟也会自动复测）")
+            .clicked()
+        {
+            retest = true;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut app.kvm.snap_before_destroy, "删除 VM 前先打快照");
         });
     });
+    if retest {
+        start_host_probe(app, true);
+    }
     if !not_ready.is_empty() {
         ui.label(
             egui::RichText::new(format!("未列入：{}", not_ready.join("  ")))
@@ -364,7 +432,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         )
         .on_hover_text(
             "成为宿主机的条件：Ubuntu + qemu 已装 + libvirtd 运行中（下拉只收 virsh 可用的机器）。\n\
-             手动装过 KVM 的：选中该机 → 装机向导 → 点「重新执行探测」，刷新后自动进下拉"
+             手动装过 KVM 的：选中该机 → 装机向导 → 点「重新执行探测」；\n\
+             SSH 不可达的机器在复测连通后会自动回到下拉"
         );
     }
     ui.separator();

@@ -976,6 +976,23 @@ impl App {
         let outcome = result.ok();
         let exit_ok = outcome.as_ref().map(|o| o.ok()).unwrap_or(false);
 
+        // ---- 连接层状态（侧栏状态点红/绿的依据）----
+        // 连接失败（outcome None，非用户取消）→ 记 conn_fail_at，状态点变红——
+        // health 只反映上次成功探测的出网情况，连接失败不会经过它，以前点永远绿着；
+        // 拿到执行结果（哪怕命令本身失败退出）说明 SSH 通路是好的 → 清除标记恢复绿色
+        let mut conn_changed = false;
+        if let Some(m) = self.state.machine_mut(&machine_id) {
+            if outcome.is_some() {
+                conn_changed = m.conn_fail_at.take().is_some();
+            } else if !canceled {
+                conn_changed = true;
+                m.conn_fail_at = Some(crate::util::now_string());
+            }
+        }
+        if conn_changed {
+            self.mark_dirty();
+        }
+
         let msg = match &outcome {
             None => format!("[完成] {title}: 执行异常（连接中断？）\n"),
             Some(o) if o.timed_out => format!("[完成] {title}: 总超时（日志可见进度）\n"),
@@ -1025,11 +1042,20 @@ impl App {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| mid.clone());
         let is_console = step_tag.starts_with("kvm-console");
-        let archive_text = if is_console { String::new() } else { format!("{out_text}{msg}") };
-        let log_name = self
-            .history
-            .archive_log(batch_id, job_id, &step_tag, &archive_text)
-            .unwrap_or_default();
+        // 宿主机活性探测是页面自动刷新用的后台检查：不归档、不入历史、失败不弹错
+        let is_host_probe = step_tag == "kvm-host-probe";
+        let archive_text = if is_console || is_host_probe {
+            String::new()
+        } else {
+            format!("{out_text}{msg}")
+        };
+        let log_name = if is_host_probe {
+            String::new()
+        } else {
+            self.history
+                .archive_log(batch_id, job_id, &step_tag, &archive_text)
+                .unwrap_or_default()
+        };
         let base_summary = match &outcome {
             None => "执行异常".to_string(),
             Some(o) => o.summary(),
@@ -1060,20 +1086,24 @@ impl App {
                 _ => base_summary.clone(),
             }
         };
-        let _ = self.history.insert(&NewJob {
-            batch_id,
-            machine_id: mid.clone(),
-            machine_name,
-            step_id: step_tag.clone(),
-            title: title.clone(),
-            status,
-            summary: hist_summary,
-            started,
-            duration_ms,
-            log_path: log_name,
-        });
+        let _ = if is_host_probe {
+            None
+        } else {
+            Some(self.history.insert(&NewJob {
+                batch_id,
+                machine_id: mid.clone(),
+                machine_name,
+                step_id: step_tag.clone(),
+                title: title.clone(),
+                status,
+                summary: hist_summary,
+                started,
+                duration_ms,
+                log_path: log_name,
+            }))
+        };
         // 失败即时提醒（巡检等静默批次除外，那些已有专门提示）
-        if status == crate::history::S_FAILED && !is_console && self.patrol_pending == 0 {
+        if status == crate::history::S_FAILED && !is_console && !is_host_probe && self.patrol_pending == 0 {
             let name = self.state.machine(&mid).map(|m| m.name.clone()).unwrap_or_default();
             self.toast(format!("失败：{name} · {title}"));
         }
@@ -1156,6 +1186,31 @@ impl App {
             return;
         }
 
+        // ---- 特殊 tag：KVM 页宿主机活性探测 ----
+        if step_tag == "kvm-host-probe" {
+            self.kvm.host_probing.remove(&mid);
+            let ok = matches!(
+                status,
+                crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
+            );
+            if ok {
+                self.kvm.probe_failed.remove(&mid);
+                self.apply_host_probe(&mid, &out_text);
+            } else {
+                let why = match &outcome {
+                    None => "SSH 连接中断".to_string(),
+                    Some(o) if o.timed_out => "SSH 超时".to_string(),
+                    Some(o) => format!("SSH 失败（{}）", o.summary()),
+                };
+                self.kvm.probe_failed.insert(mid.clone(), why.clone());
+                self.push_log(
+                    &mid,
+                    &format!("[warn] 宿主机检测失败：{why}，已临时移出下拉（下轮自动复测）\n"),
+                );
+            }
+            return;
+        }
+
         // 仅注册表中的真实步骤继续走徽标/钩子/队列逻辑
         if !self.registry.iter().any(|s| s.id == step_tag) {
             return;
@@ -1224,13 +1279,69 @@ impl App {
             );
         }
         self.mark_dirty();
-        // KVM 生命周期操作成功后待刷新清单（等该机器作业清零再触发）
+        // KVM 生命周期操作成功后待刷新清单（等该机器作业清零再触发）；
+        // 宿主机活性探测不算生命周期操作（避免每轮探测都触发清单刷新）
         if step_tag.starts_with("kvm-")
+            && step_tag != "kvm-host-probe"
             && matches!(status, crate::history::S_OK | crate::history::S_CHANGED)
         {
             self.kvm_refresh_after = true;
         }
         self.advance_run_queue(&mid, &step_tag, success);
+    }
+
+    /// KVM 页宿主机活性探测：对候选机下发一遍探测命令（与「探测」步骤同内容）。
+    /// 结果静默应用（apply_host_probe），不进任务历史、失败不弹窗——
+    /// 它是页面自动刷新机制，不是用户动作。下拉的"上架/下架"全靠它保持真实。
+    pub(crate) fn launch_host_probe(&mut self, machine_id: &str) {
+        let Some(m) = self.state.machine(machine_id).cloned() else { return };
+        let inner = format!(
+            "{}; echo ---HEALTH---; {}",
+            builtin::DETECT_CMD,
+            builtin::health_cmd(&self.state.settings.health_url, &self.state.settings.proxy)
+        );
+        let req = ExecRequest {
+            command: crate::steps::schema::wrap_final(&inner, false, false),
+            stdin_data: String::new(),
+            pty: false,
+            timeout: Duration::from_secs(self.state.settings.exec_timeout_secs.max(30)),
+            no_output_watchdog: Some(Duration::from_secs(
+                self.state.settings.no_output_watchdog_secs.max(30),
+            )),
+            cancel: None,
+        };
+        self.spawn_raw(m, "宿主机检测".into(), "kvm-host-probe".into(), req, vec![]);
+    }
+
+    /// 宿主机探测结果的静默应用：只更新 distro/health/probe。
+    /// 不弹 toast、不做参数预填/代理建议（那些是显式「探测」步骤的交互行为）；
+    /// 健康不通在这里也不算异常——宿主机判定只看 qemu/libvirtd。
+    fn apply_host_probe(&mut self, machine_id: &str, out: &str) {
+        let arch = out
+            .split("---ARCH---")
+            .nth(1)
+            .and_then(|s| s.split("---ROUTE---").next())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let os_part = out.split("---ARCH---").next().unwrap_or("");
+        let mut info = crate::scripts::parse_os_release(os_part);
+        info.arch = arch;
+        if info.pretty.is_empty() {
+            info.pretty = format!("{} {}", info.id, info.version);
+        }
+        let health = out
+            .split("---HEALTH---")
+            .nth(1)
+            .map(crate::steps::builtin::parse_health)
+            .unwrap_or_default();
+        let probe = crate::steps::builtin::parse_probe(out);
+        if let Some(m) = self.state.machine_mut(machine_id) {
+            m.distro = Some(info);
+            m.health = Some(health);
+            m.probe = Some(probe);
+        }
+        self.mark_dirty();
     }
 
     fn apply_detect_result_quiet(

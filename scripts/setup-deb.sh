@@ -26,7 +26,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.0"
+VERSION="1.1"
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
@@ -313,18 +313,9 @@ EOF
 }
 
 # ---------- k8s: kubelet/kubeadm/kubectl ----------
-do_k8s() {
-    need_root "$@"
-    detect_distro
-    local series="$K8S_SERIES_DEFAULT"
-    while [ $# -gt 0 ]; do
-        case $1 in
-            -k) series=$2; shift 2 ;;
-            *) die "k8s: unknown option $1" ;;
-        esac
-        shift
-    done
-
+# pkgs.k8s.io 官方 apt 源（幂等：key/源文件已存在时重写为同内容；install 与 k8s-update 共用）
+k8s_repo() {
+    local series="$1"
     local base="https://pkgs.k8s.io/core:/stable:/v${series}/deb"
     echo "Kubernetes apt repo (official pkgs.k8s.io, series v$series):"
     echo "  $base"
@@ -343,6 +334,21 @@ Suites: /
 Signed-By: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 EOF
     chmod 644 /etc/apt/sources.list.d/kubernetes.sources
+}
+
+do_k8s() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
 
     apt-get update
     apt-get install -y kubelet kubeadm kubectl
@@ -353,6 +359,71 @@ EOF
     echo ""
     echo "[ok] kubelet/kubeadm/kubectl installed (versions held)"
     echo "Next: sudo bash $0 runtime"
+}
+
+# ---------- update: 系统软件包更新（索引 + 全量升级） ----------
+do_update() {
+    need_root "$@"
+    detect_distro
+    use_apt_proxy
+
+    echo "Refreshing apt index ..."
+    apt-get update
+    echo "Upgrading installed packages (non-interactive, keep existing configs) ..."
+    DEBIAN_FRONTEND=noninteractive apt-get -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        upgrade
+
+    echo ""
+    echo "[ok] system packages upgraded (kernel updates take effect after reboot)"
+}
+
+# ---------- docker-update: 更新 Docker CE 到最新 ----------
+do_docker_update() {
+    need_root "$@"
+    detect_distro
+    use_apt_proxy
+
+    apt-get update
+    echo "Upgrading Docker CE packages to latest ..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+        docker-ce docker-ce-cli containerd.io \
+        docker-buildx-plugin docker-compose-plugin \
+        || die "docker update failed (if Docker was not installed via apt, run 'docker' first)"
+
+    echo ""
+    docker -v
+    echo "[ok] Docker updated (daemon restarts automatically; containers recover per restart policy)"
+}
+
+# ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
+do_k8s_update() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s-update: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
+
+    apt-get update
+    # 安装时锁了版本：升级前解锁，装完锁回去
+    apt-mark unhold kubelet kubeadm kubectl 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
+        kubelet kubeadm kubectl
+    apt-mark hold kubelet kubeadm kubectl
+    systemctl enable kubelet
+
+    echo ""
+    kubelet --version
+    echo "[ok] k8s binaries updated (versions held again)"
+    echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
 }
 
 # ---------- runtime: containerd 配置 ----------
@@ -508,6 +579,9 @@ Usage: sudo bash setup-deb.sh <action> [options]
   mirror [1|2|3|4|host]  switch apt sources to a domestic mirror (or restore)
   docker [1|2|3|4|host] [--test]   install Docker CE (+containerd.io)
   k8s [-k 1.34]          install kubelet/kubeadm/kubectl (official pkgs.k8s.io)
+  update                 refresh apt index and upgrade all packages (non-interactive)
+  docker-update          upgrade Docker CE packages to latest (no repo/config changes)
+  k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime                configure containerd (SystemdCgroup + China pause image)
   init [-a IP] [-c CIDR] [--disable-swap]   initialize the control plane
   cni                    apply flannel network plugin
@@ -529,6 +603,9 @@ main() {
         mirror)  do_mirror "$@" ;;
         docker)  do_docker "$@" ;;
         k8s)     do_k8s "$@" ;;
+        update)  do_update "$@" ;;
+        docker-update) do_docker_update "$@" ;;
+        k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;

@@ -307,7 +307,8 @@ mod tests {
 
     #[test]
     fn test_versions() {
-        assert_eq!(ScriptName::version_of(SETUP_DEB), "1.0");
+        assert_eq!(ScriptName::version_of(SETUP_DEB), "1.1");
+        assert_eq!(ScriptName::version_of(SETUP_RHEL), "1.1");
         assert_eq!(ScriptName::version_of(SETUP_IP), "1.1");
     }
 

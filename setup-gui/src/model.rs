@@ -218,6 +218,12 @@ pub struct Machine {
     /// 探测现状报告（网卡/源/Docker）；旧 state.json 无此字段 → None
     #[serde(default)]
     pub probe: Option<ProbeReport>,
+    /// 最近一次 SSH 连接失败的时间（连接层错误：关机/网络不通等）。
+    /// health 只反映上次成功探测的出网情况，连接失败不会更新它——
+    /// 侧栏状态点靠本字段变红；之后任何一次连通成功（拿到执行结果）即清除。
+    /// 旧 state.json 无此字段 → None
+    #[serde(default)]
+    pub conn_fail_at: Option<String>,
     /// step_id -> 状态
     pub step_states: BTreeMap<String, StepState>,
     /// 参与连跑的步骤集合
@@ -248,6 +254,7 @@ impl Machine {
             distro: None,
             health: None,
             probe: None,
+            conn_fail_at: None,
             step_states: Default::default(),
             enabled_steps: Default::default(),
             params: Default::default(),

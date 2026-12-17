@@ -766,6 +766,79 @@ pub fn builtin_steps() -> Vec<StepDef> {
         },
     ];
 
+    // ---- 更新/维护（运维日常动作；order 200+ 排在流水线尾部，按需勾选）----
+    let mut sys_update = StepDef {
+        id: "sys-update".into(),
+        title: "更新系统软件包".into(),
+        order: 200,
+        families: both.clone(),
+        roles: vec![],
+        ubuntu_only: false,
+        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} update".into(),
+        params: vec![],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Warn,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "刷新索引并升级全部软件包（deb: apt upgrade 非交互、配置冲突保留原值；\
+            rhel: dnf upgrade）。内核更新后需重启才生效".into(),
+        native: false,
+    };
+
+    let mut docker_update = StepDef {
+        id: "docker-update".into(),
+        title: "更新 Docker CE".into(),
+        order: 210,
+        families: both.clone(),
+        roles: vec![],
+        ubuntu_only: false,
+        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} docker-update".into(),
+        params: vec![],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Warn,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "把 docker-ce/containerd/buildx/compose 插件升到仓库最新版\
+            （不动仓库与 daemon.json 配置）。升级会自动重启 docker daemon，容器按 restart 策略恢复".into(),
+        native: false,
+    };
+
+    let mut k8s_update = StepDef {
+        id: "k8s-update".into(),
+        title: "更新 K8s 组件".into(),
+        order: 220,
+        families: both.clone(),
+        roles: vec![],
+        ubuntu_only: false,
+        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} k8s-update -k {series}".into(),
+        params: vec![ParamDef::select(
+            "series",
+            "K8s 大版本",
+            &[("1.36", "1.36"), ("1.37", "1.37（推荐·成熟）"), ("1.38", "1.38（最新）")],
+            1,
+        )
+        .with_help("与安装时同系列 = 补丁升级；换系列 = 升级二进制版本")],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Warn,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "kubelet/kubeadm/kubectl 升级到所选系列最新（deb: 解锁→升级→再锁版本；\
+            rhel: --disableexcludes 绕过 repo 排除）。注意：只更新二进制，\
+            控制面集群本体升级仍需受控的 kubeadm upgrade apply".into(),
+        native: false,
+    };
+
+    v.extend([sys_update, docker_update, k8s_update]);
+
     // ---- KVM 系列（Ubuntu 宿主机）----
     // 基础三步（check/oslist/install）在装机向导展示；其余由 KVM 管理页使用。
     // 三步 order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。

@@ -28,7 +28,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.0"
+VERSION="1.1"
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
@@ -243,18 +243,10 @@ EOF
 }
 
 # ---------- k8s: kubelet/kubeadm/kubectl ----------
-do_k8s() {
-    need_root "$@"
-    detect_distro
-    local series="$K8S_SERIES_DEFAULT"
-    while [ $# -gt 0 ]; do
-        case $1 in
-            -k) series=$2; shift 2 ;;
-            *) die "k8s: unknown option $1" ;;
-        esac
-        shift
-    done
-
+# pkgs.k8s.io 官方 yum 源（幂等；install 与 k8s-update 共用）。
+# exclude= 写在 repo 文件里 = 版本锁，装卸都须显式 --disableexcludes
+k8s_repo() {
+    local series="$1"
     local base="https://pkgs.k8s.io/core:/stable:/v${series}/rpm"
     echo "Kubernetes yum repo (official pkgs.k8s.io, series v$series):"
     echo "  $base"
@@ -267,6 +259,21 @@ gpgcheck=1
 gpgkey=$base/repodata/repomd.xml.key
 exclude=kubelet kubeadm kubectl
 EOF
+}
+
+do_k8s() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
 
     "$(PKG)" makecache
     # exclude 已写在 repo 文件里，安装时必须显式 --disableexcludes
@@ -276,6 +283,56 @@ EOF
     echo ""
     echo "[ok] kubelet/kubeadm/kubectl installed (versions held via repo exclude)"
     echo "Next: sudo bash $0 runtime   (configure containerd for kubeadm)"
+}
+
+# ---------- update: 系统软件包更新 ----------
+do_update() {
+    need_root "$@"
+    detect_distro
+    echo "Upgrading installed packages ..."
+    "$(PKG)" -y upgrade
+
+    echo ""
+    echo "[ok] system packages upgraded (kernel updates take effect after reboot)"
+}
+
+# ---------- docker-update: 更新 Docker CE 到最新 ----------
+do_docker_update() {
+    need_root "$@"
+    detect_distro
+    echo "Upgrading Docker CE packages to latest ..."
+    "$(PKG)" update -y docker-ce docker-ce-cli containerd.io \
+        || die "docker update failed (if Docker was not installed via this script, run 'docker' first)"
+
+    echo ""
+    docker -v
+    echo "[ok] Docker updated (daemon restarts automatically; containers recover per restart policy)"
+}
+
+# ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
+do_k8s_update() {
+    need_root "$@"
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift 2 ;;
+            *) die "k8s-update: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
+
+    "$(PKG)" makecache
+    # exclude 同安装：升级必须显式 --disableexcludes
+    "$(PKG)" update -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+    systemctl enable kubelet
+
+    echo ""
+    kubelet --version
+    echo "[ok] k8s binaries updated"
+    echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
 }
 
 # ---------- runtime: containerd 配置 ----------
@@ -442,6 +499,9 @@ Usage: sudo bash setup-rhel.sh <action> [options]
   mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma)
   docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
   k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo)
+  update               upgrade all packages (dnf/yum)
+  docker-update        upgrade Docker CE packages to latest
+  k8s-update [-k 1.34] upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime              configure containerd (SystemdCgroup + China pause image)
   init [-a IP] [-c CIDR] [--disable-swap] [--disable-firewall] [--selinux-permissive]
   cni                  apply flannel network plugin
@@ -461,6 +521,9 @@ main() {
         mirror)  do_mirror "$@" ;;
         docker)  do_docker "$@" ;;
         k8s)     do_k8s "$@" ;;
+        update)  do_update "$@" ;;
+        docker-update) do_docker_update "$@" ;;
+        k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;

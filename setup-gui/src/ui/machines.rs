@@ -166,6 +166,15 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
 
 /// 探测状态徽标：(符号, 颜色, 悬停提示)
 fn status_badge(m: &crate::model::Machine) -> (&'static str, egui::Color32, String) {
+    // 连接失败优先：health 是"上次成功探测"的快照，连接失败不经过它——
+    // 不在这里拦截的话，机器关机后点依旧绿着（历史上 91 的教训）
+    if let Some(t) = &m.conn_fail_at {
+        return (
+            "●",
+            egui::Color32::from_rgb(230, 80, 80),
+            format!("最近连接失败（{t}）：SSH 连不上，机器可能关机/网络不通。\n连通后任一操作成功即恢复；KVM 页的「重测」也会自动复测"),
+        );
+    }
     if m.distro.is_none() {
         return ("○", egui::Color32::from_gray(120), "未探测——执行「探测/体检」识别发行版".into());
     }
@@ -487,6 +496,36 @@ mod tests {
         m.jump_via = jump.map(|j| j.to_string());
         m.auth = AuthMethod::Password { password: "x".into() };
         m
+    }
+
+    #[test]
+    fn status_dot_marks_connection_failure() {
+        // 91 的教训：连接失败不经过 health（那是上次成功探测的快照），
+        // 状态点必须读 conn_fail_at，否则机器关机后依旧绿着
+        let mut m = machine("m1", "91", None);
+        m.distro = Some(crate::model::DistroInfo {
+            id: "ubuntu".into(),
+            ..Default::default()
+        });
+        m.health = Some(crate::model::HealthReport {
+            direct_ok: true,
+            ..Default::default()
+        });
+        // 只有旧探测快照 → 绿（出网正常）
+        assert_eq!(status_badge(&m).1, egui::Color32::from_rgb(70, 180, 100));
+        // 连接失败标记 → 红，提示文案带时间和恢复说明
+        m.conn_fail_at = Some("01-01 10:00:00".into());
+        let (dot, color, tip) = status_badge(&m);
+        assert_eq!(dot, "●");
+        assert_eq!(color, egui::Color32::from_rgb(230, 80, 80));
+        assert!(tip.contains("连接失败") && tip.contains("01-01 10:00:00"));
+        // 恢复连通（标记清除）→ 回绿
+        m.conn_fail_at = None;
+        assert_eq!(status_badge(&m).1, egui::Color32::from_rgb(70, 180, 100));
+        // 未探测 + 连接失败：连接状态优先于灰点
+        let mut m2 = machine("m2", "t", None);
+        m2.conn_fail_at = Some("x".into());
+        assert_eq!(status_badge(&m2).1, egui::Color32::from_rgb(230, 80, 80));
     }
 
     #[test]
