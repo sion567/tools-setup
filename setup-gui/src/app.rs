@@ -29,9 +29,17 @@ pub(crate) struct BatchCtx {
 const LOG_CAP_BYTES: usize = 2 * 1024 * 1024;
 const JOB_OUT_CAP: usize = 1024 * 1024;
 
+/// 一行日志：`raw` 保留原始 ANSI（渲染端着色），`clean` 为清洗后文本（分类/导出/统计）。
+#[derive(Clone, Debug)]
+pub(crate) struct LogLine {
+    pub level: LogLevel,
+    pub raw: String,
+    pub clean: String,
+}
+
 #[derive(Default)]
 pub(crate) struct LogBuffer {
-    pub lines: VecDeque<(LogLevel, String)>,
+    pub lines: VecDeque<LogLine>,
     pub bytes: usize,
 }
 
@@ -40,11 +48,15 @@ impl LogBuffer {
         for line in text.split_inclusive('\n') {
             let clean = crate::util::strip_ansi(line);
             self.bytes += clean.len();
-            self.lines.push_back((classify_line(&clean), clean));
+            self.lines.push_back(LogLine {
+                level: classify_line(&clean),
+                raw: line.to_string(),
+                clean,
+            });
         }
         while self.bytes > LOG_CAP_BYTES {
-            if let Some((_, l)) = self.lines.pop_front() {
-                self.bytes -= l.len();
+            if let Some(l) = self.lines.pop_front() {
+                self.bytes -= l.clean.len();
             } else {
                 break;
             }
@@ -58,42 +70,87 @@ impl LogBuffer {
 pub(crate) struct TermBuf {
     pub data: String,
     cap: usize,
+    /// 上个字符是 '\r'：待定是 CRLF（换行、保留内容）还是行覆盖（删掉当前行）。
+    /// 必须跨 push 保存——\r 和 \n 可能落在不同的 TCP 块里。
+    pending_cr: bool,
 }
 
 impl TermBuf {
     pub fn with_cap(cap: usize) -> Self {
-        Self { data: String::new(), cap }
+        Self { data: String::new(), cap, pending_cr: false }
+    }
+
+    /// 截掉当前行内容（保留此前的历史行与最后的 \n），供 CR 行覆盖语义使用。
+    fn cut_current_line(&mut self) {
+        if let Some(pos) = self.data.rfind('\n') {
+            self.data.truncate(pos + 1);
+        } else {
+            self.data.clear();
+        }
     }
 
     pub fn push(&mut self, text: &str) {
-        let mut skip_lf = false;
-        for ch in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
             match ch {
-                '\r' => {
-                    // 回到行首：截掉当前行（\r\n 的 \n 由下一轮正常追加）
-                    if let Some(pos) = self.data.rfind('\n') {
-                        self.data.truncate(pos + 1);
-                    } else {
-                        self.data.clear();
+                '\x1b' => {
+                    // ESC：整段转义序列原样保留，交给渲染端（terminal_job）解释颜色。
+                    self.data.push('\x1b');
+                    match chars.peek().copied() {
+                        Some('[') => {
+                            // CSI：吞到终止字节 @-~（含）
+                            self.data.push(chars.next().unwrap());
+                            for c in chars.by_ref() {
+                                self.data.push(c);
+                                if ('@'..='~').contains(&c) {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(']') => {
+                            // OSC：吞到 BEL 或 ST(ESC \)
+                            self.data.push(chars.next().unwrap());
+                            let mut prev = '\0';
+                            for c in chars.by_ref() {
+                                self.data.push(c);
+                                if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                                    break;
+                                }
+                                prev = c;
+                            }
+                        }
+                        _ => {} // 其他 ESC 序列：ESC 已保留，由渲染端兜底忽略
                     }
-                    skip_lf = false;
+                }
+                '\r' => {
+                    // CR 本身只把光标移回行首，不删内容。是换行还是覆盖，等下个字符再定。
+                    // 旧实现在这里直接 truncate 整行，导致 shell 回显的 "host\r\n" 被删光。
+                    self.pending_cr = true;
                 }
                 '\n' => {
-                    if !skip_lf {
-                        self.data.push('\n');
-                    }
-                    skip_lf = false;
+                    // CR 紧跟 LF = 标准换行：保留当前行内容再换行。
+                    // 裸 LF 也按换行处理。
+                    self.pending_cr = false;
+                    self.data.push('\n');
                 }
                 '\x08' => {
                     // 退格：删当前行最后一个字符
+                    if self.pending_cr {
+                        self.cut_current_line();
+                        self.pending_cr = false;
+                    }
                     if !self.data.ends_with('\n') && !self.data.is_empty() {
                         self.data.pop();
                     }
                 }
                 c if c.is_control() => {} // 其余控制字符丢弃
                 c => {
+                    // CR 后跟可见字符 = 行覆盖语义（进度条刷新等）：先删当前行。
+                    if self.pending_cr {
+                        self.cut_current_line();
+                        self.pending_cr = false;
+                    }
                     self.data.push(c);
-                    skip_lf = false;
                 }
             }
         }
@@ -262,6 +319,8 @@ pub(crate) struct App {
 
     pub selected: Option<String>,
     pub tab: Tab,
+    /// 侧栏机器列表的搜索过滤串（名称/IP/用户/备注，实时过滤）
+    pub machine_filter: String,
     dirty: bool,
     last_save: Instant,
 
@@ -312,6 +371,8 @@ impl eframe::App for App {
 
         // 面板先于中央面板注册（egui 标准顺序）：
         // 状态栏占最底边、日志面板在其上方，中央面板吃剩余空间
+        // （日志面板按页隐藏，先清掉上帧矩形，toast 退回屏幕右下角锚点）
+        self.log_panel_rect = None;
         self.draw_top_bar(root);
         self.draw_side_panel(root);
         self.draw_status_bar(root);
@@ -409,6 +470,7 @@ impl App {
             running: Default::default(),
             selected: None,
             tab: Tab::Wizard,
+            machine_filter: String::new(),
             dirty: false,
             last_save: Instant::now(),
             toasts: vec![],
@@ -640,7 +702,16 @@ impl App {
             }
         };
 
-        let use_sudo = step.needs_root && !m.is_root;
+        // 防坏记录：勾了「root 直登」但登录用户不是 root（旧版默认勾选遗留），
+        // 按 sudo -S 执行并提示，避免需要提权的命令被裸跑后脚本 need_root 失败
+        let root_login = m.root_login();
+        if m.is_root && !root_login {
+            self.toast(format!(
+                "注意：机器「{}」勾选了「root 直登」但登录用户是「{}」，本次按 sudo 执行；请编辑机器修正勾选",
+                m.name, m.username
+            ));
+        }
+        let use_sudo = step.needs_root && !root_login;
         if use_sudo && m.login_password().map(|p| p.is_empty()).unwrap_or(true) {
             self.toast("注意：非 root 登录但没有可用的 sudo 密码（sudo -S 需要密码）");
         }
@@ -713,7 +784,7 @@ impl App {
             return;
         };
         let inner = "pkill -f 'netplan try' || true; sleep 1; rm -f /run/netplan/netplan-try.ready; netplan apply; echo ---VERIFY---; ip -br addr".to_string();
-        let use_sudo = !m.is_root;
+        let use_sudo = !m.root_login();
         let cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
         let mut stdin_data = String::new();
         if use_sudo {
@@ -828,8 +899,18 @@ impl App {
                     // 串行控制台会话：流量单独走控制台窗口，不进机器日志/输出累积
                     let is_console = self.kvm.console.as_ref().map(|c| c.job_id) == Some(job_id);
                     if is_console {
-                        if let Some(c) = self.kvm.console.as_mut() {
+                        // 自动登录：探测串口输出里的 login:/Password: 提示符。
+                        // 先在 console 上算好要发的内容（借出其可变借用），再 send_stdin，
+                        // 否则会与 self 的借用冲突。
+                        let to_send = self.kvm.console.as_mut().and_then(|c| {
                             c.term.push(&text);
+                            let sends = c.feed_login_probe(&text);
+                            if sends.is_empty() { None } else { Some(sends) }
+                        });
+                        if let Some(lines) = to_send {
+                            for line in lines {
+                                let _ = self.jobs.send_stdin(job_id, &line);
+                            }
                         }
                         continue;
                     }
@@ -1351,6 +1432,50 @@ impl App {
     }
     fn draw_toasts(&mut self, ctx: &egui::Context) {
         ui::draw_toasts(self, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn termbuf_crlf_keeps_echoed_line() {
+        // 回归：shell 回显 "host" 后跟 \r\n，不能把 host 这行删掉
+        let mut t = TermBuf::with_cap(0);
+        t.push("root@vm:~# ");
+        t.push("host");
+        t.push("\r\n");
+        assert_eq!(t.data, "root@vm:~# host\n");
+    }
+
+    #[test]
+    fn termbuf_crlf_split_across_chunks() {
+        // \r 和 \n 落在不同 TCP 块里也要正确换行
+        let mut t = TermBuf::with_cap(0);
+        t.push("host\r");
+        t.push("\n");
+        t.push("next\r\n");
+        assert_eq!(t.data, "host\nnext\n");
+    }
+
+    #[test]
+    fn termbuf_cr_overwrite_current_line() {
+        // CR 后跟普通字符才是行覆盖（进度条刷新）
+        let mut t = TermBuf::with_cap(0);
+        t.push("progress: 10%");
+        t.push("\rprogress: 20%");
+        assert_eq!(t.data, "progress: 20%");
+    }
+
+    #[test]
+    fn termbuf_cr_at_end_pending() {
+        // CR 落在块末尾：留到下个块判断，不提前删除
+        let mut t = TermBuf::with_cap(0);
+        t.push("prompt\r");
+        assert_eq!(t.data, "prompt");
+        t.push("X");
+        assert_eq!(t.data, "X");
     }
 }
 

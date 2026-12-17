@@ -2,6 +2,24 @@
 
 use crate::app::App;
 
+/// 返回应作为“子机”（挂在跳板宿主机下、不在顶层平铺）的机器 id 集合。
+/// 判定：机器有 jump_via，且该跳板机也在传入的列表里。
+/// 后者保证搜索过滤掉宿主机时，子机不会被误藏成孤儿（退回顶层显示）。
+fn nested_child_ids(machines: &[crate::model::Machine]) -> std::collections::BTreeSet<String> {
+    let ids: std::collections::BTreeSet<&str> =
+        machines.iter().map(|m| m.id.as_str()).collect();
+    machines
+        .iter()
+        .filter(|m| {
+            m.jump_via
+                .as_ref()
+                .map(|jid| ids.contains(jid.as_str()))
+                .unwrap_or(false)
+        })
+        .map(|m| m.id.clone())
+        .collect()
+}
+
 pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
     egui::Panel::left("machines_panel")
         .resizable(true)
@@ -25,46 +43,87 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
                     }
                 });
             });
+            // 搜索过滤框
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.machine_filter)
+                        .hint_text("搜索 名称/IP/用户…")
+                        .desired_width(150.0),
+                );
+                if !app.machine_filter.is_empty() && ui.small_button("×").clicked() {
+                    app.machine_filter.clear();
+                }
+            });
             ui.separator();
 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let groups = app.state.groups.clone();
+                let filter = app.machine_filter.trim().to_ascii_lowercase();
+                // 过滤 + 按名称排序
+                let mut all: Vec<crate::model::Machine> = app
+                    .state
+                    .machines
+                    .iter()
+                    .filter(|m| {
+                        if filter.is_empty() {
+                            return true;
+                        }
+                        m.name.to_ascii_lowercase().contains(&filter)
+                            || m.host.to_ascii_lowercase().contains(&filter)
+                            || m.username.to_ascii_lowercase().contains(&filter)
+                            || m.notes.to_ascii_lowercase().contains(&filter)
+                    })
+                    .cloned()
+                    .collect();
+                all.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                if all.is_empty() && !filter.is_empty() {
+                    ui.label(egui::RichText::new("（无匹配机器）").weak());
+                    return;
+                }
+
+                // 子机 id 集合：有 jump_via 的机器挂到宿主机下，不在顶层平铺。
+                // 仅当跳板机本身也在当前列表里才算子机——否则搜索/过滤时子机会变孤儿而消失。
+                let child_ids = nested_child_ids(&all);
                 let mut shown_ids: Vec<String> = vec![];
+
+                // 分组（只列顶层机器；子机随宿主机显示）
+                let groups = app.state.groups.clone();
                 for g in &groups {
-                    let members: Vec<crate::model::Machine> = app
-                        .state
-                        .machines
+                    let members: Vec<crate::model::Machine> = all
                         .iter()
-                        .filter(|m| m.group_id == Some(g.id.clone()))
+                        .filter(|m| {
+                            m.group_id == Some(g.id.clone()) && !child_ids.contains(&m.id)
+                        })
                         .cloned()
                         .collect();
+                    if members.is_empty() {
+                        continue;
+                    }
                     egui::CollapsingHeader::new(
                         egui::RichText::new(format!("[组] {}", g.name)).strong(),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
                         for m in &members {
-                            machine_row(app, ui, m);
+                            machine_row(app, ui, m, &all);
                             shown_ids.push(m.id.clone());
                         }
                     });
                 }
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("未分组").weak());
-                let ungrouped: Vec<crate::model::Machine> = app
-                    .state
-                    .machines
+                // 未分组顶层机
+                let top_ungrouped: Vec<crate::model::Machine> = all
                     .iter()
-                    .filter(|m| m.group_id.is_none())
+                    .filter(|m| m.group_id.is_none() && !child_ids.contains(&m.id))
                     .cloned()
                     .collect();
-                if ungrouped.is_empty() {
-                    ui.label(egui::RichText::new("（空）").weak());
+                if !top_ungrouped.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("未分组").weak());
+                    for m in &top_ungrouped {
+                        machine_row(app, ui, m, &all);
+                        shown_ids.push(m.id.clone());
+                    }
                 }
-                for m in &ungrouped {
-                    machine_row(app, ui, m);
-                    shown_ids.push(m.id.clone());
-                }
+                let _ = shown_ids; // 预留：后续可做“全选/批量”用
             });
 
             ui.separator();
@@ -105,7 +164,26 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
         });
 }
 
-fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
+/// 探测状态徽标：(符号, 颜色, 悬停提示)
+fn status_badge(m: &crate::model::Machine) -> (&'static str, egui::Color32, String) {
+    if m.distro.is_none() {
+        return ("○", egui::Color32::from_gray(120), "未探测——执行「探测/体检」识别发行版".into());
+    }
+    let ok = m.health.as_ref().map(|h| h.direct_ok || h.proxy_ok).unwrap_or(false);
+    let distro = m.distro.as_ref().map(|d| d.pretty.clone()).unwrap_or_default();
+    if ok {
+        ("●", egui::Color32::from_rgb(70, 180, 100), format!("{distro} · 出网正常"))
+    } else {
+        ("●", egui::Color32::from_rgb(230, 170, 60), format!("{distro} · 直连/代理均未通"))
+    }
+}
+
+fn machine_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    m: &crate::model::Machine,
+    all: &[crate::model::Machine],
+) {
     let selected = app.selected.as_deref() == Some(m.id.as_str());
     let running = app.running.get(&m.id).copied().unwrap_or(0);
     let mut name_rich = egui::RichText::new(m.name.as_str());
@@ -146,6 +224,8 @@ fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
                 }
             }
         }
+        let (badge, bcolor, btip) = status_badge(m);
+        ui.label(egui::RichText::new(badge).color(bcolor)).on_hover_text(&btip);
         let _label = format!("{}{}", m.name, role_tag);
         let jump_txt = m
             .jump_via
@@ -196,21 +276,68 @@ fn machine_row(app: &mut App, ui: &mut egui::Ui, m: &crate::model::Machine) {
         }
     });
 
-    // ---- 虚拟机子节点（展开的 KVM 宿主机）----
+    // ---- 子节点（展开时）----
     if kvm_host && expanded {
+        // 1) 已登记的装机目标 Machine：jump_via 指向本宿主机的 VM
+        let children: Vec<&crate::model::Machine> = all
+            .iter()
+            .filter(|c| c.jump_via.as_deref() == Some(m.id.as_str()))
+            .collect();
+        if !children.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("      └ 装机目标 {}：", children.len()))
+                    .weak()
+                    .small(),
+            );
+            for c in &children {
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    let (badge, bcolor, btip) = status_badge(c);
+                    ui.label(egui::RichText::new(badge).color(bcolor)).on_hover_text(&btip);
+                    let sel = app.selected.as_deref() == Some(c.id.as_str());
+                    if ui
+                        .selectable_label(sel, c.name.as_str())
+                        .on_hover_text(format!(
+                            "{}@{} · {}\n点击选中，在向导里装机",
+                            c.username,
+                            c.host,
+                            c.distro
+                                .as_ref()
+                                .map(|d| d.pretty.clone())
+                                .unwrap_or_else(|| "未探测".into())
+                        ))
+                        .clicked()
+                    {
+                        app.selected = Some(c.id.clone());
+                        app.log_view_machine = Some(c.id.clone());
+                    }
+                });
+            }
+        }
+
+        // 2) virsh 清单里尚未登记的 VM（按纯 IP 排除已登记，避免重复）
         let loading = app.kvm.inventory_loading;
         let vms = app.kvm.inventory.get(&m.id).cloned().unwrap_or_default();
         let fetched = app.kvm.inventory_at.contains_key(&m.id);
+        let registered_ips: std::collections::BTreeSet<String> = children
+            .iter()
+            .map(|c| crate::ui::kvm::plain_ip(&c.host).to_string())
+            .collect();
+        let pending: Vec<_> = vms
+            .iter()
+            .filter(|v| {
+                let ip0 = crate::ui::kvm::plain_ip(&v.ip);
+                ip0.is_empty() || !registered_ips.contains(ip0)
+            })
+            .collect();
+        if !pending.is_empty() {
+            ui.label(egui::RichText::new("      └ 未登记的虚拟机：").weak().small());
+        }
         if loading && !fetched {
-            ui.label(egui::RichText::new("      拉取虚拟机清单…").weak().small());
+            ui.label(egui::RichText::new("        拉取虚拟机清单…").weak().small());
         }
-        for vm in &vms {
+        for vm in pending {
             vm_child_row(app, ui, m, vm);
-        }
-        if fetched && vms.is_empty() {
-            ui.label(
-                egui::RichText::new("      （没有已定义的虚拟机）").weak().small(),
-            );
         }
     }
 }
@@ -221,12 +348,13 @@ fn add_machine_for_vm(
     host: &crate::model::Machine,
     vm: &crate::ui::kvm::VmInfo,
 ) -> Result<String, String> {
-    // 去重：同一 IP 的机器已存在 → 直接选中它
+    // 去重：同一台 VM 已登记 → 直接选中它（用纯 IP 比较，vm.ip 带 /24 掩码）
+    let ip0 = crate::ui::kvm::plain_ip(&vm.ip);
     if let Some(existing) = app
         .state
         .machines
         .iter()
-        .find(|m| m.host == vm.ip)
+        .find(|m| crate::ui::kvm::plain_ip(&m.host) == ip0)
         .map(|m| m.id.clone())
     {
         return Ok(existing);
@@ -273,21 +401,20 @@ fn add_machine_for_vm(
     }
     if password.is_empty() {
         return Err(format!(
-            "没有 {} 的登录密码记录：可在侧栏「＋ 添加」手动加入（主机={}, 用户 ubuntu，密码见 {} 备注里的 [VM 随机密码] 行）",
-            vm.name, vm.ip, host.name
+            "没有 {} 的登录密码记录：请到 KVM 管理页该 VM 行点「记录凭据」填账号密码，或在侧栏「＋ 添加」手动加入（主机={}）",
+            vm.name, ip0
         ));
     }
-    let mut m = crate::model::Machine::new(&vm.name, &vm.ip);
-    m.username = "ubuntu".into();
-    m.auth = crate::model::AuthMethod::Password { password };
-    m.is_root = false; // VM 内为 ubuntu 普通用户，提权走 sudo -S（密码已知）
-    m.remember_password = true;
-    m.notes = format!("{} 上的虚拟机 {}（{} 加入装机）", host.name, vm.name, crate::util::now_string());
-    let id = m.id.clone();
-    app.state.machines.push(m);
-    app.mark_dirty();
-    app.toast(format!("已把 {} 加入机器列表（{}），向导里可对它探测/装机", vm.name, vm.ip));
-    Ok(id)
+    // 复用统一的建/复用逻辑：host 存纯 IP，与去重口径一致
+    Ok(crate::ui::kvm::upsert_vm_machine(
+        app,
+        &host.id,
+        &vm.name,
+        ip0,
+        "ubuntu",
+        &password,
+        false,
+    ))
 }
 
 /// 侧栏树里的虚拟机子节点：状态点 + 名称（点击跳 KVM 页）+ 快捷操作
@@ -346,4 +473,37 @@ fn vm_child_row(
             app.launch_step(&host.id, "kvm-start");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AuthMethod, Machine};
+
+    fn machine(id: &str, name: &str, jump: Option<&str>) -> Machine {
+        let mut m = Machine::new(name, "192.168.122.5");
+        m.id = id.to_string();
+        m.jump_via = jump.map(|j| j.to_string());
+        m.auth = AuthMethod::Password { password: "x".into() };
+        m
+    }
+
+    #[test]
+    fn nested_children_excludes_vm_not_host() {
+        // 回归：241（宿主机）必须留在顶层，vm1（子机）才挂到宿主下
+        let host = machine("host-241", "241", None);
+        let vm1 = machine("vm1-id", "vm1", Some("host-241"));
+        let all = vec![host, vm1];
+        let children = nested_child_ids(&all);
+        assert!(children.contains("vm1-id"), "vm1 应识别为子机");
+        assert!(!children.contains("host-241"), "宿主机不能被当成子机隐藏");
+    }
+
+    #[test]
+    fn nested_child_orphan_stays_visible() {
+        // 搜索只剩 vm1（宿主被过滤掉）时，vm1 不应被藏起来
+        let vm1 = machine("vm1-id", "vm1", Some("host-241"));
+        let all = vec![vm1];
+        assert!(nested_child_ids(&all).is_empty(), "跳板机不在列表时子机退回顶层");
+    }
 }

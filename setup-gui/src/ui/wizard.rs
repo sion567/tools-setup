@@ -214,14 +214,14 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         if h.direct_ok {
                             ui.label(
                                 egui::RichText::new(" 直连可达·建议跳过 ")
-                                    .small()
+                                    .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(60, 160, 90)),
                             );
                         } else if h.proxy_ok {
                             ui.label(
                                 egui::RichText::new(" 建议执行 ")
-                                    .small()
+                                    .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(210, 140, 40)),
                             );
@@ -234,7 +234,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         if p.mirror_is_domestic() {
                             ui.label(
                                 egui::RichText::new(format!(" 已是{}源·建议跳过 ", p.mirror_provider))
-                                    .small()
+                                    .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(60, 160, 90)),
                             )
@@ -242,7 +242,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         } else if p.mirror_kind == "official" {
                             ui.label(
                                 egui::RichText::new(" 当前为官方源·建议执行 ")
-                                    .small()
+                                    .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(210, 140, 40)),
                             )
@@ -261,7 +261,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                             };
                             ui.label(
                                 egui::RichText::new(format!(" 已安装·{acc} "))
-                                    .small()
+                                    .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(60, 160, 90)),
                             )
@@ -434,7 +434,7 @@ fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
     match builtin::command_for(step, &params, m.distro.as_ref()) {
         Ok(c) => crate::steps::schema::wrap_final(
             &c,
-            step.needs_root && !m.is_root,
+            step.needs_root && !m.root_login(),
             false,
         ),
         Err(e) => format!("<构造失败: {e}>"),

@@ -255,6 +255,29 @@ async fn run_job(
         tokio::select! {
             r = &mut exec_fut => {
                 outcome = Some(r?);
+                // 命令结束瞬间，最后一块输出可能还积压在 out_rx 里没被 select 取到
+                // （hostname 这类单行快命令：Data 与 Close 几乎同时到达，
+                //   select 若先选中本分支就 break，输出就丢了，日志只剩"开始/完成"）。
+                // 退出前把残留块全部冲刷成日志事件。
+                while let Ok(chunk) = out_rx.try_recv() {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if !saw_netplan_prompt
+                        && NETPLAN_PROMPT_MARKERS.iter().any(|m| chunk.contains(m))
+                    {
+                        saw_netplan_prompt = true;
+                        let _ = events_tx.send(JobEvent::NetplanPrompt {
+                            machine_id: machine_id.to_string(),
+                            job_id,
+                        });
+                    }
+                    let _ = events_tx.send(JobEvent::Log {
+                        machine_id: machine_id.to_string(),
+                        job_id,
+                        text: chunk,
+                    });
+                }
                 break;
             }
             maybe_chunk = out_rx.recv() => {

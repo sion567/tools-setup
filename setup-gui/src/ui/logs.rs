@@ -1,9 +1,32 @@
 //! 底部日志面板：按机器分 tab、着色、自动滚动、导出。
 
-use crate::app::App;
-use crate::util::LogLevel;
+use crate::app::{App, Tab};
+use crate::util::{LogLevel, ansi_layout_job};
+
+/// 行级语义色（脚本未着色时整行使用，也作为 ANSI 默认前景的回退色）。
+fn semantic_color(level: LogLevel) -> egui::Color32 {
+    match level {
+        // 与串行控制台保持一致：前景更亮、对比更强，运维长时间盯屏也不费眼。
+        LogLevel::Info => egui::Color32::from_rgb(220, 223, 228),
+        LogLevel::Ok => egui::Color32::from_rgb(152, 230, 160),
+        LogLevel::Warn => egui::Color32::from_rgb(250, 205, 110),
+        LogLevel::Error => egui::Color32::from_rgb(255, 130, 130),
+        LogLevel::Dim => egui::Color32::from_rgb(160, 166, 178),
+    }
+}
+
+/// 日志面板正文字号：与串行控制台/状态栏一致，避免 12.5 太小看不清。
+const LOG_FONT_SIZE: f32 = 14.0;
 
 pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
+    // 按机器的运行日志只对"执行类"页面有意义；
+    // 历史 / 脚本中心 / 设置页不显示，把底部空间还给内容
+    if !matches!(
+        app.tab,
+        Tab::Wizard | Tab::Batch | Tab::Kvm | Tab::Ops | Tab::Backup
+    ) {
+        return;
+    }
     egui::Panel::bottom("logs_panel")
         .resizable(true)
         .default_size(230.0)
@@ -70,25 +93,33 @@ pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
                 ui.label(egui::RichText::new("（无日志）").weak());
                 return;
             };
-            let lines: Vec<(LogLevel, String)> = buf.lines.iter().cloned().collect();
+            let lines: Vec<_> = buf.lines.iter().cloned().collect();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for (level, text) in lines {
-                        let color = match level {
-                            LogLevel::Info => egui::Color32::from_rgb(215, 215, 222),
-                            LogLevel::Ok => egui::Color32::from_rgb(110, 220, 130),
-                            LogLevel::Warn => egui::Color32::from_rgb(240, 190, 90),
-                            LogLevel::Error => egui::Color32::from_rgb(240, 110, 110),
-                            LogLevel::Dim => egui::Color32::from_rgb(140, 145, 155),
-                        };
+                    let wrap_width = ui.available_width().max(200.0);
+                    for line in lines {
+                        let color = semantic_color(line.level);
                         // 保留空行视觉
-                        let t = text.trim_end_matches('\n');
-                        if t.is_empty() {
+                        if line.clean.trim_end_matches('\n').is_empty() {
                             ui.add_space(4.0);
+                            continue;
+                        }
+                        // 用清洗后的文本判断：含 ESC 才算带脚本色，走分段着色；
+                        // 否则沿用整行语义色（与旧行为一致，避免无谓的 LayoutJob 开销）。
+                        let visible = line.clean.trim_end_matches('\n');
+                        if line.raw.contains('\x1b') {
+                            let raw = line.raw.trim_end_matches('\n');
+                            let job = ansi_layout_job(raw, wrap_width, color, LOG_FONT_SIZE);
+                            ui.label(job);
                         } else {
-                            ui.label(egui::RichText::new(t).monospace().color(color).size(12.5));
+                            ui.label(
+                                egui::RichText::new(visible)
+                                    .monospace()
+                                    .color(color)
+                                    .size(LOG_FONT_SIZE),
+                            );
                         }
                     }
                 });
@@ -107,7 +138,7 @@ fn export_log(app: &mut App) {
         .machine(&id)
         .map(|m| m.name.clone())
         .unwrap_or_else(|| id.clone());
-    let content: String = buf.lines.iter().map(|(_, l)| l.as_str()).collect();
+    let content: String = buf.lines.iter().map(|l| l.clean.as_str()).collect();
     let file = rfd::FileDialog::new()
         .set_file_name(format!("{name}-log.txt"))
         .save_file();

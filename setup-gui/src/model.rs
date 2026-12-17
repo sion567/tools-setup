@@ -265,6 +265,14 @@ impl Machine {
         }
     }
 
+    /// 实际等价 root 登录（登录用户确实是 root 且勾了「root 直登」）。
+    /// 历史上新增机器默认勾选「root 直登」，改了用户名却没取消勾选会留下
+    /// is_root=true + username=zdsoft 的坏记录：所有需要提权的命令被错误地
+    /// 裸跑，脚本里 need_root 直接失败。统一以本方法判定是否免 sudo。
+    pub fn root_login(&self) -> bool {
+        self.is_root && self.username.trim() == "root"
+    }
+
     pub fn display(&self) -> String {
         format!("{} ({}@{}:{})", self.name, self.username, self.host, self.port)
     }

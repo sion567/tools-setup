@@ -117,8 +117,8 @@ fn fetch_images_txt(app: &mut App) {
     let events = jobs.events_tx.clone();
     let mid = m.id.clone();
     let req = crate::ssh::ExecRequest {
-        command: crate::steps::schema::wrap_final(&cmd, !m.is_root, false),
-        stdin_data: if !m.is_root {
+        command: crate::steps::schema::wrap_final(&cmd, !m.root_login(), false),
+        stdin_data: if !m.root_login() {
             m.login_password().map(|p| format!("{p}\n")).unwrap_or_default()
         } else {
             String::new()
@@ -166,7 +166,7 @@ fn save_images_txt(app: &mut App, ctx: &egui::Context) {
     let pool = app.pool.clone();
     let events = jobs.events_tx.clone();
     let mid = m.id.clone();
-    let sudo = !m.is_root;
+    let sudo = !m.root_login();
     let pw = if sudo { m.login_password().map(|p| p.to_string()).unwrap_or_default() } else { String::new() };
     app.jobs.spawn_future(async move {
         let inner = format!(

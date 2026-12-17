@@ -411,7 +411,7 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
 /// 在机器上跑一条运维命令（走 sudo 包装与预喂密码，同 launch_step 的约定）
 pub fn run_ops_cmd(app: &mut App, machine_id: &str, title: &str, inner: &str, tag: &str, timeout_secs: u64) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
-    let use_sudo = !m.is_root;
+    let use_sudo = !m.root_login();
     let cmd = crate::steps::schema::wrap_final(inner, use_sudo, false);
     let mut stdin_data = String::new();
     if use_sudo {

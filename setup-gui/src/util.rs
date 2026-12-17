@@ -58,6 +58,205 @@ pub fn strip_ansi(s: &str) -> String {
         .collect()
 }
 
+// ---------- ANSI 富文本（透传脚本自带颜色）----------
+
+/// ANSI 前景色。Default 表示未指定，渲染时回退到调用方的语义色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnsiFg {
+    Default,
+    Index(u8),       // 256 色索引（0..=255；8..=15 为亮色，16+ 为立方/灰阶）
+    Rgb(u8, u8, u8), // 38;2;r;g;b
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsiSpan {
+    pub text: String,
+    pub fg: AnsiFg,
+    pub bold: bool,
+}
+
+/// 把含 ANSI 转义的文本切成带前景色的片段。
+/// 只解释 CSI 的 SGR（ESC [ ... m），其他 CSI/OSC 序列丢弃，控制符（\n \t 除外）过滤。
+/// 支持 0 复位、1 粗体、21/22 取消粗体、30-37/90-97 前景、39 默认前景、
+/// 38;5;n（256 色）、38;2;r;g;b（真彩）；背景色/光标类参数忽略。
+pub fn ansi_spans(text: &str) -> Vec<AnsiSpan> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut fg = AnsiFg::Default;
+    let mut bold = false;
+    let push_run = |out: &mut Vec<AnsiSpan>, run: &mut String, fg: AnsiFg, bold: bool| {
+        if !run.is_empty() {
+            out.push(AnsiSpan { text: std::mem::take(run), fg, bold });
+        }
+    };
+
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut params = String::new();
+                    let mut final_byte = 'm';
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            final_byte = c;
+                            break;
+                        }
+                        params.push(c);
+                    }
+                    if final_byte == 'm' {
+                        push_run(&mut out, &mut run, fg, bold);
+                        apply_sgr(&params, &mut fg, &mut bold);
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                            break;
+                        }
+                        prev = c;
+                    }
+                    continue;
+                }
+                _ => {
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            run.push(ch);
+        }
+    }
+    push_run(&mut out, &mut run, fg, bold);
+    out
+}
+
+fn apply_sgr(params: &str, fg: &mut AnsiFg, bold: &mut bool) {
+    if params.trim().is_empty() {
+        *fg = AnsiFg::Default; // ESC[m 等价于 ESC[0m
+        *bold = false;
+        return;
+    }
+    let nums: Vec<u16> = params
+        .split([';', ':'])
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let mut i = 0;
+    while i < nums.len() {
+        match nums[i] {
+            0 => {
+                *fg = AnsiFg::Default;
+                *bold = false;
+            }
+            1 => *bold = true,
+            21 | 22 => *bold = false,
+            n @ 30..=37 => *fg = AnsiFg::Index((n - 30) as u8),
+            n @ 90..=97 => *fg = AnsiFg::Index((n - 90 + 8) as u8),
+            39 => *fg = AnsiFg::Default,
+            38 => {
+                if i + 2 < nums.len() && nums[i + 1] == 5 {
+                    if nums[i + 2] <= 255 {
+                        *fg = AnsiFg::Index(nums[i + 2] as u8);
+                    }
+                    i += 2;
+                } else if i + 4 < nums.len() && nums[i + 1] == 2 {
+                    *fg = AnsiFg::Rgb(
+                        nums[i + 2] as u8,
+                        nums[i + 3] as u8,
+                        nums[i + 4] as u8,
+                    );
+                    i += 4;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn ansi_index_color(idx: u8, bold: bool) -> egui::Color32 {
+    const BASE: [(u8, u8, u8); 8] = [
+        (110, 118, 130),
+        (224, 108, 117),
+        (152, 195, 121),
+        (229, 192, 123),
+        (97, 175, 239),
+        (198, 120, 221),
+        (86, 182, 194),
+        (171, 178, 191),
+    ];
+    const BRIGHT: [(u8, u8, u8); 8] = [
+        (154, 163, 174),
+        (240, 113, 120),
+        (174, 214, 166),
+        (240, 205, 150),
+        (130, 190, 250),
+        (214, 148, 236),
+        (120, 200, 210),
+        (220, 223, 228),
+    ];
+    let (r, g, b) = match idx {
+        0..=7 => {
+            if bold {
+                BRIGHT[idx as usize]
+            } else {
+                BASE[idx as usize]
+            }
+        }
+        8..=15 => BRIGHT[(idx - 8) as usize],
+        16..=231 => {
+            let n = idx - 16;
+            let level = |v: u8| -> u8 { if v == 0 { 0 } else { 55 + v * 40 } };
+            (level(n / 36), level((n % 36) / 6), level(n % 6))
+        }
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            (v, v, v)
+        }
+    };
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// 把含 ANSI 的文本渲染成单行 LayoutJob；Default 前景片段使用 `default_color`。
+/// 调用方逐行传入（内部已过滤 \n），适合日志面板与串行控制台共用。
+pub fn ansi_layout_job(
+    text: &str,
+    wrap_width: f32,
+    default_color: egui::Color32,
+    font_size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width.max(200.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for span in ansi_spans(text) {
+        let color = match span.fg {
+            AnsiFg::Default => default_color,
+            AnsiFg::Index(i) => ansi_index_color(i, span.bold),
+            AnsiFg::Rgb(r, g, b) => egui::Color32::from_rgb(r, g, b),
+        };
+        job.append(
+            &span.text,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(font_size),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
 pub fn now_string() -> String {
     // 本地时间展示串（state.json 里的 finished_at / checked_at / 备注时间戳）
     chrono::Local::now().format("%m-%d %H:%M:%S").to_string()
@@ -160,5 +359,50 @@ mod tests {
         assert_eq!(classify_line("[ok] done"), LogLevel::Ok);
         assert_eq!(classify_line("[ERROR] bad"), LogLevel::Error);
         assert_eq!(classify_line("[warn] careful"), LogLevel::Warn);
+    }
+
+    #[test]
+    fn ansi_spans_basic() {
+        let spans = ansi_spans("\x1b[32mOK\x1b[0m plain");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text, "OK");
+        assert_eq!(spans[0].fg, AnsiFg::Index(2)); // 32 -> green -> index 2
+        assert_eq!(spans[1].text, " plain");
+        assert_eq!(spans[1].fg, AnsiFg::Default);
+    }
+
+    #[test]
+    fn ansi_spans_bright_bold_reset() {
+        let spans = ansi_spans("\x1b[1;31mBAD\x1b[0m\x1b[m!");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].fg, AnsiFg::Index(1));
+        assert!(spans[0].bold);
+        assert_eq!(spans[1].text, "!");
+        assert_eq!(spans[1].fg, AnsiFg::Default);
+        assert!(!spans[1].bold);
+    }
+
+    #[test]
+    fn ansi_spans_256_and_true_color() {
+        let spans = ansi_spans("\x1b[38;5;208ma\x1b[38;2;1;2;3mb");
+        assert_eq!(spans[0].fg, AnsiFg::Index(208));
+        assert_eq!(spans[1].fg, AnsiFg::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn ansi_spans_ignores_non_sgr_and_controls() {
+        // CSI 非 m（光标移动）与 OSC 标题序列丢弃；控制符过滤、\t 保留
+        let spans = ansi_spans("a\x1b[2Jb\x1b]0;title\x07c\td");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "abc\td");
+        assert_eq!(spans[0].fg, AnsiFg::Default);
+    }
+
+    #[test]
+    fn ansi_index_color_range() {
+        // 索引覆盖 16 色、6x6x6 立方、灰阶三段，均不越界
+        for i in [0u8, 7, 8, 15, 16, 231, 232, 255] {
+            let _ = ansi_index_color(i, false);
+        }
     }
 }

@@ -25,8 +25,30 @@ pub struct KvmState {
     pub console: Option<ConsoleSession>,
     /// 克隆对话框（machine_id, 源 VM, 目标名草稿）
     pub clone_dlg: Option<CloneDialog>,
+    /// 给 VM 记录登录凭据并登记为装机目标
+    pub cred_dlg: Option<CredDialog>,
     /// 删除 VM 前先自动打快照
     pub snap_before_destroy: bool,
+}
+
+/// “记录凭据”对话框：为命令行创建的 VM 登记账号密码，按 IP 建/复用装机目标 Machine
+#[derive(Clone, Debug)]
+pub struct CredDialog {
+    pub host_machine_id: String,
+    pub vm_name: String,
+    /// VM 的 IP（可能带 /24 掩码，保存时取纯 IP）
+    pub vm_ip: String,
+    pub username: String,
+    pub password: String,
+    pub is_root: bool,
+    /// 密码框是否显示明文。必须随对话框持久化：egui 每帧重绘，
+    /// 只放局部变量会被下一帧重置为 false，导致「显示」勾了没反应。
+    pub show_pass: bool,
+}
+
+/// 取纯 IP（去掉 CIDR 掩码），用于 SSH 连接与按 IP 去重
+pub(crate) fn plain_ip(ip: &str) -> &str {
+    ip.split('/').next().unwrap_or(ip).trim()
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +73,79 @@ pub struct ConsoleSession {
     pub input: String,
     /// 登录密码输入掩码（串口登录输密码时打开，避免明文留在输入框）
     pub pwd_mode: bool,
+    /// 本地回显：把发送的内容显示在终端区（VM 侧串口常不回显，尤其 login 阶段）
+    pub local_echo: bool,
+    /// 自动登录状态机（用已存 VM 凭据在 login:/Password: 提示符处自动输入）
+    pub auto_login: AutoLoginStage,
+    pub cred_user: String,
+    pub cred_pass: String,
+    /// 跨 TCP 块拼接的提示符检测缓冲
+    pub login_tail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoLoginStage {
+    Off,
+    WaitUser,
+    WaitPass,
+    Done,
+}
+
+impl ConsoleSession {
+    /// 检测新到达的串口文本里的登录提示符，返回需要自动发送的 stdin 行，并推进状态。
+    /// 只在 WaitUser/WaitPass 阶段生效；密码通过 send_stdin 直发，不经过 UI 回显，故不会显示明文。
+    pub(crate) fn feed_login_probe(&mut self, text: &str) -> Vec<String> {
+        if !matches!(self.auto_login, AutoLoginStage::WaitUser | AutoLoginStage::WaitPass) {
+            return Vec::new();
+        }
+        let clean = crate::util::strip_ansi(text);
+        self.login_tail.push_str(&clean);
+        // 限长，防无限增长（提示符短，保留尾部即可）
+        if self.login_tail.len() > 512 {
+            let mut cut = self.login_tail.len() - 256;
+            while cut < self.login_tail.len() && !self.login_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.login_tail = self.login_tail[cut..].to_string();
+        }
+        let lower = self.login_tail.to_ascii_lowercase();
+        let mut out = Vec::new();
+        match self.auto_login {
+            AutoLoginStage::WaitUser if lower.contains("login:") => {
+                out.push(format!("{}\n", self.cred_user));
+                self.auto_login = AutoLoginStage::WaitPass;
+                self.login_tail.clear();
+            }
+            AutoLoginStage::WaitPass if lower.contains("password:") => {
+                out.push(format!("{}\n", self.cred_pass));
+                self.auto_login = AutoLoginStage::Done;
+                self.login_tail.clear();
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+/// 从宿主机 + VM 名找到已存的 VM 登录凭据（按 VM 纯 IP 匹配 Machine）
+fn find_vm_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(String, String)> {
+    let ip = app
+        .kvm
+        .inventory
+        .get(host_machine_id)?
+        .iter()
+        .find(|v| v.name == vm_name)
+        .map(|v| plain_ip(&v.ip).to_string())?;
+    let m = app
+        .state
+        .machines
+        .iter()
+        .find(|m| plain_ip(&m.host) == ip)?;
+    let pass = m.login_password()?.to_string();
+    if pass.is_empty() {
+        return None;
+    }
+    Some((m.username.clone(), pass))
 }
 
 pub struct CloneDialog {
@@ -98,7 +193,7 @@ pub fn parse_storage(out: &str) -> String {
 /// 下发清单刷新作业
 pub fn refresh_inventory(app: &mut App, machine_id: &str) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
-    let use_sudo = !m.is_root;
+    let use_sudo = !m.root_login();
     let cmd = crate::steps::schema::wrap_final(VM_INVENTORY_CMD, use_sudo, false);
     let mut stdin_data = String::new();
     if use_sudo {
@@ -129,7 +224,7 @@ pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
     }
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
     let machine_name = m.name.clone();
-    let use_sudo = !m.is_root;
+    let use_sudo = !m.root_login();
     let inner = format!("virsh console {}", crate::util::shell_quote(vm));
     let cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
     let mut stdin_data = String::new();
@@ -166,6 +261,13 @@ pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
         term: crate::app::TermBuf::with_cap(512 * 1024),
         input: String::new(),
         pwd_mode: false,
+        // 默认关闭：VM 侧 shell 会回显命令，开启本地回显会导致命令显示两遍。
+        // 仅当某个 VM 的串口确实不回显输入时，用户在控制台窗口手动勾选。
+        local_echo: false,
+        auto_login: AutoLoginStage::Off,
+        cred_user: String::new(),
+        cred_pass: String::new(),
+        login_tail: String::new(),
     });
     app.toast(format!("控制台已连接 {vm}（Ctrl+] 或断开按钮退出）"));
 }
@@ -181,22 +283,33 @@ pub(crate) fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key
     app.mark_dirty();
 }
 
+/// KVM 宿主机候选：Ubuntu 且探测到已安装 KVM（qemu）。
+/// 只装了 Ubuntu、没装 KVM 的机器（例如 NAT 段的普通 VM）不应出现在宿主机下拉里——
+/// 否则误选后 virsh 查不到任何 VM，会被误判成"宿主机上的 VM 清单丢失"。
+pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
+    let ubuntu = m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false);
+    let kvm_installed = m.probe.as_ref().map(|p| p.kvm_installed).unwrap_or(false);
+    ubuntu && kvm_installed
+}
+
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
-    // 机器选择（优先 Ubuntu）
+    // 机器选择：仅列已探测并安装 KVM 的 Ubuntu 宿主机
     ui.horizontal(|ui| {
         ui.label("宿主机：");
         let ubuntu: Vec<_> = app
             .state
             .machines
             .iter()
-            .filter(|m| m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false))
+            .filter(|m| is_kvm_host(m))
             .map(|m| (m.id.clone(), m.name.clone()))
             .collect();
         if app.kvm.machine_sel.is_empty() {
             app.kvm.machine_sel = ubuntu.first().map(|(id, _)| id.clone()).unwrap_or_default();
         }
         if ubuntu.is_empty() {
-            ui.label(egui::RichText::new("（没有已探测为 Ubuntu 的机器；先在向导里跑「探测」）").weak());
+            ui.label(
+                egui::RichText::new("（没有已探测并安装 KVM 的 Ubuntu 宿主机；先在向导里跑「探测」并安装 KVM）").weak(),
+            );
             return;
         }
         egui::ComboBox::from_id_salt("kvm_machine")
@@ -327,30 +440,54 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                 // NAT 段 VM 外部不可直达：生成 ProxyJump 跳板命令
                                 if ui
                                     .small_button("跳板-J")
-                                    .on_hover_text("复制经宿主机跳板的 SSH 命令（NAT 段 VM 用）：ssh -J 宿主机 <vm用户>@<ip>")
+                                    .on_hover_text("复制经宿主机跳板的 SSH 命令（NAT 段 VM 用）：两段用户名优先取机器凭证——宿主机取登录用户，VM 按 IP 反查已登记机器；查不到时留 <vm用户> 占位。不需要 root")
                                     .clicked()
                                 {
                                     let ip0 = vm.ip.split('/').next().unwrap_or(&vm.ip);
-                                    let jump = app
-                                        .state
-                                        .machine(machine_sel)
-                                        .map(|m| {
-                                            format!("ssh -J {}@{} <vm用户>@{}", m.username, m.host, ip0)
-                                        })
-                                        .unwrap_or_default();
-                                    ui.ctx().copy_text(jump);
-                                    app.toast("已复制跳板 SSH 命令（把 <vm用户> 换成 VM 里的用户名）");
+                                    let cmd = jump_ssh_command(app, machine_sel, ip0);
+                                    ui.ctx().copy_text(cmd.clone());
+                                    if cmd.contains("<vm用户>") {
+                                        app.toast("已复制跳板 SSH 命令（VM 未登记，把 <vm用户> 换成 VM 里的用户名）");
+                                    } else {
+                                        app.toast("已复制跳板 SSH 命令（用户名与端口均取自机器凭证）");
+                                    }
                                 }
                             });
                         }
                         ui.label(egui::RichText::new(vm.mac.as_str()).weak());
                         ui.label(egui::RichText::new(vm.disk.as_str()).weak());
-                        ui.horizontal(|ui| {
-                            let mid = machine_sel.to_string();
-                            if running {
-                                if ui.small_button("控制台").on_hover_text("virsh console 串行控制台（Ctrl+] 退出）").clicked() {
-                                    open_console(app, &mid, &vm.name);
-                                }
+                                        ui.horizontal(|ui| {
+                                            let mid = machine_sel.to_string();
+                                            if !vm.ip.is_empty()
+                                                && ui.small_button("记录凭据").on_hover_text(
+                                                    "登记或查看该 VM 的 SSH 账号密码（已登记的会自动回填）",
+                                                ).clicked()
+                                            {
+                                                // 回填已存凭据：按 VM 纯 IP 找已有 Machine
+                                                let ip0 = plain_ip(&vm.ip);
+                                                let saved = app.state.machines.iter().find(|m| plain_ip(&m.host) == ip0);
+                                                let (uc, pc, rc) = match saved {
+                                                    Some(m) => (
+                                                        m.username.clone(),
+                                                        m.login_password().unwrap_or("").to_string(),
+                                                        m.is_root,
+                                                    ),
+                                                    None => ("ubuntu".into(), String::new(), false),
+                                                };
+                                                app.kvm.cred_dlg = Some(CredDialog {
+                                                    host_machine_id: mid.clone(),
+                                                    vm_name: vm.name.clone(),
+                                                    vm_ip: vm.ip.clone(),
+                                                    username: uc,
+                                                    password: pc,
+                                                    is_root: rc,
+                                                    show_pass: false,
+                                                });
+                                            }
+                                            if running {
+                                                if ui.small_button("控制台").on_hover_text("virsh console 串行控制台（Ctrl+] 退出）").clicked() {
+                                                    open_console(app, &mid, &vm.name);
+                                                }
                                 if ui.small_button("关机").clicked() {
                                     set_step_param(app, &mid, "kvm-stop", "name", &vm.name);
                                     app.launch_step(&mid, "kvm-stop");
@@ -487,7 +624,7 @@ fn terminal_job(text: &str, wrap_width: f32) -> egui::text::LayoutJob {
                 run,
                 0.0,
                 egui::TextFormat {
-                    font_id: egui::FontId::monospace(12.5),
+                    font_id: egui::FontId::monospace(14.0),
                     color: *fg,
                     ..Default::default()
                 },
@@ -545,8 +682,12 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
     let job_id = c.job_id;
     let vm = c.vm.clone();
     let mname = c.machine_name.clone();
+    let host_mid = c.machine_id.clone();
+    let auto_stage = c.auto_login;
     let mut input = c.input.clone();
     let mut pwd_mode = c.pwd_mode;
+    let mut local_echo = c.local_echo;
+    let mut auto_click = false;
     // 只渲染尾部（性能）；从行边界截断避免半行
     let mut term_text = if c.term.data.len() > 64 * 1024 {
         let tail = &c.term.data[c.term.data.len() - 64 * 1024..];
@@ -593,6 +734,7 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 let mut edit = egui::TextEdit::singleline(&mut input)
+                    .font(egui::FontId::monospace(14.0))
                     .desired_width(520.0)
                     .hint_text("输入回车发送到串行口…");
                 if pwd_mode {
@@ -607,12 +749,35 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
                 }
                 if ui
                     .toggle_value(&mut pwd_mode, "密码模式")
-                    .on_hover_text("登录/输密码时打开：输入框掩码显示，避免明文留在输入框（串口本身不会回显密码）")
+                    .on_hover_text("登录/输密码时打开：输入框掩码显示、关闭本地回显（串口本身不会回显密码）")
                     .changed()
                 {
                     if pwd_mode {
                         input.clear();
                     }
+                }
+                ui.checkbox(&mut local_echo, "本地回显")
+                    .on_hover_text("默认关闭：VM 侧 shell 通常会回显命令，打开会导致命令显示两遍；只有串口/登录阶段不回显输入时才勾选（密码模式始终不回显）");
+                let auto_label = match auto_stage {
+                    AutoLoginStage::Off => "自动登录",
+                    AutoLoginStage::WaitUser | AutoLoginStage::WaitPass => "取消自动登录",
+                    AutoLoginStage::Done => "重新自动登录",
+                };
+                if ui
+                    .button(auto_label)
+                    .on_hover_text("用该 VM「记录凭据」里存的账号密码，在 login:/Password: 提示符处自动输入")
+                    .clicked()
+                {
+                    auto_click = true;
+                }
+                if auto_stage != AutoLoginStage::Off {
+                    let tip = match auto_stage {
+                        AutoLoginStage::WaitUser => "等待 login: 提示…",
+                        AutoLoginStage::WaitPass => "已输用户名，等待 Password: …",
+                        AutoLoginStage::Done => "已自动提交登录凭据",
+                        AutoLoginStage::Off => "",
+                    };
+                    ui.label(egui::RichText::new(tip).weak().small());
                 }
                 if ui.button("发送 Ctrl+]").on_hover_text("virsh console 的标准退出键").clicked() {
                     send_ctrl = true;
@@ -625,17 +790,67 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
 
     if send && !input.is_empty() {
         let _ = app.jobs.send_stdin(job_id, &format!("{input}\n"));
-        input.clear();
-        if let Some(c) = app.kvm.console.as_mut() {
-            c.input = input.clone();
-            c.pwd_mode = pwd_mode;
+        // VM 侧串口/login 阶段常不回显输入（Password: 更是按设计关闭回显），
+        // 这里把发出的命令以青色回显到终端，避免"看不到自己发了什么"。
+        if local_echo && !pwd_mode {
+            if let Some(c) = app.kvm.console.as_mut() {
+                c.term.push(&format!("\x1b[36m{input}\x1b[0m\n"));
+            }
         }
-    } else if input != app.kvm.console.as_ref().map(|c| c.input.clone()).unwrap_or_default()
-        || app.kvm.console.as_ref().map(|c| c.pwd_mode) != Some(pwd_mode)
-    {
+        input.clear();
+    }
+    if auto_click {
+        match auto_stage {
+            AutoLoginStage::Off | AutoLoginStage::Done => {
+                if let Some((u, p)) = find_vm_cred(app, &host_mid, &vm) {
+                    // 用尾部文本探测一次：点按钮时 login: 可能已经显示出来了，别错过。
+                    let tail: String = app
+                        .kvm
+                        .console
+                        .as_ref()
+                        .map(|c| c.term.data.chars().rev().take(64).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let immediate = app.kvm.console.as_mut().map(|c| {
+                        c.cred_user = u;
+                        c.cred_pass = p;
+                        c.auto_login = AutoLoginStage::WaitUser;
+                        c.login_tail.clear();
+                        c.feed_login_probe(&tail) // 点按钮时 login: 已显示则立即推进
+                    });
+                    if let Some(lines) = immediate {
+                        for line in lines {
+                            let _ = app.jobs.send_stdin(job_id, &line);
+                        }
+                    }
+                    app.toast("自动登录已开启：检测到 login:/Password: 时自动输入（密码不会显示在终端）");
+                } else {
+                    app.toast("没找到该 VM 的凭据：先在 KVM 管理页该 VM 行点「记录凭据」填账号密码");
+                }
+            }
+            AutoLoginStage::WaitUser | AutoLoginStage::WaitPass => {
+                if let Some(c) = app.kvm.console.as_mut() {
+                    c.auto_login = AutoLoginStage::Off;
+                    c.login_tail.clear();
+                }
+                app.toast("已取消自动登录");
+            }
+        }
+    }
+    // 持久化输入状态（含本地回显开关），仅在变化时写回
+    let changed = app
+        .kvm
+        .console
+        .as_ref()
+        .map(|c| c.input != input || c.pwd_mode != pwd_mode || c.local_echo != local_echo)
+        .unwrap_or(false);
+    if changed {
         if let Some(c) = app.kvm.console.as_mut() {
             c.input = input;
             c.pwd_mode = pwd_mode;
+            c.local_echo = local_echo;
         }
     }
     if send_ctrl {
@@ -712,9 +927,280 @@ pub(crate) fn clone_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+// ---------- 记录凭据对话框 ----------
+
+pub(crate) fn cred_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(dlg) = app.kvm.cred_dlg.take() else { return };
+    let mut open = true;
+    let mut save = false;
+    let mut cancel = false;
+    let ip0 = plain_ip(&dlg.vm_ip).to_string();
+    let mut username = dlg.username.clone();
+    let mut password = dlg.password.clone();
+    let mut is_root = dlg.is_root;
+    let mut show_pass = dlg.show_pass;
+
+    // 该 IP 是否已有装机目标：有则“更新凭据”，否则“新建并加入”
+    let existing = app
+        .state
+        .machines
+        .iter()
+        .find(|m| plain_ip(&m.host) == ip0)
+        .map(|m| m.name.clone());
+
+    egui::Window::new(format!("记录凭据：{}", dlg.vm_name))
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "为虚拟机 {}（{}）登记 SSH 登录信息，加入装机列表后可对它探测/换源/装 Docker/K8s。",
+                dlg.vm_name, ip0
+            ));
+            let host_name = app
+                .state
+                .machine(&dlg.host_machine_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new(format!(
+                    "将自动经宿主机「{host_name}」跳板连接（NAT 段 VM 不可直达，等价 ssh -J {host_name}）。"
+                ))
+                .color(egui::Color32::from_rgb(120, 190, 250)),
+            );
+            if let Some(name) = &existing {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "已有机「{name}」使用该 IP，其账号密码已回填到下方（密码以圆点显示）；可直接修改后保存，不会重复新建。"
+                    ))
+                    .color(egui::Color32::from_rgb(120, 190, 250)),
+                );
+            }
+            egui::Grid::new("cred_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("登录用户");
+                ui.horizontal(|ui| {
+                    let user_resp = ui.add(egui::TextEdit::singleline(&mut username).desired_width(150.0));
+                    // 与机器编辑对话框一致：用户名不是 root 时不允许「root 直登」
+                    if user_resp.changed() {
+                        is_root = username.trim() == "root";
+                    }
+                    ui.checkbox(&mut is_root, "root 直登（免 sudo）");
+                });
+                ui.end_row();
+                ui.label("密码");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut password)
+                            .password(!show_pass)
+                            .desired_width(180.0),
+                    );
+                    ui.checkbox(&mut show_pass, "显示");
+                });
+                ui.end_row();
+            });
+            ui.label(
+                egui::RichText::new(
+                    "提示：命令行 create 没传 -u 时，用户是执行 sudo 的那个账号（SUDO_USER），不一定是 ubuntu；\
+                     密码是 create -p 指定的值。可用 virsh domifaddr 核对 IP。",
+                )
+                .weak()
+                .small(),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                let can_save = !username.trim().is_empty() && !password.is_empty();
+                if ui.button(egui::RichText::new("保存并装机").strong()).clicked() && can_save {
+                    save = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        open = false;
+    }
+    if save {
+        let host_mid = dlg.host_machine_id.clone();
+        let vm_name = dlg.vm_name.clone();
+        let target_id = upsert_vm_machine(
+            app,
+            &host_mid,
+            &vm_name,
+            &ip0,
+            username.trim(),
+            &password,
+            is_root,
+        );
+        app.selected = Some(target_id.clone());
+        app.log_view_machine = Some(target_id);
+        app.tab = crate::app::Tab::Wizard;
+        open = false;
+    }
+    if open {
+        app.kvm.cred_dlg = Some(CredDialog {
+            host_machine_id: dlg.host_machine_id,
+            vm_name: dlg.vm_name,
+            vm_ip: dlg.vm_ip,
+            username,
+            password,
+            is_root,
+            show_pass,
+        });
+    }
+}
+
+/// 生成 `ssh -J` 跳板命令：两段用户名都优先取自机器凭证——
+/// 跳板段取宿主机 Machine 的登录用户（为空则省略 user@，交给本地 ssh 默认）；
+/// VM 段按 IP 反查已登记机器的用户与端口，未登记时保留 `<vm用户>` 占位
+/// （不臆造默认用户，由使用者自行替换）。root 并非必需：ssh -J 各跳用各自账号。
+pub(crate) fn jump_ssh_command(app: &App, host_machine_id: &str, vm_ip: &str) -> String {
+    let Some(host) = app.state.machine(host_machine_id) else {
+        return String::new();
+    };
+    let mut jump = String::new();
+    if !host.username.trim().is_empty() {
+        jump.push_str(&host.username);
+        jump.push('@');
+    }
+    jump.push_str(host.host.trim());
+    if host.port != 22 {
+        jump.push_str(&format!(":{}", host.port));
+    }
+    let vm_m = app
+        .state
+        .machines
+        .iter()
+        .find(|m| plain_ip(&m.host) == vm_ip);
+    let (vm_user, vm_port) = match vm_m {
+        Some(m) => (m.username.trim().to_string(), m.port),
+        None => ("<vm用户>".to_string(), 22),
+    };
+    let mut cmd = format!("ssh -J {jump} {vm_user}@{vm_ip}");
+    if vm_port != 22 {
+        cmd.push_str(&format!(" -p {}", vm_port));
+    }
+    cmd
+}
+
+/// 按纯 IP 建/复用装机目标 Machine：命中则更新凭据，否则新建。返回 machine_id。
+pub(crate) fn upsert_vm_machine(
+    app: &mut App,
+    host_machine_id: &str,
+    vm_name: &str,
+    ip: &str,
+    username: &str,
+    password: &str,
+    is_root: bool,
+) -> String {
+    let host_name = app
+        .state
+        .machine(host_machine_id)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "宿主机".into());
+    let existing = app
+        .state
+        .machines
+        .iter_mut()
+        .find(|m| plain_ip(&m.host) == ip)
+        .map(|m| {
+            m.username = username.to_string();
+            m.auth = crate::model::AuthMethod::Password {
+                password: password.to_string(),
+            };
+            // 兜底：登录用户不是 root 时强制按普通用户（走 sudo）
+            m.is_root = is_root && username.trim() == "root";
+            m.remember_password = true;
+            // 旧记录（直连 NAT 探测失败）补上跳板：VM 只从宿主机可达
+            if m.jump_via.is_none() {
+                m.jump_via = Some(host_machine_id.to_string());
+            }
+            (m.id.clone(), m.name.clone())
+        });
+    if let Some((id, name)) = existing {
+        app.mark_dirty();
+        app.toast(format!("已更新 {name}（{ip}）的凭据并切到向导"));
+        return id;
+    }
+    let mut m = crate::model::Machine::new(vm_name, ip);
+    m.username = username.to_string();
+    m.auth = crate::model::AuthMethod::Password {
+        password: password.to_string(),
+    };
+    // 兜底：登录用户不是 root 时强制按普通用户（走 sudo）
+    m.is_root = is_root && username.trim() == "root";
+    m.remember_password = true;
+    // NAT 段 VM 从 GUI 所在机器不可直达，经宿主机跳板（等价 ssh -J）
+    m.jump_via = Some(host_machine_id.to_string());
+    m.notes = format!(
+        "{} 上的虚拟机 {}（{} 记录凭据加入装机）",
+        host_name,
+        vm_name,
+        crate::util::now_string()
+    );
+    let id = m.id.clone();
+    app.state.machines.push(m);
+    app.mark_dirty();
+    app.toast(format!("已把 {vm_name}（{ip}）加入机器列表并切到向导"));
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_with_stage(stage: AutoLoginStage) -> ConsoleSession {
+        ConsoleSession {
+            machine_id: "h".into(),
+            machine_name: "host".into(),
+            vm: "vm1".into(),
+            job_id: 1,
+            term: crate::app::TermBuf::with_cap(0),
+            input: String::new(),
+            pwd_mode: false,
+            local_echo: false,
+            auto_login: stage,
+            cred_user: "tester".into(),
+            cred_pass: "Vm123456".into(),
+            login_tail: String::new(),
+        }
+    }
+
+    #[test]
+    fn auto_login_flow() {
+        let mut s = session_with_stage(AutoLoginStage::WaitUser);
+        // login: 提示 → 发用户名；grep 的输出带 ANSI 色也要能识别
+        let got = s.feed_login_probe("vm1 login: ");
+        assert_eq!(got, vec!["tester\n"]);
+        assert_eq!(s.auto_login, AutoLoginStage::WaitPass);
+        // Password: 提示 → 发密码
+        let got = s.feed_login_probe("Password: ");
+        assert_eq!(got, vec!["Vm123456\n"]);
+        assert_eq!(s.auto_login, AutoLoginStage::Done);
+        // Done 之后不再自动发送
+        assert!(s.feed_login_probe("login: ").is_empty());
+    }
+
+    #[test]
+    fn auto_login_prompt_split_across_chunks() {
+        let mut s = session_with_stage(AutoLoginStage::WaitUser);
+        assert!(s.feed_login_probe("vm1 log").is_empty());
+        assert_eq!(s.feed_login_probe("in: "), vec!["tester\n"]);
+    }
+
+    #[test]
+    fn auto_login_off_sends_nothing() {
+        let mut s = session_with_stage(AutoLoginStage::Off);
+        assert!(s.feed_login_probe("login: Password: ").is_empty());
+    }
+
+    #[test]
+    fn plain_ip_strips_cidr() {
+        assert_eq!(plain_ip("192.168.122.117/24"), "192.168.122.117");
+        assert_eq!(plain_ip("10.0.0.5"), "10.0.0.5");
+        assert_eq!(plain_ip(" 172.16.0.9/16 "), "172.16.0.9");
+    }
 
     #[test]
     fn parse_inventory_basic() {
@@ -752,5 +1238,40 @@ vm4|shut off|||N/A
     fn parse_inventory_empty() {
         assert!(parse_inventory("---VMINV---\n").is_empty());
         assert!(parse_inventory("virsh: command not found").is_empty());
+    }
+
+    fn machine_for_host_filter(ubuntu: bool, probe: Option<crate::model::ProbeReport>) -> crate::model::Machine {
+        let mut m = crate::model::Machine::new("t", "127.0.0.1");
+        if ubuntu {
+            m.distro = Some(crate::model::DistroInfo {
+                id: "ubuntu".into(),
+                ..Default::default()
+            });
+        }
+        m.probe = probe;
+        m
+    }
+
+    #[test]
+    fn kvm_host_filter_requires_ubuntu_and_kvm_installed() {
+        use crate::model::ProbeReport;
+
+        // Ubuntu + 已装 KVM → 宿主机候选
+        assert!(is_kvm_host(&machine_for_host_filter(
+            true,
+            Some(ProbeReport { kvm_installed: true, ..Default::default() }),
+        )));
+        // Ubuntu + 没装 KVM（如 vm2 这种 NAT VM）→ 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter(
+            true,
+            Some(ProbeReport { kvm_installed: false, ..Default::default() }),
+        )));
+        // Ubuntu + 未探测 → 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter(true, None)));
+        // 非 Ubuntu + 装了 KVM → 保持原范围，不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter(
+            false,
+            Some(ProbeReport { kvm_installed: true, ..Default::default() }),
+        )));
     }
 }

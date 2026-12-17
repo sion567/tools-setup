@@ -50,18 +50,229 @@ pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
     });
 }
 
-/// 底部状态栏：当前选中机器的探测现状（网卡/源/Docker/KVM），slim 常驻条
+/// 底部状态栏：按页面切换内容——
+/// 机器型页面（向导/KVM/运维/备份）显示选中机器的探测现状；
+/// 批量/历史/脚本/设置各有自己的摘要条
 pub(crate) fn draw_status_bar(app: &mut App, root: &mut egui::Ui) {
+    match app.tab {
+        Tab::Batch => batch_status_bar(app, root),
+        Tab::History => history_status_bar(app, root),
+        Tab::ScriptCenter => script_status_bar(app, root),
+        Tab::SettingsPage => settings_status_bar(app, root),
+        // 向导 / KVM / 运维 / 备份都以选中机器为核心，共用探测现状条
+        _ => machine_probe_bar(app, root),
+    }
+}
+
+fn batch_status_bar(app: &mut App, root: &mut egui::Ui) {
     let ok = egui::Color32::from_rgb(70, 180, 100);
     let warn = egui::Color32::from_rgb(230, 170, 60);
     let neutral = egui::Color32::from_rgb(165, 165, 175);
     egui::Panel::bottom("status_bar")
-        .exact_size(28.0)
+        .exact_size(36.0)
+        .resizable(false)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                // 当前组与组内机器数
+                let groups = app.state.groups.clone();
+                let (group_label, group_count) = if app.batch.group_sel >= 0
+                    && !groups.is_empty()
+                {
+                    let i = (app.batch.group_sel as usize).min(groups.len() - 1);
+                    let cnt = app
+                        .state
+                        .machines
+                        .iter()
+                        .filter(|m| m.group_id.as_deref() == Some(groups[i].id.as_str()))
+                        .count();
+                    (format!("组 {}", groups[i].name), cnt)
+                } else {
+                    ("未选组".to_string(), 0)
+                };
+                ui.label(egui::RichText::new(group_label).strong().size(14.0));
+                ui.separator();
+                item_label(
+                    ui,
+                    format!("组内 {group_count} 台"),
+                    neutral,
+                    "当前组内机器总数（在下方列表勾选要执行的机器）".into(),
+                );
+                ui.separator();
+                let included = app.batch.include.len();
+                item_label(
+                    ui,
+                    format!("已勾选 {included} 台"),
+                    if included > 0 { ok } else { warn },
+                    "本轮批量将执行的机器数".into(),
+                );
+                ui.separator();
+                let running = app.running.values().filter(|&&n| n > 0).count();
+                let queued: usize = app.run_queue.values().map(|q| q.len()).sum();
+                let act_color = if running > 0 { ok } else { neutral };
+                item_label(
+                    ui,
+                    format!("运行中 {running} 台 · 队列 {queued} 步"),
+                    act_color,
+                    "正在执行步骤的机器数；各机器连跑队列中等待的步骤总数".into(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("失败即停可在页内切换；日志见底部面板 ")
+                            .weak()
+                            .size(14.0),
+                    );
+                });
+            });
+        });
+}
+
+fn history_status_bar(app: &mut App, root: &mut egui::Ui) {
+    let ok = egui::Color32::from_rgb(70, 180, 100);
+    let neutral = egui::Color32::from_rgb(165, 165, 175);
+    egui::Panel::bottom("status_bar")
+        .exact_size(36.0)
+        .resizable(false)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                match app.last_batch.clone() {
+                    Some(b) => {
+                        let machines = b.steps_by_machine.len();
+                        let steps: usize = b.steps_by_machine.values().map(|v| v.len()).sum();
+                        let failed = app.history.first_failed_of_batch(b.id).unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!("最近批次 #{}（{}）", b.id, b.kind))
+                                .strong()
+                                .size(14.0),
+                        );
+                        ui.separator();
+                        item_label(
+                            ui,
+                            format!("{machines} 台 · {steps} 步"),
+                            neutral,
+                            "该批次涉及的机器与步骤总数".into(),
+                        );
+                        ui.separator();
+                        if failed.is_empty() {
+                            item_label(ui, "无失败记录".into(), ok, "该批次没有失败机器".into());
+                        } else {
+                            item_label(
+                                ui,
+                                format!("失败 {} 台", failed.len()),
+                                egui::Color32::from_rgb(230, 90, 90),
+                                "可用页内「只重跑失败机器」一键重跑".into(),
+                            );
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new("尚无批次记录——执行步骤后逐条入库")
+                                .weak()
+                                .size(14.0),
+                        );
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("点击行可回放归档日志 ")
+                            .weak()
+                            .size(14.0),
+                    );
+                });
+            });
+        });
+}
+
+fn script_status_bar(app: &mut App, root: &mut egui::Ui) {
+    let neutral = egui::Color32::from_rgb(165, 165, 175);
+    egui::Panel::bottom("status_bar")
+        .exact_size(36.0)
+        .resizable(false)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("步骤 {} 个", app.registry.len()))
+                        .strong()
+                        .size(14.0),
+                );
+                ui.separator();
+                let dir = crate::steps::custom::custom_dir(&app.state.settings);
+                item_label(
+                    ui,
+                    format!("自定义目录: {}", dir.display()),
+                    neutral,
+                    "exe 旁 scripts/ 目录；同名 .toml 声明参数，可覆盖内嵌脚本".into(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("改动脚本后点「重新加载注册表」生效 ")
+                            .weak()
+                            .size(14.0),
+                    );
+                });
+            });
+        });
+}
+
+fn settings_status_bar(app: &mut App, root: &mut egui::Ui) {
+    let ok = egui::Color32::from_rgb(70, 180, 100);
+    let warn = egui::Color32::from_rgb(230, 170, 60);
+    egui::Panel::bottom("status_bar")
+        .exact_size(36.0)
+        .resizable(false)
+        .show(root, |ui| {
+            ui.horizontal(|ui| {
+                item_label(
+                    ui,
+                    format!("配置: {}", app.state_path.display()),
+                    egui::Color32::from_rgb(165, 165, 175),
+                    "机器/分组/设置落盘位置（state.json）".into(),
+                );
+                ui.separator();
+                if app.settings_dirty {
+                    item_label(
+                        ui,
+                        "有未保存的更改".into(),
+                        warn,
+                        "点页内「保存」后写入配置文件".into(),
+                    );
+                } else {
+                    item_label(ui, "设置已保存".into(), ok, "草稿与配置文件一致".into());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let p = &app.state.patrol;
+                    let text = if p.enabled {
+                        format!("定时巡检: 每 {} 分钟 ", p.interval_min.max(1))
+                    } else {
+                        "定时巡检: 关 ".to_string()
+                    };
+                    ui.label(
+                        egui::RichText::new(text)
+                            .weak()
+                            .size(14.0)
+                            .color(if p.enabled { ok } else { egui::Color32::GRAY }),
+                    );
+                });
+            });
+        });
+}
+
+fn item_label(ui: &mut egui::Ui, text: String, color: egui::Color32, tip: String) {
+    ui.label(egui::RichText::new(text).size(14.0).color(color))
+        .on_hover_text(tip);
+}
+
+/// 机器型页面共用的状态栏：选中机器的探测现状（网卡/源/Docker/KVM）
+fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
+    let ok = egui::Color32::from_rgb(70, 180, 100);
+    let warn = egui::Color32::from_rgb(230, 170, 60);
+    let neutral = egui::Color32::from_rgb(165, 165, 175);
+    egui::Panel::bottom("status_bar")
+        .exact_size(36.0)
         .resizable(false)
         .show(root, |ui| {
             ui.horizontal(|ui| {
                 let Some(mid) = app.selected.clone() else {
-                    ui.label(egui::RichText::new("未选择机器").weak().small());
+                    ui.label(egui::RichText::new("未选择机器").weak().size(14.0));
                     return;
                 };
                 let Some(m) = app.state.machine(&mid) else { return };
@@ -72,14 +283,14 @@ pub(crate) fn draw_status_bar(app: &mut App, root: &mut egui::Ui) {
                             m.name
                         ))
                         .weak()
-                        .small(),
+                        .size(14.0),
                     );
                     return;
                 };
-                ui.label(egui::RichText::new(format!(" {}", m.name)).strong().small());
+                ui.label(egui::RichText::new(format!(" {}", m.name)).strong().size(14.0));
                 ui.separator();
                 let item = |ui: &mut egui::Ui, text: String, color: egui::Color32, tip: String| {
-                    ui.label(egui::RichText::new(text).small().color(color))
+                    ui.label(egui::RichText::new(text).size(14.0).color(color))
                         .on_hover_text(tip);
                 };
                 // 网卡
@@ -157,7 +368,7 @@ pub(crate) fn draw_status_bar(app: &mut App, root: &mut egui::Ui) {
                     }
                 );
                 let kvm_resp = ui
-                    .label(egui::RichText::new(kvm_text).small().color(if kvm_good { ok } else { warn }))
+                    .label(egui::RichText::new(kvm_text).size(14.0).color(if kvm_good { ok } else { warn }))
                     .on_hover_text(kvm_tip);
                 if kvm_resp.clicked() {
                     app.tab = crate::app::Tab::Kvm;
@@ -169,7 +380,7 @@ pub(crate) fn draw_status_bar(app: &mut App, root: &mut egui::Ui) {
                 // 右侧：探测时间
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format!("探测于 {} ", p.checked_at)).weak().small(),
+                        egui::RichText::new(format!("探测于 {} ", p.checked_at)).weak().size(14.0),
                     );
                 });
             });
@@ -198,6 +409,7 @@ pub(crate) fn draw_dialogs(app: &mut App, ctx: &egui::Context) {
     first_config_dialog(app, ctx);
     kvm::console_window(app, ctx);
     kvm::clone_dialog(app, ctx);
+    kvm::cred_dialog(app, ctx);
     history::log_window(app, ctx);
 }
 
@@ -238,10 +450,15 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
 
                     ui.label("登录用户");
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut e.username).desired_width(120.0),
-                        );
-                        ui.checkbox(&mut e.is_root, "root 直登（免 sudo）");
+                        let user_resp =
+                            ui.add(egui::TextEdit::singleline(&mut e.username).desired_width(120.0));
+                        // 改用户名时自动同步：只有登录用户确实是 root 才算「root 直登」，
+                        // 避免改成普通用户后残留勾选，导致需要提权的命令被裸跑
+                        if user_resp.changed() {
+                            e.is_root = e.username.trim() == "root";
+                        }
+                        ui.checkbox(&mut e.is_root, "root 直登（免 sudo）")
+                            .on_hover_text("仅登录用户就是 root 时勾选；普通用户请勿勾选（sudo 命令会自动喂密码）");
                     });
                     ui.end_row();
 
@@ -410,6 +627,12 @@ fn apply_machine_edit(app: &mut App, e: &mut MachineEdit) -> Result<(), String> 
     }
     if e.username.is_empty() {
         e.username = "root".into();
+    }
+    if e.is_root && e.username.trim() != "root" {
+        return Err(format!(
+            "登录用户是「{}」却勾选了「root 直登」：两者矛盾，需要提权的命令会被裸跑失败。请取消勾选，或确认登录用户确实是 root",
+            e.username.trim()
+        ));
     }
     let port: u16 = e
         .port
@@ -689,8 +912,25 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
     app.first_cfg = Some(fc);
 }
 
+/// 从提示文案推断强调色（左侧色条 + 图标）
+fn toast_accent(msg: &str) -> egui::Color32 {
+    let l = msg.to_ascii_lowercase();
+    if l.contains("error") || l.contains("失败") || l.contains("异常") {
+        egui::Color32::from_rgb(240, 100, 100)
+    } else if l.contains("warn") || l.contains("警告") || l.contains("未") {
+        egui::Color32::from_rgb(240, 185, 80)
+    } else if l.contains("ok") || l.contains("成功") || l.contains("完成") || l.contains("已") {
+        egui::Color32::from_rgb(100, 210, 130)
+    } else {
+        egui::Color32::from_rgb(120, 180, 250)
+    }
+}
+
 pub(crate) fn draw_toasts(app: &mut App, ctx: &egui::Context) {
     let msgs: Vec<String> = app.toasts.iter().map(|(_, m)| m.clone()).collect();
+    // 每条 toast 的唯一标识（用索引定位；同一帧只 showing 一次，稳定）
+    let keys: Vec<usize> = (0..msgs.len()).collect();
+    let mut to_close: Vec<usize> = Vec::new();
     #[allow(deprecated)] // Area::new 需要 Id；固定锚点区域用稳定 id 更合适
     let toast_area_id = egui::Id::new("toasts");
     // 锚在日志面板上沿的右下角（底部提示不遮挡顶部工具栏/机器头）；
@@ -700,21 +940,64 @@ pub(crate) fn draw_toasts(app: &mut App, ctx: &egui::Context) {
         .map(|r| r.top() - 8.0 - r.bottom())
         .unwrap_or(-12.0);
     egui::Area::new(toast_area_id)
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, bottom_y])
+        .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, bottom_y])
         .show(ctx, |ui| {
-            for m in msgs.iter().rev() {
-                // 锚定 Area 的可用宽度极小，label 默认按可用宽度换行会一字一行；
-                // 必须禁止换行，让 Area 按文本自然宽度向左展开
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(m)
-                            .size(13.5)
-                            .background_color(egui::Color32::from_rgba_unmultiplied(40, 44, 52, 235))
-                            .color(egui::Color32::from_rgb(235, 235, 240)),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-                ui.add_space(2.0);
+            // 由下往上绘制（最新的在最下面），倒序遍历
+            for &idx in keys.iter().rev() {
+                let msg = &msgs[idx];
+                let accent = toast_accent(msg);
+                let mut card = egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(38, 42, 50, 240))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 8,
+                        top: 9,
+                        bottom: 9,
+                    })
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 8,
+                        spread: 0,
+                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                    });
+                card.outer_margin = egui::Margin::symmetric(0, 3);
+                card.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // 左侧强调色竖条
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(3.0, 18.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(rect, egui::CornerRadius::same(2), accent);
+                        ui.add_space(6.0);
+                        // 文案：禁止换行，让卡片按文本自然宽度展开
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(msg)
+                                    .size(13.5)
+                                    .color(egui::Color32::from_rgb(235, 235, 240)),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                        ui.add_space(6.0);
+                        // 关闭按钮 ×
+                        let btn = ui.small_button("×").on_hover_text("关闭此提示");
+                        if btn.clicked() {
+                            to_close.push(idx);
+                        }
+                    });
+                });
             }
         });
+    if !to_close.is_empty() {
+        app.toasts = app
+            .toasts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !to_close.contains(i))
+            .map(|(_, v)| v.clone())
+            .collect();
+    }
 }
