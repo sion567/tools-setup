@@ -1080,14 +1080,25 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
             });
             let cmd = first_config_cmd(&fc);
             ui.separator();
-            ui.label("首配命令（U盘挂载 + 静态 IP）：");
-            let mut shown = cmd.clone();
-            ui.add(egui::TextEdit::multiline(&mut shown).code_editor().desired_rows(10));
+            // 复制按钮放在文本框上方——命令很长，文本框限制高度后按钮也不会被顶出窗口
             ui.horizontal(|ui| {
-                if ui.button("复制命令").clicked() {
+                if ui.button(egui::RichText::new("复制命令").strong()).clicked() {
                     copy = true;
                 }
-                ui.label(egui::RichText::new("执行后用新 IP 添加机器即可接管").weak());
+                ui.label(
+                    egui::RichText::new("执行后用新 IP 添加机器即可接管")
+                        .weak()
+                        .small(),
+                );
+            });
+            // 固定高度 + 内部滚动：TextEdit 会随内容撑高，必须套 ScrollArea 限高
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                let mut shown = cmd.clone();
+                ui.add(
+                    egui::TextEdit::multiline(&mut shown)
+                        .code_editor()
+                        .desired_width(ui.available_width()),
+                );
             });
         });
     if !open {

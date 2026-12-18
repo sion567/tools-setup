@@ -6,6 +6,7 @@
 use crate::app::App;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 // ---------- 子页 ----------
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub enum OpsSub {
     Maint,
     Files,
     Patrol,
+    Syspeek,
 }
 
 // ---------- K8s 数据 ----------
@@ -105,6 +107,15 @@ pub struct OpsState {
     pub adhoc_sudo: bool,
     pub adhoc_timeout_secs: u64,
     pub adhoc_history: Vec<String>,
+    /// 系统速查页选中的机器
+    pub syspeek_sel: String,
+    /// 日志速查：指定服务名（journalctl -u）
+    pub syspeek_unit: String,
+    /// 运维台动作执行状态（key = "machine_id|动作标题"）：页面按钮旁的 ✓/✗ 与
+    /// 顶部「最近动作」状态条的数据源。运行时状态，重启清空（完整记录看任务历史）
+    pub action_runs: BTreeMap<String, ActionRun>,
+    /// 实时监控图表（任务管理器性能页风格）的状态与每机历史
+    pub sysstat: SysStat,
     pub k8s_sel: String,
     pub k8s_data: BTreeMap<String, K8sData>,
     pub k8s_loading: BTreeSet<String>, // "mid:what"
@@ -406,6 +417,306 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
     let _ = ok;
 }
 
+// ---------- 实时监控图表（任务管理器性能页风格） ----------
+
+/// 采样命令：全部读 /proc 与 df，无需 sudo，执行 <0.2s。CPU/网速由 GUI 对相邻样本做差。
+pub const SYSSTAT_CMD: &str = concat!(
+    "echo ===CPU===; grep '^cpu ' /proc/stat; ",
+    "echo ===MEM===; awk '/MemTotal/{print \"total\",$2}/MemAvailable/{print \"avail\",$2}' /proc/meminfo; ",
+    "echo ===LOAD===; cat /proc/loadavg; ",
+    "echo ===NET===; cat /proc/net/dev; ",
+    "echo ===DISK===; df -kP 2>/dev/null | grep '^/dev/'"
+);
+
+/// 一个采样点（原始计数器；CPU%/网速由相邻两点做差得出）
+#[derive(Clone, Debug, Default)]
+pub struct SysSample {
+    pub at_unix: i64,
+    /// /proc/stat 的 cpu 总时间与空闲时间（含 iowait）
+    pub cpu_total: u64,
+    pub cpu_idle: u64,
+    /// 字节
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub load1: f32,
+    /// 全部物理网卡的字节计数器（累计值）
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    /// (挂载点, 已用%)
+    pub disks: Vec<(String, f32)>,
+}
+
+impl SysSample {
+    /// 入库：保留最近 cap 条
+    pub fn push(hist: &mut std::collections::VecDeque<SysSample>, s: SysSample, cap: usize) {
+        hist.push_back(s);
+        while hist.len() > cap {
+            hist.pop_front();
+        }
+    }
+
+    /// CPU 使用率序列（%）：相邻两点做差，首点无前驱不出值
+    pub fn cpu_series(hist: &std::collections::VecDeque<SysSample>) -> Vec<f32> {
+        hist.iter()
+            .zip(hist.iter().skip(1))
+            .map(|(a, b)| {
+                let dt = b.cpu_total.saturating_sub(a.cpu_total);
+                let di = b.cpu_idle.saturating_sub(a.cpu_idle);
+                if dt == 0 {
+                    0.0
+                } else {
+                    ((dt - di) as f32 / dt as f32 * 100.0).clamp(0.0, 100.0)
+                }
+            })
+            .collect()
+    }
+
+    /// 内存已用序列（GiB）
+    pub fn mem_series(hist: &std::collections::VecDeque<SysSample>) -> Vec<f32> {
+        hist.iter()
+            .map(|s| s.mem_used as f64 / (1024.0 * 1024.0 * 1024.0))
+            .map(|g| ((g * 10.0).round() / 10.0) as f32)
+            .collect()
+    }
+
+    /// 网络速率序列（KB/s）：相邻两点做差除以时间间隔
+    pub fn net_series(hist: &std::collections::VecDeque<SysSample>) -> (Vec<f32>, Vec<f32>) {
+        let mut rx = Vec::new();
+        let mut tx = Vec::new();
+        for pair in hist.iter().zip(hist.iter().skip(1)) {
+            let (a, b) = pair;
+            let dt = (b.at_unix - a.at_unix).max(1) as f32;
+            rx.push((b.rx_bytes.saturating_sub(a.rx_bytes) as f32 / dt / 1024.0).round());
+            tx.push((b.tx_bytes.saturating_sub(a.tx_bytes) as f32 / dt / 1024.0).round());
+        }
+        (rx, tx)
+    }
+}
+
+/// 每机实时监控：开关 + 采样节流 + 历史环（cap 150 条 ≈ 7.5 分钟 @3s）
+#[derive(Default)]
+pub struct SysStat {
+    pub on: bool,
+    pub inflight: bool,
+    pub last: Option<std::time::Instant>,
+    pub hist: BTreeMap<String, std::collections::VecDeque<SysSample>>,
+    pub last_err: String,
+}
+
+/// 解析 SYSSTAT_CMD 输出；结构缺失返回 None
+pub fn parse_sysstat(out: &str) -> Option<SysSample> {
+    let section = |m: &str| -> String {
+        out.split(m).nth(1).unwrap_or("").to_string()
+    };
+    let cpu_line = section("===CPU===")
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("cpu "))?
+        .to_string();
+    let nums: Vec<u64> = cpu_line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+    let cpu_total: u64 = nums.iter().sum();
+    let cpu_idle = nums.get(3).unwrap_or(&0) + nums.get(4).unwrap_or(&0);
+
+    let mem_sec = section("===MEM===");
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    for l in mem_sec.lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() == 2 {
+            match t[0] {
+                "total" => mem_total = t[1].parse().unwrap_or(0),
+                "avail" => mem_avail = t[1].parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    if mem_total == 0 {
+        return None;
+    }
+
+    let load1 = section("===LOAD===")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0.0);
+
+    // /proc/net/dev：`iface: rx_bytes ... tx_bytes ...`；排除 lo
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    for l in section("===NET===").lines() {
+        let Some((iface, rest)) = l.split_once(':') else { continue };
+        let iface = iface.trim();
+        if iface == "lo" || iface.is_empty() {
+            continue;
+        }
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        if t.len() >= 9 {
+            rx += t[0].parse::<u64>().unwrap_or(0);
+            tx += t[8].parse::<u64>().unwrap_or(0);
+        }
+    }
+
+    // df -kP：`dev blocks used avail cap% mount`
+    let mut disks = Vec::new();
+    for l in section("===DISK===").lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() >= 6 {
+            if let Ok(pct) = t[4].trim_end_matches('%').parse::<f32>() {
+                disks.push((t[5].to_string(), pct.clamp(0.0, 100.0)));
+            }
+        }
+    }
+
+    Some(SysSample {
+        at_unix: crate::util::now_unix_secs(),
+        cpu_total,
+        cpu_idle,
+        mem_used: mem_total.saturating_sub(mem_avail) * 1024,
+        mem_total: mem_total * 1024,
+        load1,
+        rx_bytes: rx,
+        tx_bytes: tx,
+        disks,
+    })
+}
+
+/// 采样下发（不走 sudo：读 /proc 与 df 都不需要提权）
+fn run_sysstat_poll(app: &mut App, machine_id: &str) {
+    let Some(m) = app.state.machine(machine_id).cloned() else { return };
+    let req = crate::ssh::ExecRequest {
+        command: SYSSTAT_CMD.to_string(),
+        stdin_data: String::new(),
+        pty: false,
+        timeout: Duration::from_secs(15),
+        no_output_watchdog: None,
+        cancel: None,
+    };
+    app.spawn_raw(m, "系统指标采样".into(), "ops-sysstat".into(), req, vec![]);
+}
+
+// ---------- 动作执行状态（哪个动作执行了、结果如何） ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionStatus {
+    Running,
+    Ok,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionRun {
+    pub status: ActionStatus,
+    /// 展示时间（HH:MM:SS）
+    pub at: String,
+    /// 排序用
+    pub at_unix: i64,
+    pub summary: String,
+}
+
+fn action_key(mid: &str, title: &str) -> String {
+    format!("{mid}|{title}")
+}
+
+pub(crate) fn record_action_start(app: &mut App, mid: &str, title: &str) {
+    record_action_start_st(&mut app.ops, mid, title);
+}
+
+fn record_action_start_st(st: &mut OpsState, mid: &str, title: &str) {
+    st.action_runs.insert(
+        action_key(mid, title),
+        ActionRun {
+            status: ActionStatus::Running,
+            at: crate::util::now_string_hms(),
+            at_unix: crate::util::now_unix_secs(),
+            summary: "执行中…".into(),
+        },
+    );
+}
+
+pub(crate) fn record_action_end(app: &mut App, mid: &str, title: &str, ok: bool, summary: &str) {
+    record_action_end_st(&mut app.ops, mid, title, ok, summary);
+}
+
+fn record_action_end_st(st: &mut OpsState, mid: &str, title: &str, ok: bool, summary: &str) {
+    let key = action_key(mid, title);
+    // 只在确实登记过（Running）时落定：避免别的入口误写
+    if let Some(r) = st.action_runs.get_mut(&key) {
+        *r = ActionRun {
+            status: if ok { ActionStatus::Ok } else { ActionStatus::Failed },
+            at: crate::util::now_string_hms(),
+            at_unix: crate::util::now_unix_secs(),
+            summary: format!("{} · {}", summary, crate::util::now_string_hms()),
+        };
+    }
+}
+
+/// 某台机器最近的动作（新的在前，最多 12 条）
+pub fn recent_actions(st: &OpsState, mid: &str) -> Vec<(String, ActionRun)> {
+    let mut v: Vec<(String, ActionRun)> = st
+        .action_runs
+        .iter()
+        .filter(|(k, _)| k.starts_with(&format!("{mid}|")))
+        .map(|(k, r)| (k.splitn(2, '|').nth(1).unwrap_or("").to_string(), r.clone()))
+        .collect();
+    v.sort_by(|a, b| b.1.at_unix.cmp(&a.1.at_unix));
+    v.truncate(12);
+    v
+}
+
+pub(crate) fn action_state(app: &App, mid: &str, title: &str) -> Option<ActionStatus> {
+    action_state_in(&app.ops, mid, title)
+}
+
+fn action_state_in(state: &OpsState, mid: &str, title: &str) -> Option<ActionStatus> {
+    state.action_runs.get(&action_key(mid, title)).map(|r| r.status)
+}
+
+/// 当前子页对应的机器（最近动作状态条按它过滤）
+fn ops_machine_of(app: &App) -> String {
+    match app.ops.sub.unwrap_or(OpsSub::Adhoc) {
+        OpsSub::Adhoc => app.ops.adhoc_sel.clone(),
+        OpsSub::Syspeek => app.ops.syspeek_sel.clone(),
+        OpsSub::K8s | OpsSub::Maint => app.ops.k8s_sel.clone(),
+        OpsSub::Docker => app.ops.docker_sel.clone(),
+        OpsSub::Files => app.ops.files_pull_machine.clone(),
+        OpsSub::Patrol => String::new(),
+    }
+}
+
+/// 「最近动作」状态条：倒序列出该机最近的动作与结果（悬停看摘要）
+fn action_strip(app: &mut App, ui: &mut egui::Ui, mid: &str) {
+    let runs = recent_actions(&app.ops, mid);
+    if runs.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("最近动作：").weak().small());
+        for (title, r) in &runs {
+            let (mark, color) = match r.status {
+                ActionStatus::Running => ("⟳", egui::Color32::from_rgb(90, 170, 250)),
+                ActionStatus::Ok => ("✓", egui::Color32::from_rgb(100, 210, 130)),
+                ActionStatus::Failed => ("✗", egui::Color32::from_rgb(240, 110, 110)),
+            };
+            ui.label(
+                egui::RichText::new(format!("{title} {mark} {}", r.at))
+                    .small()
+                    .color(color),
+            )
+            .on_hover_text(format!("{}\n{}", title, r.summary));
+        }
+    });
+    ui.separator();
+}
+
 // ---------- 通用启动器 ----------
 
 /// 在机器上跑一条运维命令（走 sudo 包装与预喂密码，同 launch_step 的约定）
@@ -464,6 +775,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let subs = [
             (OpsSub::Adhoc, "命令台"),
+            (OpsSub::Syspeek, "系统速查"),
             (OpsSub::K8s, "K8s 运维"),
             (OpsSub::Docker, "Docker 运维"),
             (OpsSub::Maint, "集群维护"),
@@ -478,8 +790,12 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
+    // 最近动作状态条：该子页选中机器的动作执行痕迹（✓/✗/⟳ + 时间，悬停看摘要）
+    let strip_mid = ops_machine_of(app);
+    action_strip(app, ui, &strip_mid);
     match app.ops.sub.unwrap() {
         OpsSub::Adhoc => render_adhoc(app, ui),
+        OpsSub::Syspeek => render_syspeek(app, ui),
         OpsSub::K8s => render_k8s(app, ui),
         OpsSub::Docker => render_docker(app, ui),
         OpsSub::Maint => render_maint(app, ui),
@@ -1073,6 +1389,401 @@ fn render_maint(app: &mut App, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("节点排水/恢复调度在「K8s 运维 → 节点」表格里操作").weak());
 }
 
+// ---- 系统速查 ----
+
+// 实时监控（有界版）：3 秒一个快照，共 10 轮后自动结束（GUI 作业不能无限循环）。
+// 想持续看就再点一次；Ctrl+类交互走不了，取消用日志面板/作业取消。
+pub const SYSPEEK_WATCH_CMD: &str = concat!(
+    "for i in $(seq 1 10); do",
+    " echo \"===== 快照 $i/10  $(date '+%H:%M:%S') =====\";",
+    " echo '--- 负载 ---'; uptime;",
+    " echo '--- CPU(top) ---'; top -bn1 2>/dev/null | head -3 | tail -2;",
+    " echo '--- 内存 ---'; free -h 2>/dev/null | head -2;",
+    " echo '--- 磁盘 ---'; df -h 2>/dev/null | grep -E '^/dev|Filesystem';",
+    " echo '==========================';",
+    " [ \"$i\" = 10 ] || sleep 3;",
+    "done"
+);
+
+fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
+    let machine_names: Vec<(String, String)> =
+        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+    ui.heading("系统速查");
+    ui.label(
+        egui::RichText::new("一键执行只读诊断命令，输出见日志面板。全部不改系统，随便点。")
+            .weak(),
+    );
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("机器：");
+        if app.ops.syspeek_sel.is_empty() {
+            app.ops.syspeek_sel = app.selected.clone().unwrap_or_default();
+        }
+        machine_combo(ui, "syspeek_machine", &machine_names, &mut app.ops.syspeek_sel);
+        let sel = app.ops.syspeek_sel.clone();
+        if sel.is_empty() {
+            ui.label(egui::RichText::new("（先选择机器）").weak());
+        }
+    });
+    ui.separator();
+
+    let go = |app: &mut App, ui: &mut egui::Ui, sel: &str, label: &str, tip: &str, cmd: &str, timeout: u64| {
+        // 按钮旁的执行状态角标：⟳ 执行中 / ✓ 成功 / ✗ 失败（本会话内）
+        let st = action_state(app, sel, label);
+        let (mark, color) = match st {
+            Some(ActionStatus::Running) => ("⟳", egui::Color32::from_rgb(90, 170, 250)),
+            Some(ActionStatus::Ok) => ("✓", egui::Color32::from_rgb(100, 210, 130)),
+            Some(ActionStatus::Failed) => ("✗", egui::Color32::from_rgb(240, 110, 110)),
+            None => ("", egui::Color32::GRAY),
+        };
+        if ui
+            .button(format!("{label}{mark}"))
+            .on_hover_text(tip)
+            .clicked()
+            && !sel.is_empty()
+        {
+            run_ops_cmd(app, sel, label, cmd, "ops-syspeek", timeout);
+        }
+        if st.is_some() {
+            ui.label(egui::RichText::new(mark.trim()).color(color).small());
+        }
+    };
+    let sel = app.ops.syspeek_sel.clone();
+
+    ui.heading("磁盘");
+    ui.horizontal_wrapped(|ui| {
+        go(app, ui, &sel, "磁盘用量", "df -h：各挂载点的容量/已用/可用", "df -h", 30);
+        go(
+            app, ui, &sel,
+            "分区结构",
+            "lsblk：块设备树（容量/类型/挂载点）",
+            "lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL 2>/dev/null || lsblk",
+            30,
+        );
+        go(
+            app, ui, &sel,
+            "目录占用 TOP",
+            "du -sh /* 后按大小排序：哪个顶层目录最占空间（根下扫描可能要几十秒）",
+            "du -sh /* 2>/dev/null | sort -rh | head -20",
+            300,
+        );
+        go(
+            app, ui, &sel,
+            "磁盘 IO",
+            "iostat -x 1 3：每秒一次共 3 个快照的设备级读写（需 sysstat 包，未装给提示）",
+            "command -v iostat >/dev/null 2>&1 && iostat -x 1 3 || echo 'iostat 未安装（sysstat 包）：apt install sysstat 或 dnf install sysstat'",
+            60,
+        );
+    });
+    ui.add_space(4.0);
+
+    ui.heading("内存 / CPU");
+    ui.horizontal_wrapped(|ui| {
+        go(app, ui, &sel, "内存余量", "free -h：总量/已用/可用 + swap", "free -h", 30);
+        go(
+            app, ui, &sel,
+            "吃内存的进程",
+            "ps aux --sort=-%mem | head -11：按内存排序的前 10 个进程",
+            "ps aux --sort=-%mem | head -11",
+            30,
+        );
+        go(
+            app, ui, &sel,
+            "吃 CPU 的进程",
+            "ps aux --sort=-%cpu | head -11：按 CPU 排序的前 10 个进程",
+            "ps aux --sort=-%cpu | head -11",
+            30,
+        );
+        go(app, ui, &sel, "CPU 信息", "lscpu：型号/核数/频率/架构等", "lscpu", 30);
+    });
+    ui.add_space(4.0);
+
+    ui.heading("实时监控");
+    ui.label(
+        egui::RichText::new(
+            "每 3 秒一个快照（负载/CPU/内存/磁盘），共 10 轮约 30 秒后自动结束，输出进日志面板；想持续看就再点一次"
+        )
+        .weak()
+        .small(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        go(
+            app, ui, &sel,
+            "实时监控（30 秒）",
+            "10 个快照：负载 + CPU top + 内存 + 磁盘",
+            SYSPEEK_WATCH_CMD,
+            60,
+        );
+        go(
+            app, ui, &sel,
+            "top 快照",
+            "top -bn1 完整第一屏：当前进程全景（一次性，立即结束）",
+            "top -bn1 | head -25",
+            30,
+        );
+    });
+    ui.label(
+        egui::RichText::new(
+            "提示：htop 这类全屏交互程序需要键盘，GUI 作业通道没键盘——想用就复制左侧机器的 \
+             SSH 命令直接连上去跑；上面的实时监控是 GUI 里等效的只读替代",
+        )
+        .weak()
+        .small(),
+    );
+
+    // ---- 日志速查 ----
+    ui.separator();
+    ui.heading("日志速查");
+    ui.label(
+        egui::RichText::new(
+            "系统级日志一键查看（journalctl 优先，无 systemd 时回退 /var/log 文本日志）；\
+            Docker 单容器日志在「Docker 运维」，K8s Pod 日志在「K8s 运维」里点对应行的「日志」",
+        )
+        .weak()
+        .small(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        go(
+            app, ui, &sel,
+            "系统日志 200 行",
+            "journalctl -n 200；无 systemd 时回退 tail /var/log/syslog 或 messages",
+            "journalctl -n 200 --no-pager 2>/dev/null || (tail -n 200 /var/log/syslog 2>/dev/null || tail -n 200 /var/log/messages 2>/dev/null || echo '没有可读的系统日志（非 systemd 且无 /var/log/syslog|messages）')",
+            60,
+        );
+        go(
+            app, ui, &sel,
+            "错误与警告 100 条",
+            "journalctl -p warning：只看 warning 及以上级别",
+            "journalctl -p warning -n 100 --no-pager 2>/dev/null || echo 'journalctl 不可用'",
+            60,
+        );
+        go(
+            app, ui, &sel,
+            "本次开机日志尾部",
+            "journalctl -b：本次启动到现在的日志，取尾部 200 行",
+            "journalctl -b --no-pager 2>/dev/null | tail -200",
+            60,
+        );
+        go(
+            app, ui, &sel,
+            "内核消息 dmesg",
+            "dmesg 尾部 100 行（硬件/驱动/OOM 类信息）",
+            "dmesg --color=never 2>/dev/null | tail -100 || echo 'dmesg 不可用'",
+            30,
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("指定服务：");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.ops.syspeek_unit)
+                .desired_width(200.0)
+                .hint_text("服务名，如 docker / kubelet / ssh"),
+        );
+        let unit = app.ops.syspeek_unit.trim().to_string();
+        let unit_ok = !unit.is_empty()
+            && unit.chars().all(|c| c.is_ascii_alphanumeric() || "@._-".contains(c));
+        if ui
+            .add_enabled(unit_ok, egui::Button::new("最近 200 行"))
+            .on_hover_text("journalctl -u <服务名> -n 200；服务名只允许字母数字和 @ . _ -")
+            .clicked()
+            && !sel.is_empty()
+        {
+            let cmd = format!("journalctl -u \"{}\" -n 200 --no-pager", unit);
+            run_ops_cmd(app, &sel, &format!("服务日志 {unit}"), &cmd, "ops-syspeek", 60);
+        }
+        if !unit_ok && !unit.is_empty() {
+            ui.label(egui::RichText::new("服务名含非法字符").small().color(egui::Color32::from_rgb(240, 120, 120)));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (name, unit) in [("docker 服务", "docker"), ("kubelet", "kubelet"), ("sshd", "ssh")] {
+            if ui
+                .small_button(format!("{name} 日志"))
+                .on_hover_text(format!("journalctl -u {unit} -n 200"))
+                .clicked()
+                && !sel.is_empty()
+            {
+                let cmd = format!("journalctl -u \"{unit}\" -n 200 --no-pager");
+                run_ops_cmd(app, &sel, &format!("服务日志 {unit}"), &cmd, "ops-syspeek", 60);
+            }
+        }
+    });
+
+    // ---- 实时图表（任务管理器性能页风格）----
+    ui.separator();
+    ui.heading("实时图表");
+    let sel0 = sel.clone();
+    ui.horizontal(|ui| {
+        let on = app.ops.sysstat.on;
+        let label = if on { "⏹ 停止监控" } else { "▶ 开始监控" };
+        if ui
+            .button(egui::RichText::new(label).strong())
+            .on_hover_text("每 3 秒采样一次（读 /proc 与 df，只读），曲线只在本页显示期间滚动")
+            .clicked()
+        {
+            app.ops.sysstat.on = !on;
+            app.ops.sysstat.last_err.clear();
+        }
+        let n = app.ops.sysstat.hist.get(&sel0).map(|h| h.len()).unwrap_or(0);
+        ui.label(
+            egui::RichText::new(if on {
+                format!("采样中：{} 个点 · 每 3 秒一个", n)
+            } else {
+                format!("已停止（{} 个历史点）", n)
+            })
+            .weak()
+            .small(),
+        );
+        if !app.ops.sysstat.last_err.is_empty() {
+            ui.label(
+                egui::RichText::new(&app.ops.sysstat.last_err)
+                    .small()
+                    .color(egui::Color32::from_rgb(240, 120, 120)),
+            );
+        }
+    });
+
+    let hist = app.ops.sysstat.hist.get(&sel0).cloned().unwrap_or_default();
+    if app.ops.sysstat.on && !sel0.is_empty() {
+        let due = app
+            .ops
+            .sysstat
+            .last
+            .map(|t| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if due && !app.ops.sysstat.inflight {
+            app.ops.sysstat.inflight = true;
+            app.ops.sysstat.last = Some(std::time::Instant::now());
+            run_sysstat_poll(app, &sel0);
+        }
+    }
+
+    if hist.len() < 2 {
+        ui.label(
+            egui::RichText::new(
+                "（还没有足够的采样点：点「开始监控」，约 6 秒后出现第一条曲线）",
+            )
+            .weak(),
+        );
+        return;
+    }
+
+    let cpu = SysSample::cpu_series(&hist);
+    let cur_cpu = cpu.last().copied().unwrap_or(0.0);
+    bar_chart(
+        ui,
+        format!("CPU 使用率   {:.0}%", cur_cpu).as_str(),
+        &cpu,
+        100.0,
+        egui::Color32::from_rgb(90, 170, 250),
+    );
+    let mem = SysSample::mem_series(&hist);
+    let total = hist.back().map(|s| s.mem_total as f64 / (1024.0 * 1024.0 * 1024.0)).unwrap_or(0.0);
+    bar_chart(
+        ui,
+        format!("内存   {:.1} / {:.1} GiB", mem.last().copied().unwrap_or(0.0), total).as_str(),
+        &mem,
+        total as f32 * 1.05,
+        egui::Color32::from_rgb(100, 210, 130),
+    );
+    let (rx, tx) = SysSample::net_series(&hist);
+    let cur_rx = rx.last().copied().unwrap_or(0.0);
+    let cur_tx = tx.last().copied().unwrap_or(0.0);
+    let net_max = rx.iter().chain(tx.iter()).copied().fold(1.0f32, f32::max) * 1.2;
+    bar_chart(
+        ui,
+        format!("网络 ↓{:.0} KB/s  ↑{:.0} KB/s", cur_rx, cur_tx).as_str(),
+        &rx,
+        net_max,
+        egui::Color32::from_rgb(240, 185, 80),
+    );
+    bar_chart(ui, "网络 ↑（发送）", &tx, net_max, egui::Color32::from_rgb(120, 200, 210));
+
+    // 负载与磁盘挂载占用
+    ui.horizontal(|ui| {
+        let load1 = hist.back().map(|s| s.load1).unwrap_or(0.0);
+        let cores = app
+            .state
+            .machine(&sel0)
+            .and_then(|m| m.probe.as_ref())
+            .map(|p| p.cpu_cores)
+            .unwrap_or(0);
+        ui.label(
+            egui::RichText::new(format!(
+                "负载 {:.2}{}",
+                load1,
+                if cores > 0 {
+                    format!("（{} 核，> {} 视为过载）", cores, cores)
+                } else {
+                    String::new()
+                }
+            ))
+            .strong(),
+        );
+    });
+    let disks = hist.back().map(|s| s.disks.clone()).unwrap_or_default();
+    for (mount, pct) in &disks {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{mount}"))
+                    .monospace()
+                    .small(),
+            )
+            .on_hover_text("该挂载点的使用率");
+            let bar = egui::ProgressBar::new(*pct / 100.0).show_percentage().desired_width(220.0);
+            let resp = ui.add(bar);
+            if *pct >= 90.0 {
+                resp.on_hover_text("⚠ 超过 90%，考虑清理");
+            }
+            ui.label(egui::RichText::new(format!("{:.0}%", pct)).small());
+        });
+    }
+}
+
+/// 迷你柱状历史图（无第三方依赖）：柱高按 y_max 归一，横向铺满
+fn bar_chart(ui: &mut egui::Ui, title: &str, data: &[f32], y_max: f32, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).strong());
+        ui.label(
+            egui::RichText::new(format!("量程 {:.0}", y_max.max(0.001)))
+                .weak()
+                .small(),
+        );
+    });
+    let size = egui::vec2(ui.available_width(), 80.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(24, 26, 31));
+    // 横向网格 25/50/75%
+    for f in [0.25f32, 0.5, 0.75] {
+        let y = rect.bottom() - rect.height() * f;
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(45)),
+        );
+    }
+    let n = data.len();
+    if n == 0 {
+        return;
+    }
+    let max = y_max.max(0.001);
+    let w = rect.width() / n as f32;
+    for (i, v) in data.iter().enumerate() {
+        let hh = (v / max).clamp(0.0, 1.0) * rect.height();
+        if hh <= 0.5 {
+            continue;
+        }
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + w * i as f32, rect.bottom() - hh),
+                egui::vec2((w - 1.0).max(1.0), hh),
+            ),
+            0.0,
+            color,
+        );
+    }
+}
+
 // ---- 文件分发/采集 ----
 
 fn render_files(app: &mut App, ui: &mut egui::Ui) {
@@ -1371,3 +2082,103 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod sysstat_tests {
+    use super::*;
+
+    #[test]
+    fn parse_sysstat_sample() {
+        let out = concat!(
+            "===CPU===\ncpu  100 0 200 9000 100 0 0 0 0 0\n",
+            "===MEM===\ntotal 8000000\navail 3000000\n",
+            "===LOAD===\n0.52 0.58 0.59 2/456 123\n",
+            "===NET===\n  lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n",
+            "  eth0: 1000000 100 0 0 0 0 0 0 2000000 200 0 0 0 0 0 0\n",
+            "===DISK===\n/dev/sda3 102400000 20480000 81920000 20% /\n",
+            "overlay 1000 500 500 50% /var/lib/docker\n"
+        );
+        let s = parse_sysstat(&out).expect("应解析成功");
+        // cpu 总时间 = 100+0+200+9000+100 = 9400；idle = 9000+100 = 9100
+        assert_eq!(s.cpu_total, 9400);
+        assert_eq!(s.cpu_idle, 9100);
+        assert_eq!(s.mem_total, 8_000_000 * 1024);
+        assert_eq!(s.mem_used, 5_000_000 * 1024);
+        assert!((s.load1 - 0.52).abs() < 1e-4);
+        // lo 被排除，只累计物理网卡
+        assert_eq!(s.rx_bytes, 1_000_000);
+        assert_eq!(s.tx_bytes, 2_000_000);
+        // 两块挂载：根分区 20%、docker overlay 50%
+        assert_eq!(s.disks.len(), 2);
+        assert_eq!(s.disks[0], ("/".to_string(), 20.0));
+        assert_eq!(s.disks[1], ("/var/lib/docker".to_string(), 50.0));
+    }
+
+    #[test]
+    fn sysstat_series_derive_and_garbage() {
+        // 乱输出 → None
+        assert!(parse_sysstat("command not found").is_none());
+        // 相邻两点做差：cpu 9000→9500（500 中 idle 走 480）→ 使用率 4%
+        let mut hist = std::collections::VecDeque::new();
+        let mut a = parse_sysstat(
+            "===CPU===\ncpu  100 0 200 9000 100 0 0 0 0 0\n===MEM===\ntotal 1000000\navail 500000\n===LOAD===\n0.1 0 0 1 1\n===NET===\n  eth0: 1000000 1 0 0 0 0 0 0 500000 1 0 0 0 0 0 0\n===DISK===\n/dev/sda1 100 50 50 50% /\n",
+        )
+        .unwrap();
+        a.at_unix = 100;
+        let mut b = parse_sysstat(
+            "===CPU===\ncpu  120 0 200 9480 100 0 0 0 0 0\n===MEM===\ntotal 1000000\navail 400000\n===LOAD===\n0.2 0 0 1 1\n===NET===\n  eth0: 3100000 1 0 0 0 0 0 0 1000000 1 0 0 0 0 0 0\n===DISK===\n/dev/sda1 100 50 50 50% /\n",
+        )
+        .unwrap();
+        b.at_unix = 103; // 3 秒间隔
+        SysSample::push(&mut hist, a, 150);
+        SysSample::push(&mut hist, b.clone(), 150);
+        let cpu = SysSample::cpu_series(&hist);
+        assert_eq!(cpu.len(), 1);
+        assert!((cpu[0] - 4.0).abs() < 1e-3, "cpu 使用率应为 4%，得到 {}", cpu[0]);
+        let (rx, tx) = SysSample::net_series(&hist);
+        // (3100000-1000000)/3s/1024 ≈ 684 KB/s；(1000000-500000)/3s/1024 ≈ 163 KB/s
+        assert_eq!(rx[0], 684.0);
+        assert_eq!(tx[0], 163.0);
+        // 环容量：超过 cap 丢弃最旧的
+        for i in 0..200 {
+            let mut s = b.clone();
+            s.at_unix = i;
+            SysSample::push(&mut hist, s, 150);
+        }
+        assert_eq!(hist.len(), 150);
+    }
+}
+
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    #[test]
+    fn action_run_lifecycle_and_recent_order() {
+        let mut st = OpsState::default();
+        // 未登记的动作：查不到状态
+        assert!(action_state_in(&st, "m1", "磁盘用量").is_none());
+        // 登记执行中 → 落定成功
+        record_action_start_st(&mut st, "m1", "磁盘用量");
+        assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Running));
+        record_action_end_st(&mut st, "m1", "磁盘用量", true, "exit 0");
+        assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Ok));
+        // 失败落定
+        record_action_start_st(&mut st, "m1", "系统日志 200 行");
+        record_action_end_st(&mut st, "m1", "系统日志 200 行", false, "exit 1");
+        assert_eq!(action_state_in(&st, "m1", "系统日志 200 行"), Some(ActionStatus::Failed));
+        // 未登记过的动作不误写（record_end 守卫）
+        record_action_end_st(&mut st, "m1", "从没点过的动作", true, "exit 0");
+        assert!(action_state_in(&st, "m1", "从没点过的动作").is_none());
+        // recent：新→旧排序，按机器隔离
+        st.action_runs.get_mut(&action_key("m1", "磁盘用量")).unwrap().at_unix = 100;
+        st.action_runs.get_mut(&action_key("m1", "系统日志 200 行")).unwrap().at_unix = 200;
+        record_action_start_st(&mut st, "m2", "磁盘用量");
+        let r1 = recent_actions(&st, "m1");
+        let r3 = recent_actions(&st, "m3");
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r1[0].0, "系统日志 200 行", "新的在前");
+        assert!(r3.is_empty());
+    }
+}

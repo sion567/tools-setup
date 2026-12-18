@@ -637,6 +637,11 @@ impl App {
             self.state.settings.proxy
         );
         let batch_id = self.batch_ctx.as_ref().map(|b| b.id).unwrap_or(0);
+        // 运维台动作（ops-* 作业，指标采样除外）：登记"执行中"，
+        // 收尾在 handle_finished 落定为按钮旁的 ✓/✗（系统速查/Docker/K8s/维护页共用）
+        if step_tag.starts_with("ops-") && step_tag != "ops-sysstat" {
+            crate::ui::ops::record_action_start(self, &machine_id, &title);
+        }
         let job_id =
             self.jobs
                 .spawn(self.pool.clone(), machine, title, req, uploads);
@@ -1051,14 +1056,17 @@ impl App {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| mid.clone());
         let is_console = step_tag.starts_with("kvm-console");
-        // 宿主机活性探测是页面自动刷新用的后台检查：不归档、不入历史、失败不弹错
+        // 宿主机活性探测 / 系统指标采样是页面自动刷新用的后台检查：
+        // 不归档、不入历史、失败不弹错（每几秒一次，入了历史就是刷屏）
         let is_host_probe = step_tag == "kvm-host-probe";
-        let archive_text = if is_console || is_host_probe {
+        let is_sysstat = step_tag == "ops-sysstat";
+        let is_background = is_host_probe || is_sysstat;
+        let archive_text = if is_console || is_background {
             String::new()
         } else {
             format!("{out_text}{msg}")
         };
-        let log_name = if is_host_probe {
+        let log_name = if is_background {
             String::new()
         } else {
             self.history
@@ -1095,7 +1103,7 @@ impl App {
                 _ => base_summary.clone(),
             }
         };
-        let _ = if is_host_probe {
+        let _ = if is_background {
             None
         } else {
             Some(self.history.insert(&NewJob {
@@ -1112,7 +1120,11 @@ impl App {
             }))
         };
         // 失败即时提醒（巡检等静默批次除外，那些已有专门提示）
-        if status == crate::history::S_FAILED && !is_console && !is_host_probe && self.patrol_pending == 0 {
+        if status == crate::history::S_FAILED
+            && !is_console
+            && !is_background
+            && self.patrol_pending == 0
+        {
             let name = self.state.machine(&mid).map(|m| m.name.clone()).unwrap_or_default();
             self.toast(format!("失败：{name} · {title}"));
         }
@@ -1124,6 +1136,33 @@ impl App {
             }
             self.toast("串行控制台已断开");
             return;
+        }
+
+        // ---- 特殊 tag：实时监控的系统指标采样（入图表历史，静默） ----
+        if step_tag == "ops-sysstat" {
+            self.ops.sysstat.inflight = false;
+            if matches!(
+                status,
+                crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
+            ) {
+                if let Some(s) = crate::ui::ops::parse_sysstat(&out_text) {
+                    let hist = self.ops.sysstat.hist.entry(mid.clone()).or_default();
+                    crate::ui::ops::SysSample::push(hist, s, 150);
+                    self.ops.sysstat.last_err.clear();
+                }
+            } else {
+                self.ops.sysstat.last_err = "采集失败：机器连不上或输出异常".into();
+            }
+            return;
+        }
+
+        // ---- 特殊 tag：运维台动作收尾——落定按钮旁的 ✓/✗（sysstat 高频采样除外） ----
+        if step_tag.starts_with("ops-") && step_tag != "ops-sysstat" {
+            let ok = matches!(
+                status,
+                crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
+            );
+            crate::ui::ops::record_action_end(self, &mid, &title, ok, &base_summary);
         }
 
         // ---- 特殊 tag：运维台作业 ----

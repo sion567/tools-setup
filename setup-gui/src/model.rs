@@ -59,9 +59,13 @@ pub struct DistroInfo {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct HealthReport {
+    /// 真直连可达（已绕过机器自身的代理环境变量测得）
     pub direct_ok: bool,
     pub proxy_ok: bool,
+    /// 机器自身配置了代理（环境变量 / apt 配置 / /etc/environment）
+    pub has_proxy_env: bool,
     pub detail: String,
     pub checked_at: String,
 }

@@ -243,7 +243,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         app.wizard.expanded.insert(step.id.clone());
                     }
                 }
-                // 体检驱动的代理建议徽标
+                // 体检驱动的代理建议徽标：真直连（已绕过机器自身代理）才建议跳过
                 if step.suggest_skip_if_direct {
                     if let Some(h) = &m.health {
                         if h.direct_ok {
@@ -255,10 +255,17 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                             );
                         } else if h.proxy_ok {
                             ui.label(
-                                egui::RichText::new(" 建议执行 ")
+                                egui::RichText::new(" 直连不通·代理可用·建议执行 ")
                                     .size(14.0)
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(210, 140, 40)),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(" 直连与代理均不通·先查网络 ")
+                                    .size(14.0)
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(200, 70, 70)),
                             );
                         }
                     }

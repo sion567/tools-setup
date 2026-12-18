@@ -44,17 +44,23 @@ pub const DETECT_CMD: &str = concat!(
     "echo ---HOST---; uname -n 2>/dev/null; uname -r 2>/dev/null"
 );
 
-/// 连通性体检：直连 + 代理
+/// 连通性体检：真直连（强制绕过机器自身的代理环境变量）+ 代理 TCP/HTTP + 机器代理配置探测。
+/// 注意 DIRECT 必须带 --noproxy '*'：否则 curl 会继承机器的 http_proxy 环境变量，
+/// "直连测试"变成"经机器自己的代理"，把代理的 CONNECT 应答误判成直连成功。
 pub fn health_cmd(health_url: &str, proxy: &crate::settings::ProxyConfig) -> String {
     let proxy_url = proxy.http_url();
     format!(
         concat!(
             "echo ---DIRECT---; ",
-            "curl -sI --connect-timeout 5 --max-time 8 '{url}' 2>&1 | head -1; ",
+            "curl -sI --noproxy '*' --connect-timeout 5 --max-time 8 '{url}' 2>&1 | head -1; ",
             "echo ---PROXYTCP---; ",
             "timeout 3 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null && echo OPEN || echo CLOSED; ",
             "echo ---PROXY---; ",
             "curl -sI --connect-timeout 5 --max-time 8 -x '{proxy_url}' '{url}' 2>&1 | head -1; ",
+            "echo ---PROXYENV---; ",
+            "(env 2>/dev/null | grep -iE '^(https?_proxy|all_proxy|no_proxy)='; ",
+            "grep -rih 'Proxy' /etc/apt/apt.conf.d/ 2>/dev/null | head -2; ",
+            "grep -i proxy /etc/environment 2>/dev/null | head -2) | head -6; ",
             "echo ---END---"
         ),
         url = health_url,
@@ -90,17 +96,30 @@ pub fn parse_health(output: &str) -> crate::model::HealthReport {
     let direct = get("---DIRECT---");
     let proxy_tcp = get("---PROXYTCP---");
     let via_proxy = get("---PROXY---");
-    crate::model::HealthReport {
+    // 机器自身是否配置了代理（环境变量 / apt 配置 / /etc/environment）——
+    // 有配置时"直连"结论若为真，也是绕过代理后的真直连
+    let proxy_env_raw = output
+        .split("---PROXYENV---")
+        .nth(1)
+        .unwrap_or("")
+        .split("---END---")
+        .next()
+        .unwrap_or("");
+    let has_proxy_env = proxy_env_raw.lines().map(str::trim).any(|l| !l.is_empty());
+    let h = crate::model::HealthReport {
         direct_ok: direct.contains("HTTP/"),
         proxy_ok: proxy_tcp.contains("OPEN") && via_proxy.contains("HTTP/"),
+        has_proxy_env,
         detail: format!(
-            "直连: {}; 代理端口: {}; 走代理: {}",
+            "直连: {}; 代理端口: {}; 走代理: {}; 机器代理配置: {}",
             if direct.is_empty() { "无响应" } else { &direct },
             proxy_tcp,
-            if via_proxy.is_empty() { "无响应" } else { &via_proxy }
+            if via_proxy.is_empty() { "无响应" } else { &via_proxy },
+            if has_proxy_env { "有" } else { "无" }
         ),
         checked_at: crate::util::now_string(),
-    }
+    };
+    h
 }
 
 /// 国内软件源 / Docker 加速域名（按后缀匹配）；均为 GBK 安全字面量
@@ -1344,6 +1363,26 @@ mod tests {
 
         let hout3 = "---DIRECT---\n\n---PROXYTCP---\nCLOSED\n---PROXY---\n\n---END---";
         assert_eq!(parse_health(hout3).proxy_needed(), None);
+
+        // 91 场景回归：DIRECT 不带 --noproxy 时会拿到代理的 CONNECT 应答
+        // （"HTTP/1.0 200 Connection established"）。GUI 采集端已强制 --noproxy，
+        // 这里验证"机器代理配置探测"可识别、体检详情带配置标记。
+        // 注：代理应答若混进来也不影响 proxy_needed 的结论（详见 health_cmd 注释）
+        let h91 = parse_health(
+            "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.0 200 Connection established\n\
+             ---PROXYENV---\nhttp_proxy=http://192.168.40.1:3128\nhttps_proxy=http://192.168.40.1:3128\n---END---",
+        );
+        assert!(h91.has_proxy_env, "机器代理配置应被识别");
+        assert!(h91.detail.contains("机器代理配置: 有"));
+        assert_eq!(h91.proxy_needed(), Some(true));
+
+        // 真直连可达 + 无代理配置 → 建议跳过
+        let h4 = parse_health(
+            "---DIRECT---\nHTTP/2 200\n---PROXYTCP---\nCLOSED\n---PROXY---\n\n---PROXYENV---\n\n---END---",
+        );
+        assert!(h4.direct_ok && !h4.has_proxy_env);
+        assert!(h4.detail.contains("机器代理配置: 无"));
+        assert_eq!(h4.proxy_needed(), Some(false));
     }
 
     #[test]
