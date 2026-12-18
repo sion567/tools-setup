@@ -219,7 +219,9 @@ impl HealthReport {
         if self.direct_ok {
             Some(false) // 直连可达：代理建议跳过
         } else if self.proxy_ok {
-            Some(true) // 只有代理能出网：建议执行
+            // 代理能出网：机器没配置过代理 → 建议执行；
+            // 已配置且可用 → 无需重复执行（重复只会重写相同配置）
+            Some(!self.has_proxy_env)
         } else {
             None // 都不通：由用户判断
         }

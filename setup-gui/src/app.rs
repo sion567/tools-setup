@@ -1214,6 +1214,13 @@ impl App {
         // ---- 特殊 tag：KVM 虚拟机清单 ----
         if step_tag == "kvm-inventory" {
             self.kvm.inventory_loading = false;
+            // 网桥列表与 virsh 清单相互独立（sysfs 直读），清单为空也要保存：
+            // 创建虚拟机的网络下拉据此判断 br0 是否已创建。
+            // 标记缺失（SSH 失败等半截输出）时不动缓存，避免把失败误判成"没有网桥"
+            if out_text.contains("---BRIDGES---") {
+                let bridges = crate::ui::kvm::parse_bridges(&out_text);
+                self.kvm.bridges.insert(mid.clone(), bridges);
+            }
             let vms = crate::ui::kvm::parse_inventory(&out_text);
             // 防抖：libvirtd 瞬时抖动可能返回空/残缺清单，此时不覆盖缓存（否则 VM 凭空消失）
             if vms.is_empty() {

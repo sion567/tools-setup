@@ -2,7 +2,8 @@
 //!
 //! 除脚本封装的动作外，本页内置「虚拟机清单」：
 //! 组合 virsh list --all --name / domstate / domifaddr / 磁盘文件大小 拉取
-//! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行；行按钮下发
+//! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行、网桥列表一段（创建虚拟机的
+//! 网络下拉据此置灰未创建的桥）；行按钮下发
 //! 启动/关机/控制台/快照/克隆/删除（删除可选先打快照，仍走红色确认）。
 //! 串行控制台 = virsh console 经既有 PTY 作业系统（任务历史/取消白送）。
 
@@ -18,6 +19,9 @@ pub struct KvmState {
     pub inventory_at: BTreeMap<String, i64>,
     /// machine_id -> 宿主镜像目录存储行（df -h）
     pub storage: BTreeMap<String, String>,
+    /// machine_id -> 探测到的网桥名（清单刷新时顺带 sysfs 探测；创建虚拟机的
+    /// 网络下拉据此判断 br0 是否已创建）。无此条目 = 未探测过，下拉回退静态选项
+    pub bridges: BTreeMap<String, Vec<String>>,
     pub inventory_loading: bool,
     /// 侧栏机器树里展开的宿主机（machine_id）
     pub tree_expanded: std::collections::BTreeSet<String>,
@@ -161,8 +165,11 @@ pub struct CloneDialog {
     pub dst: String,
 }
 
-/// 清单组合命令：每台 VM 一行 `名称|状态|IP|MAC|磁盘`，末尾 ---STORAGE--- 存储行
-pub const VM_INVENTORY_CMD: &str = r#"echo '---VMINV---'; for vm in $(virsh list --all --name 2>/dev/null | grep -v '^$'); do state=$(virsh domstate "$vm" 2>/dev/null); line=$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}'); mac=$(echo $line | awk '{print $1}'); ip=$(echo $line | awk '{print $2}'); disk=$(ls -lh /var/lib/libvirt/images/$vm.qcow2 2>/dev/null | awk '{print $5}'); echo "$vm|$state|$ip|$mac|${disk:-N/A}"; done; echo '---STORAGE---'; df -h /var/lib/libvirt/images 2>/dev/null | tail -1"#;
+/// 清单组合命令：每台 VM 一行 `名称|状态|IP|MAC|磁盘`，末尾 ---STORAGE--- 存储行、
+/// ---BRIDGES--- 网桥行（创建虚拟机的网络下拉据此判断 br0 是否已创建）。
+/// 网桥用 sysfs 直读（/sys/class/net/*/bridge 存在即网桥），不依赖 virsh，
+/// libvirtd 抖动时也拿得到
+pub const VM_INVENTORY_CMD: &str = r#"echo '---VMINV---'; for vm in $(virsh list --all --name 2>/dev/null | grep -v '^$'); do state=$(virsh domstate "$vm" 2>/dev/null); line=$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}'); mac=$(echo $line | awk '{print $1}'); ip=$(echo $line | awk '{print $2}'); disk=$(ls -lh /var/lib/libvirt/images/$vm.qcow2 2>/dev/null | awk '{print $5}'); echo "$vm|$state|$ip|$mac|${disk:-N/A}"; done; echo '---STORAGE---'; df -h /var/lib/libvirt/images 2>/dev/null | tail -1; echo '---BRIDGES---'; for d in $(ls /sys/class/net 2>/dev/null); do [ -d "/sys/class/net/$d/bridge" ] && echo "$d"; done"#;
 
 pub fn parse_inventory(out: &str) -> Vec<VmInfo> {
     let body = out.split("---VMINV---").nth(1).unwrap_or("");
@@ -192,9 +199,23 @@ pub fn parse_storage(out: &str) -> String {
     let body = out.split("---STORAGE---").nth(1).unwrap_or("");
     body.lines()
         .map(str::trim)
+        // 遇到下一个段标记（---BRIDGES---）即止：df 无输出时不至于把后续段内容当存储行
+        .take_while(|l| !l.starts_with("---"))
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+/// 从 ---BRIDGES--- 段提取宿主机网桥名（创建虚拟机的网络下拉据此判断 br0 是否已创建）。
+/// 返回空只表示"段内没有网桥"；"段缺失"（旧格式/命令失败）由调用方用
+/// 输出里是否含 ---BRIDGES--- 标记区分，二者语义不同：前者可置灰桥接项，后者保持静态选项
+pub fn parse_bridges(out: &str) -> Vec<String> {
+    let body = out.split("---BRIDGES---").nth(1).unwrap_or("");
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
 }
 
 /// 从 oslist 输出提取 os-variant 短 ID，供创建虚拟机的下拉候选。
@@ -261,6 +282,34 @@ pub(crate) fn param_dynamic_options(
                 opts.push((n.iface.clone(), label));
             }
             if opts.is_empty() { None } else { Some(opts) }
+        }
+        _ => None,
+    }
+}
+
+/// 步骤 Select 参数的动态选项（值, 标签, 是否可选）。None = 未探测过，回退静态选项。
+/// * kvm-create 的 net：点「刷新」清单后按本机网桥探测结果调整——
+///   br0 不存在时桥接项置灰并在标签注明原因。选了也会被脚本拒绝
+///   （kvm-setup.sh: bridge does not exist），与其让用户撞报错不如直接标出来
+pub(crate) fn param_dynamic_select_options(
+    app: &App,
+    machine_id: &str,
+    step_id: &str,
+    key: &str,
+) -> Option<Vec<(String, String, bool)>> {
+    match (step_id, key) {
+        ("kvm-create", "net") => {
+            let bridges = app.kvm.bridges.get(machine_id)?;
+            let br0_ok = bridges.iter().any(|b| b == "br0");
+            let bridge_label = if br0_ok {
+                "桥接 br0".to_string()
+            } else {
+                "桥接 br0（未创建，需先执行「桥接网卡 → br0」）".to_string()
+            };
+            Some(vec![
+                ("--bridge br0".to_string(), bridge_label, br0_ok),
+                ("--nat".to_string(), "NAT".to_string(), true),
+            ])
         }
         _ => None,
     }
@@ -565,10 +614,10 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
         if app.kvm.inventory_loading {
             ui.spinner();
         }
-        if ui.button("刷新").on_hover_text("virsh list + domstate + domifaddr + 磁盘大小 + df").clicked() {
+        if ui.button("刷新").on_hover_text("virsh list + domstate + domifaddr + 磁盘大小 + df + 网桥列表").clicked() {
             refresh_inventory(app, machine_sel);
         }
-        ui.label(egui::RichText::new("NAT 网段（默认 192.168.122.x）只能从宿主机访问；桥接 VM 的 IP 可直接进内网").weak());
+        ui.label(egui::RichText::new("NAT 网段（默认 192.168.122.x）只能从宿主机访问，可用「修改 NAT 网段」步骤调整；桥接 VM 的 IP 可直接进内网").weak());
     });
     if let Some(st) = app.kvm.storage.get(machine_sel) {
         if !st.is_empty() {
@@ -1363,6 +1412,36 @@ vm4|shut off|||N/A
         );
         // 全是横幅/提示 → 空
         assert!(parse_os_variants("(none matched)\nFull list: osinfo-query os\n").is_empty());
+    }
+
+    #[test]
+    fn parse_bridges_and_full_inventory_output() {
+        // 完整清单输出（VM+存储+网桥三段）互不串扰
+        let out = "---VMINV---\nvm1|running|52:54:00:aa:bb|52:54:00:aa:bb|2.0G\n\
+                   ---STORAGE---\n/dev/sda3 98G 12G 81G 13% /var/lib/libvirt/images\n\
+                   ---BRIDGES---\nbr0\nvirbr0\n";
+        assert_eq!(parse_inventory(out).len(), 1);
+        assert_eq!(
+            parse_storage(out),
+            "/dev/sda3 98G 12G 81G 13% /var/lib/libvirt/images"
+        );
+        assert_eq!(parse_bridges(out), vec!["br0", "virbr0"]);
+    }
+
+    #[test]
+    fn parse_bridges_absent_marker_and_empty_section() {
+        // 段缺失（旧格式/命令失败）→ 空；调用方用标记存在与否区分"未探测"与"无网桥"
+        assert!(parse_bridges("virsh: command not found").is_empty());
+        assert!(parse_bridges("---VMINV---\n---STORAGE---\n/dev/x 1\n").is_empty());
+        // 段在但没有网桥（未做桥接、默认 NAT 网络也未启动）→ 空表
+        assert!(parse_bridges("---VMINV---\n---BRIDGES---\n").is_empty());
+    }
+
+    #[test]
+    fn parse_storage_does_not_leak_bridges_section() {
+        // df 无输出（镜像目录不存在）时不能把 ---BRIDGES--- 段的内容当存储行
+        let out = "---VMINV---\n---STORAGE---\n---BRIDGES---\nbr0\n";
+        assert_eq!(parse_storage(out), "");
     }
 
     fn machine_for_host_filter(ubuntu: bool, probe: Option<crate::model::ProbeReport>) -> crate::model::Machine {

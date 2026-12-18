@@ -1020,6 +1020,21 @@ pub fn builtin_steps() -> Vec<StepDef> {
     bridge.caps = caps(true);
     bridge.description = "宿主机 IP 移到 br0，网络瞬断；netplan 路径有 60 秒回滚，nmcli 路径 GUI 代答 y".into();
 
+    let mut natrange = kvm_base("kvm-natrange", "修改 NAT 网段", 32);
+    natrange.template = "bash {script} natrange {cidr} {dstart} {dend} -y".into();
+    natrange.params = vec![
+        ParamDef::text("cidr", "新网段 CIDR", "192.168.100.0/24", None, true)
+            .with_help("网关=网段+1，DHCP=网段+2 ~ 广播-1（可留空自定义起止）；\
+                与宿主机内网重叠会被拒绝——想让 VM 进内网请用「桥接网卡 → br0」"),
+        ParamDef::text("dstart", "DHCP 起始(可选)", "", Some("--dhcp-start"), false)
+            .with_help("留空=网段+2（如 192.168.100.2）"),
+        ParamDef::text("dend", "DHCP 结束(可选)", "", Some("--dhcp-end"), false)
+            .with_help("留空=广播-1（如 192.168.100.254）"),
+    ];
+    natrange.danger = Danger::Warn;
+    natrange.description = "virsh net-edit 的非交互替代：重写 default NAT 网段并重启网络；\
+        运行中的 NAT VM 要重启才拿新地址；与宿主机内网重叠会被脚本直接拒绝".into();
+
     let mut create = kvm_base("kvm-create", "创建虚拟机", 40);
     create.template = "bash {script} create -n {name} -m {mem} -c {vcpu} -s {disk} -u {vmuser} {vmpass} {osvar} {net} {autostart} {source}".into();
     create.params = vec![
@@ -1033,7 +1048,8 @@ pub fn builtin_steps() -> Vec<StepDef> {
             .with_help("留空=自动生成（完成后从输出捕获并显示）"),
         ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true)
             .with_help("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）"),
-        ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0),
+        ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0)
+            .with_help("点「刷新」虚拟机清单后自动探测本机网桥：br0 不存在时桥接项置灰并默认选 NAT"),
         ParamDef::checkbox("autostart", "宿主机开机自启", false, "--autostart"),
         ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
             .with_help("留空=清华 TUNA 的 Ubuntu 24.04 官方云镜像"),
@@ -1367,14 +1383,28 @@ mod tests {
         // 91 场景回归：DIRECT 不带 --noproxy 时会拿到代理的 CONNECT 应答
         // （"HTTP/1.0 200 Connection established"）。GUI 采集端已强制 --noproxy，
         // 这里验证"机器代理配置探测"可识别、体检详情带配置标记。
-        // 注：代理应答若混进来也不影响 proxy_needed 的结论（详见 health_cmd 注释）
         let h91 = parse_health(
             "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.0 200 Connection established\n\
              ---PROXYENV---\nhttp_proxy=http://192.168.40.1:3128\nhttps_proxy=http://192.168.40.1:3128\n---END---",
         );
         assert!(h91.has_proxy_env, "机器代理配置应被识别");
         assert!(h91.detail.contains("机器代理配置: 有"));
-        assert_eq!(h91.proxy_needed(), Some(true));
+        // 已配置代理且代理可用 → 无需重复执行（自动勾选也不该再勾）
+        assert_eq!(h91.proxy_needed(), Some(false));
+
+        // 代理可用但机器没配置过（无 PROXYENV）→ 建议执行
+        let hnew = parse_health(
+            "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.1 200 OK\n---PROXYENV---\n\n---END---",
+        );
+        assert!(!hnew.has_proxy_env);
+        assert_eq!(hnew.proxy_needed(), Some(true));
+
+        // 配置了代理但验证失败（代理服务/凭据问题）→ 由用户判断
+        let hbroken = parse_health(
+            "---DIRECT---\n\n---PROXYTCP---\nCLOSED\n---PROXY---\n\n---PROXYENV---\nhttp_proxy=http://x:1\n---END---",
+        );
+        assert!(hbroken.has_proxy_env && !hbroken.proxy_ok);
+        assert_eq!(hbroken.proxy_needed(), None);
 
         // 真直连可达 + 无代理配置 → 建议跳过
         let h4 = parse_health(

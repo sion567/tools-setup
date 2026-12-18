@@ -9,6 +9,7 @@
 #   kvm-setup.sh oslist                # 列出本机能指定的系统代号（create 的 -o 值）
 #   kvm-setup.sh install [--gui]       # 安装 qemu-kvm + libvirt（--gui 加图形界面）
 #   kvm-setup.sh bridge -i ens18       # 桥接宿主机网卡 -> br0（VM 直接进内网）
+#   kvm-setup.sh natrange 192.168.100.0/24   # 修改 default NAT 网段（勿与内网重叠）
 #   kvm-setup.sh create -n vm1 --cloud # 创建 VM（cloud-init 自动注入账号密码）
 #   kvm-setup.sh list | console NAME | start NAME | stop NAME [-f]
 #   kvm-setup.sh destroy NAME [-y]     # ⚠️ 永久删除 VM + 磁盘，不是停机！
@@ -41,7 +42,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.11"
+VERSION="1.12"
 
 # 调试模式: sudo DEBUG=1 bash kvm-setup.sh <action> ... 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -85,6 +86,16 @@ need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "'$1' not found - run: kvm-setup.sh install"
 }
 
+# IPv4 <-> 32 位整数互转（natrange 的网段计算用；bash 64 位整型足够）
+ip2int() {
+    local IFS=.
+    set -- $1
+    echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))
+}
+int2ip() {
+    echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"
+}
+
 # 帮助信息：保持英文输出（服务器终端中文乱码问题）
 usage() {
     echo "kvm-setup.sh v$VERSION"
@@ -95,6 +106,9 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   oslist               list OS variants (-o) supported by this host
   install [--gui]      install qemu + libvirt stack (+virt-manager GUI)
   bridge -i <nic>      bridge host NIC -> br0 (VMs join the LAN)
+  natrange <CIDR>      rewrite the default NAT network range, e.g. 192.168.100.0/24
+                       options: [--dhcp-start IP] [--dhcp-end IP] [-y]
+                       (must NOT overlap the host LAN - use bridge for that)
   unbridge [-b br0]    undo the bridge (NIC back to direct IP)
   create -n vm1 --cloud [URL] | --iso FILE
       options: [-m MB] [-c CPU] [-s GB] [-u user] [-p pass]
@@ -539,6 +553,116 @@ EOF
     fi
 }
 
+# ---------- natrange：重写 default NAT 网段 ----------
+# virsh net-edit 是交互式编辑器，脚本/GUI 用不了；这里 dumpxml + sed 改写
+# IPv4 <ip> 行和 dhcp <range> 行后 define 回去。NAT 网段绝不允许和宿主机
+# 所在内网重叠（路由表出现两条同网段路由 + 网关地址撞车，故障极难排查），
+# 重叠直接拒绝——想让 VM 进内网应该走 bridge，而不是把 NAT 改成内网段。
+do_natrange() {
+    need_root "$@"
+    need_cmd virsh
+    local cidr="" dstart="" dend="" assume=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) assume=1 ;;
+            --dhcp-start) dstart=$2; shift 2 ;;
+            --dhcp-end) dend=$2; shift 2 ;;
+            *) if [ -z "$cidr" ]; then cidr=$1; else die "natrange: unexpected extra arg $1"; fi ;;
+        esac
+        shift
+    done
+    [ -n "$cidr" ] || die "natrange: missing CIDR (example: natrange 192.168.100.0/24)"
+    virsh net-info default >/dev/null 2>&1 \
+        || die "NAT network 'default' not defined (KVM installed? run: kvm-setup.sh install)"
+
+    # ---- CIDR -> 网段/网关/DHCP 范围（网关=网段+1，DHCP=网段+2 ~ 广播-1）----
+    # 输入的主机位被掩掉：192.168.100.55/24 等价于 192.168.100.0/24
+    local ip_part="${cidr%%/*}" prefix="${cidr#*/}" o
+    [[ "$cidr" == */* ]] || die "natrange: '$cidr' is not CIDR (expect a.b.c.d/24)"
+    [[ "$ip_part" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "natrange: bad IP '$ip_part'"
+    for o in ${ip_part//./ }; do
+        [ "$o" -ge 0 ] 2>/dev/null && [ "$o" -le 255 ] 2>/dev/null \
+            || die "natrange: bad octet '$o' in '$ip_part'"
+    done
+    [[ "$prefix" =~ ^[0-9]+$ ]] && [ "$prefix" -ge 8 ] && [ "$prefix" -le 30 ] \
+        || die "natrange: bad prefix '$prefix' (expect 8-30, e.g. /24)"
+
+    local addr net mask bcast gw
+    addr=$(ip2int "$ip_part")
+    mask=$(( 0xFFFFFFFF << (32 - prefix) & 0xFFFFFFFF ))
+    net=$(( addr & mask ))
+    bcast=$(( net + (1 << (32 - prefix)) - 1 ))
+    gw=$(int2ip $(( net + 1 )))
+    dstart=${dstart:-$(int2ip $(( net + 2 )))}
+    dend=${dend:-$(int2ip $(( bcast - 1 )))}
+    local dv
+    for dv in "$dstart" "$dend"; do
+        [[ "$dv" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "natrange: bad DHCP IP '$dv'"
+        [ "$(ip2int "$dv")" -ge $(( net + 2 )) ] && [ "$(ip2int "$dv")" -le $(( bcast - 1 )) ] \
+            || die "natrange: $dv outside the new network ($(int2ip $((net+2)))..$(int2ip $((bcast-1))))"
+    done
+    [ "$(ip2int "$dstart")" -le "$(ip2int "$dend")" ] || die "natrange: dhcp-start > dhcp-end"
+
+    # ---- 与宿主机内网重叠检查（当前 NAT 网桥 virbr* 本身会被替换掉，排除）----
+    local dst rip rpre rnet rbcast
+    while read -r dst; do
+        [ -n "$dst" ] || continue
+        rip="${dst%%/*}"; rpre="${dst#*/}"
+        [[ "$rip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+        rnet=$(( $(ip2int "$rip") & (0xFFFFFFFF << (32 - rpre) & 0xFFFFFFFF) ))
+        rbcast=$(( rnet + (1 << (32 - rpre)) - 1 ))
+        if [ "$net" -le "$rbcast" ] && [ "$rnet" -le "$bcast" ]; then
+            die "natrange: $cidr overlaps host subnet $dst - NAT must NOT share the LAN range.
+     (routing conflict + gateway collision; VMs that belong in the LAN need bridge: kvm-setup.sh bridge -i <nic>)"
+        fi
+    done < <(ip -4 route show | grep -vE 'virbr' | awk '{print $1}')
+
+    local running
+    running=$(virsh list --state-running --name 2>/dev/null | grep -c . || true)
+    if [ "$running" -gt 0 ]; then
+        echo "WARNING: $running running VM(s); NAT VMs lose network until restarted."
+    fi
+
+    if [ "$assume" -ne 1 ]; then
+        if [[ -t 0 ]]; then
+            local reply
+            echo "Rewrite NAT network 'default': gw=$gw dhcp=$dstart..$dend (network restart)."
+            read -r -p "Proceed? [y/N]: " reply
+            case $reply in y|Y) ;; *) die "Cancelled" ;; esac
+        else
+            die "Non-interactive: pass -y to confirm"
+        fi
+    fi
+
+    # ---- 改写 XML：只动 IPv4 <ip> 行和 <range> 行，其余（uuid/bridge/autostart）原样保留 ----
+    mkdir -p "$BACKUP_DIR"
+    virsh net-dumpxml default > "$BACKUP_DIR/default-net-before.xml"
+    echo "Backed up current definition -> $BACKUP_DIR/default-net-before.xml"
+    local tmp
+    tmp=$(mktemp)
+    # family='ipv6' 的 <ip> 行地址不含点分四段，天然不被匹配，双栈网络只改 IPv4 侧
+    virsh net-dumpxml default \
+        | sed -E "s#<ip address='([0-9]{1,3}\.){3}[0-9]{1,3}'[^>]*>#<ip address='$gw' netmask='$(int2ip "$mask")'>#" \
+        | sed -E "s#<range start='[^']+' end='[^']+' ?/>#<range start='$dstart' end='$dend'/>#" > "$tmp"
+    grep -q "address='$gw'" "$tmp" \
+        || die "no <ip> line rewritten (unexpected xml layout) - edit manually: virsh net-edit default"
+    grep -q "start='$dstart'" "$tmp" \
+        || die "no dhcp <range> line rewritten (no dhcp section?) - edit manually: virsh net-edit default"
+
+    # ---- 应用：destroy -> define -> start（define 更新同名持久定义，autostart 链接保留）----
+    virsh net-destroy default >/dev/null 2>&1 || true
+    if ! virsh net-define "$tmp"; then
+        rm -f "$tmp"
+        die "net-define failed (old xml kept at $BACKUP_DIR/default-net-before.xml)"
+    fi
+    rm -f "$tmp"
+    virsh net-start default >/dev/null || die "net-start failed - check: virsh net-dumpxml default"
+    virsh net-autostart default >/dev/null 2>&1 || true
+    echo "[ok] NAT network rewritten: gw=$gw dhcp=$dstart..$dend"
+    echo "     running NAT VMs need a reboot (or re-DHCP) to pick up new addresses"
+    echo "     verify: virsh net-dumpxml default"
+}
+
 # ---------- uninstall：卸载 KVM 本体 ----------
 do_uninstall() {
     need_root "$@"
@@ -936,6 +1060,7 @@ main() {
         oslist|variants) do_oslist ;;
         install)  do_install "$@" ;;
         bridge)   do_bridge "$@" ;;
+        natrange) do_natrange "$@" ;;
         create)   do_create "$@" ;;
         unbridge) do_unbridge "$@" ;;
         uninstall) do_uninstall "$@" ;;

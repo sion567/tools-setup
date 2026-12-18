@@ -243,7 +243,9 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                         app.wizard.expanded.insert(step.id.clone());
                     }
                 }
-                // 体检驱动的代理建议徽标：真直连（已绕过机器自身代理）才建议跳过
+                // 体检驱动的代理建议徽标（四态）：
+                // 真直连 → 跳过；已配置代理且可用 → 无需重复执行；
+                // 代理可用但未配置 → 建议执行；配置了但验证失败 → 先查代理；均不通 → 先查网络
                 if step.suggest_skip_if_direct {
                     if let Some(h) = &m.health {
                         if h.direct_ok {
@@ -253,6 +255,17 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(60, 160, 90)),
                             );
+                        } else if h.proxy_ok && h.has_proxy_env {
+                            ui.label(
+                                egui::RichText::new(" 代理已配置·无需执行 ")
+                                    .size(14.0)
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(60, 180, 190)),
+                            )
+                            .on_hover_text(
+                                "机器上已有代理配置（环境变量/apt），且经代理验证出网可用；\
+                                重复执行只会重写相同配置，无必要",
+                            );
                         } else if h.proxy_ok {
                             ui.label(
                                 egui::RichText::new(" 直连不通·代理可用·建议执行 ")
@@ -260,6 +273,14 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(210, 140, 40)),
                             );
+                        } else if h.has_proxy_env {
+                            ui.label(
+                                egui::RichText::new(" 已配置代理·验证失败·先查代理 ")
+                                    .size(14.0)
+                                    .color(egui::Color32::WHITE)
+                                    .background_color(egui::Color32::from_rgb(200, 120, 60)),
+                            )
+                            .on_hover_text("机器有代理配置但经代理访问体检地址失败：代理服务/凭据/网络可能有问题");
                         } else {
                             ui.label(
                                 egui::RichText::new(" 直连与代理均不通·先查网络 ")
@@ -430,19 +451,62 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                     }
                                 }
                                 ParamType::Select { options } => {
-                                    egui::ComboBox::from_id_salt(("param", machine_id.to_string(), step.id.clone(), p.key.clone()))
-                                        .selected_text(
+                                    // 动态选项（值, 标签, 是否可选）：
+                                    // * kvm-create 的 网络 ← 本机网桥探测（br0 不存在时桥接项置灰）
+                                    // 未探测过的宿主机回退静态选项（全部可选）
+                                    let dyn_opts = crate::ui::kvm::param_dynamic_select_options(
+                                        app, machine_id, &step.id, &p.key,
+                                    );
+                                    let dynamic = dyn_opts.is_some();
+                                    let opts: Vec<(String, String, bool)> =
+                                        dyn_opts.unwrap_or_else(|| {
                                             options
                                                 .iter()
-                                                .find(|(v, _)| *v == val)
-                                                .map(|(_, l)| l.as_str())
-                                                .unwrap_or(&val),
-                                        )
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in options {
-                                                ui.selectable_value(&mut val, v.clone(), l);
-                                            }
+                                                .map(|(v, l)| (v.clone(), l.clone(), true))
+                                                .collect()
                                         });
+                                    // 当前值指向置灰项（默认值或陈旧保存值）→ 自动改选第一个可用项，
+                                    // 不让表单停在必然被脚本拒绝的选项上
+                                    if opts.iter().any(|(v, _, en)| !en && *v == val)
+                                        && let Some((fallback, _, _)) =
+                                            opts.iter().find(|(_, _, en)| *en)
+                                    {
+                                        val = fallback.clone();
+                                    }
+                                    let combo = egui::ComboBox::from_id_salt((
+                                        "param", machine_id.to_string(), step.id.clone(), p.key.clone(),
+                                    ))
+                                    .selected_text(
+                                        opts.iter()
+                                            .find(|(v, _, _)| *v == val)
+                                            .map(|(_, l, _)| l.clone())
+                                            .unwrap_or_else(|| val.clone()),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (v, l, en) in &opts {
+                                            // 置灰项仍显示但不响应点击；Button::selectable =
+                                            // egui 0.38 里 SelectableLabel 的替身
+                                            let resp = ui.add_enabled(
+                                                *en,
+                                                egui::Button::selectable(*v == val, l.clone()),
+                                            );
+                                            if resp.clicked() {
+                                                val = v.clone();
+                                            }
+                                        }
+                                    });
+                                    // help 原本只有 Text 参数渲染（hint_text）；Select 参数改挂
+                                    // ComboBox 的 hover，动态选项的说明优先于静态 help
+                                    let hover = if dynamic {
+                                        "选项按本机网桥探测自动调整（点「刷新」虚拟机清单后更新）"
+                                    } else if !p.help.is_empty() {
+                                        p.help.as_str()
+                                    } else {
+                                        ""
+                                    };
+                                    if !hover.is_empty() {
+                                        combo.response.on_hover_text(hover);
+                                    }
                                 }
                                 ParamType::Checkbox { flag, .. } => {
                                     let mut b = val == "true";
