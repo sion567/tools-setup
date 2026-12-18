@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 pub const NATIVE_DETECT: &str = "detect";
 pub const NATIVE_JOIN_WORKER: &str = "join-worker";
 
-/// KVM 基础三步：归属装机向导（宿主机从"没有 KVM"到"能用"的全部前置动作）。
+/// KVM 基础四步：归属装机向导（宿主机从"没有 KVM"到"能用"的全部前置动作，
+/// osdb-update 是 oslist 的数据源维护，与 oslist 相邻成对）。
 /// 其余 kvm-* 步骤（桥接/创建/生命周期管理）仍只在 KVM 管理页出现。
-pub const KVM_WIZARD_STEPS: [&str; 3] = ["kvm-check", "kvm-oslist", "kvm-install"];
+pub const KVM_WIZARD_STEPS: [&str; 4] = ["kvm-check", "kvm-oslist", "kvm-osdb-update", "kvm-install"];
 
 /// 步骤 id 是否属于 KVM 基础三步（向导/批量页与 KVM 管理页用它划分归属）
 pub fn is_kvm_basic_step(id: &str) -> bool {
@@ -1105,8 +1106,8 @@ pub fn builtin_steps() -> Vec<StepDef> {
               kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node]);
 
     // ---- KVM 系列（Ubuntu 宿主机）----
-    // 基础三步（check/oslist/install）在装机向导展示；其余由 KVM 管理页使用。
-    // 三步 order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。
+    // 基础四步（check/oslist/osdb-update/install）在装机向导展示；其余由 KVM 管理页使用。
+    // order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。
     let kvm_base = |id: &str, title: &str, order: u32| -> StepDef {
         StepDef {
             id: id.into(),
@@ -1311,7 +1312,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         (OFFICIAL, proxy may be needed) 标签与文件大小；URL 不可达（404/断网）当场报错\
         ——创建前就知道会不会 404".into();
 
-    v.extend([check, oslist, imgurl, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
+    v.extend([check, oslist, osdb, imgurl, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
         snapshot, snap_list, snap_restore, snap_delete, clone]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----

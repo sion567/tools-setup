@@ -147,7 +147,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     let registry = app.registry.clone();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for step in &registry {
-            // 向导显示流水线步骤：含 KVM 基础三步（硬件检查/os-variant/安装 KVM）；
+            // 向导显示流水线步骤：含 KVM 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）；
             // 其余 KVM 操作在 KVM 管理页、备份在备份页
             if step.id.starts_with("bk-") {
                 continue;

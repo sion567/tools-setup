@@ -1131,9 +1131,12 @@ do_create() {
             echo "Downloading cloud image (uses proxy env if configured):"
             echo "  $cloud_url"
             echo "  target: $cache  (~350 MB, may take minutes on a slow link)"
-            # 不用 -q: 显示进度条，避免几百 MB 下载时看起来像卡死。
+            # 不用 -q: 要有进度，避免几百 MB 下载时看起来像卡死；但也不能用
+            # bar:force——那是用 \r 原地重绘的 TTY 进度条，GUI 日志按 \n 切成行，
+            # 每次重绘都堆成一行刷屏（满屏 "-Generic-42... 0%[ ] eta 1h41m"）。
+            # dot:mega 每 MB 一个点、按行输出，几百 MB 也只有几行，GUI 里干净。
             # 先下到 .part 临时名，成功后才改名——防止半截文件被缓存误用
-            wget --tries=2 --timeout=30 --progress=bar:force -O "$cache.part" "$cloud_url" \
+            wget --tries=2 --timeout=30 --progress=dot:mega -O "$cache.part" "$cloud_url" \
                 || die "download failed: $cloud_url (proxy configured? re-login after setup-proxy.sh)"
             mv "$cache.part" "$cache"
         fi

@@ -599,7 +599,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             if !step.id.starts_with("kvm-") {
                 continue;
             }
-            // 基础三步（硬件检查/os-variant/安装 KVM）已移入装机向导：
+            // 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）已移入装机向导：
             // 没装 KVM 的机器在 KVM 页根本选不进下拉，装 KVM 的入口必须在向导
             if crate::steps::builtin::is_kvm_basic_step(&step.id) {
                 continue;

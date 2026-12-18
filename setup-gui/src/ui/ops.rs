@@ -424,12 +424,15 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
 // ---------- 实时监控图表（任务管理器性能页风格） ----------
 
 /// 采样命令：全部读 /proc 与 df，无需 sudo，执行 <0.2s。CPU/网速由 GUI 对相邻样本做差。
+/// 分隔符必须加单引号：zsh 默认开启 `=` 文件名展开，裸 `===CPU===` 会被当成
+/// `=命令`（查找名为 `==CPU===` 的程序）→ `zsh:1: ==CPU=== not found`、exit 1。
+/// 单引号在 bash/zsh/sh 下都抑制该展开，输出仍是字面 `===CPU===`，parse_sysstat 不变。
 pub const SYSSTAT_CMD: &str = concat!(
-    "echo ===CPU===; grep '^cpu ' /proc/stat; ",
-    "echo ===MEM===; awk '/MemTotal/{print \"total\",$2}/MemAvailable/{print \"avail\",$2}' /proc/meminfo; ",
-    "echo ===LOAD===; cat /proc/loadavg; ",
-    "echo ===NET===; cat /proc/net/dev; ",
-    "echo ===DISK===; df -kP 2>/dev/null | grep '^/dev/'"
+    "echo '===CPU==='; grep '^cpu ' /proc/stat; ",
+    "echo '===MEM==='; awk '/MemTotal/{print \"total\",$2}/MemAvailable/{print \"avail\",$2}' /proc/meminfo; ",
+    "echo '===LOAD==='; cat /proc/loadavg; ",
+    "echo '===NET==='; cat /proc/net/dev; ",
+    "echo '===DISK==='; df -kP 2>/dev/null | grep '^/dev/'"
 );
 
 /// 一个采样点（原始计数器；CPU%/网速由相邻两点做差得出）
@@ -497,14 +500,63 @@ impl SysSample {
     }
 }
 
+/// 采样间隔与在途看门狗。旁路作业本身有界（连接 8s + 执行 15s ≈ 23s），
+/// 看门狗取 30s 留出余量：作业万一不回调，也不会让 inflight 永久卡死图表。
+pub const SYSSTAT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+pub const SYSSTAT_INFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 每机实时监控：开关 + 采样节流 + 历史环（cap 150 条 ≈ 7.5 分钟 @3s）
 #[derive(Default)]
 pub struct SysStat {
     pub on: bool,
     pub inflight: bool,
+    /// 当前在途采样作业 id：停止监控时精确取消它（不能用 cancel_all_for_machine，
+    /// 那会把同一台机上的云镜像下载等长作业一起取消）。完成时按 id 精确清理。
+    pub job_id: Option<u64>,
     pub last: Option<std::time::Instant>,
     pub hist: BTreeMap<String, std::collections::VecDeque<SysSample>>,
     pub last_err: String,
+}
+
+impl SysStat {
+    /// 切换监控开关。仅在"开→关"时复位在途状态并返回需要取消的作业 id。
+    pub(crate) fn toggle(&mut self) -> Option<u64> {
+        self.on = !self.on;
+        if self.on {
+            None
+        } else {
+            self.inflight = false;
+            self.last = None;
+            self.last_err.clear();
+            self.job_id.take()
+        }
+    }
+
+    /// 作业收尾：仅当完成的就是当前在途作业才清状态。
+    /// 防止被取消的旧作业迟到收尾时，误清掉用户立刻重启后的新一轮状态。
+    pub(crate) fn finish(&mut self, job_id: u64) {
+        if self.job_id == Some(job_id) {
+            self.job_id = None;
+            self.inflight = false;
+        }
+    }
+}
+
+/// 纯判定：本次帧是否该下发采样。inflight 超过看门狗视为卡住（放行重试），
+/// 避免任何意外让监控永久停摆。抽成纯函数便于单测边界。
+pub(crate) fn sysstat_should_poll(
+    last: Option<std::time::Instant>,
+    inflight: bool,
+    now: std::time::Instant,
+) -> bool {
+    let due = last
+        .map(|t| now.saturating_duration_since(t) >= SYSSTAT_POLL_INTERVAL)
+        .unwrap_or(true);
+    let stuck = inflight
+        && last
+            .map(|t| now.saturating_duration_since(t) >= SYSSTAT_INFLIGHT_TIMEOUT)
+            .unwrap_or(false);
+    due && (!inflight || stuck)
 }
 
 /// 解析 SYSSTAT_CMD 输出；结构缺失返回 None
@@ -594,8 +646,8 @@ pub fn parse_sysstat(out: &str) -> Option<SysSample> {
 }
 
 /// 采样下发（不走 sudo：读 /proc 与 df 都不需要提权）
-fn run_sysstat_poll(app: &mut App, machine_id: &str) {
-    let Some(m) = app.state.machine(machine_id).cloned() else { return };
+fn run_sysstat_poll(app: &mut App, machine_id: &str) -> u64 {
+    let Some(m) = app.state.machine(machine_id).cloned() else { return 0 };
     let req = crate::ssh::ExecRequest {
         command: SYSSTAT_CMD.to_string(),
         stdin_data: String::new(),
@@ -604,7 +656,9 @@ fn run_sysstat_poll(app: &mut App, machine_id: &str) {
         no_output_watchdog: None,
         cancel: None,
     };
-    app.spawn_raw(m, "系统指标采样".into(), "ops-sysstat".into(), req, vec![]);
+    // 关键：旁路连接。普通 spawn 会让采样排在共享连接锁后面——创建 VM 下载云镜像
+    // 时锁被长时间独占，采样作业一直拿不到连接 → inflight 不复位 → 图表永远空白。
+    app.spawn_side_raw(m, "系统指标采样".into(), "ops-sysstat".into(), req)
 }
 
 // ---------- 动作执行状态（哪个动作执行了、结果如何） ----------
@@ -1656,8 +1710,11 @@ fn render_charts(app: &mut App, ui: &mut egui::Ui) {
             .on_hover_text("每 3 秒采样一次（读 /proc 与 df，只读），曲线只在本页显示期间滚动")
             .clicked()
         {
-            app.ops.sysstat.on = !on;
-            app.ops.sysstat.last_err.clear();
+            // 停止时精确取消在途采样：否则作业会在池里排队（等长作业释放连接），
+            // 迟迟不结束 → running 计数卡住 → 机器树一直显示"运行中×N"。
+            if let Some(jid) = app.ops.sysstat.toggle() {
+                app.jobs.cancel_job(jid);
+            }
         }
         let n = app.ops.sysstat.hist.get(&sel0).map(|h| h.len()).unwrap_or(0);
         ui.label(
@@ -1680,26 +1737,33 @@ fn render_charts(app: &mut App, ui: &mut egui::Ui) {
 
     let hist = app.ops.sysstat.hist.get(&sel0).cloned().unwrap_or_default();
     if app.ops.sysstat.on && !sel0.is_empty() {
-        let due = app
-            .ops
-            .sysstat
-            .last
-            .map(|t| t.elapsed() >= Duration::from_secs(3))
-            .unwrap_or(true);
-        if due && !app.ops.sysstat.inflight {
+        let now = std::time::Instant::now();
+        if sysstat_should_poll(app.ops.sysstat.last, app.ops.sysstat.inflight, now) {
+            // 上一次采样超过看门狗还没回调 → 判定卡住，放行本次重试
+            if app.ops.sysstat.inflight {
+                app.ops.sysstat.last_err = "上次采样无响应，已自动重试".into();
+            }
             app.ops.sysstat.inflight = true;
-            app.ops.sysstat.last = Some(std::time::Instant::now());
-            run_sysstat_poll(app, &sel0);
+            app.ops.sysstat.last = Some(now);
+            let jid = run_sysstat_poll(app, &sel0);
+            if jid != 0 {
+                app.ops.sysstat.job_id = Some(jid);
+            }
         }
     }
 
     if hist.len() < 2 {
-        ui.label(
-            egui::RichText::new(
-                "（还没有足够的采样点：点「开始监控」，约 6 秒后出现第一条曲线）",
-            )
-            .weak(),
-        );
+        let hint = if app.ops.sysstat.on && !sel0.is_empty() {
+            // 明确区分"正在采"与"没开"，避免长作业期间用户以为图表坏了
+            if app.ops.sysstat.inflight {
+                "（采集中…首次连接建立后约 6 秒出现第一条曲线）"
+            } else {
+                "（等待下次采样，约 3 秒）"
+            }
+        } else {
+            "（还没有足够的采样点：点「开始监控」，约 6 秒后出现第一条曲线）"
+        };
+        ui.label(egui::RichText::new(hint).weak());
         return;
     }
 
@@ -2121,6 +2185,82 @@ mod tests {
 #[cfg(test)]
 mod sysstat_tests {
     use super::*;
+
+    #[test]
+    fn sysstat_toggle_cancels_and_finish_is_id_guarded() {
+        let mut st = SysStat::default();
+        // 开启不做取消
+        assert_eq!(st.toggle(), None);
+        assert!(st.on);
+
+        // 采样在途
+        st.inflight = true;
+        st.last = Some(std::time::Instant::now());
+        st.job_id = Some(7);
+        st.last_err = "旧错误".into();
+
+        // 停止：返回在途 id 供精确取消，清掉在途状态与错误
+        assert_eq!(st.toggle(), Some(7));
+        assert!(!st.on);
+        assert!(!st.inflight);
+        assert!(st.last.is_none());
+        assert!(st.job_id.is_none());
+        assert!(st.last_err.is_empty());
+
+        // 被取消的旧作业 7 迟到收尾：不能误清新一轮（id=9）的状态
+        st.on = true;
+        st.inflight = true;
+        st.job_id = Some(9);
+        st.finish(7);
+        assert!(st.inflight, "旧作业收尾不应清掉新一轮在途标记");
+        assert_eq!(st.job_id, Some(9));
+
+        // 当前作业 9 收尾：正常清理
+        st.finish(9);
+        assert!(!st.inflight);
+        assert!(st.job_id.is_none());
+    }
+
+    #[test]
+    fn sysstat_should_poll_throttle_and_watchdog() {
+        let now = std::time::Instant::now();
+        // 首次立即采
+        assert!(sysstat_should_poll(None, false, now));
+        // 在途时不重复下发
+        assert!(!sysstat_should_poll(Some(now), true, now));
+        // 距上次 <3s 不采
+        assert!(!sysstat_should_poll(
+            Some(now - SYSSTAT_POLL_INTERVAL + std::time::Duration::from_millis(500)),
+            false,
+            now
+        ));
+        // ≥3s 且不在途 → 采
+        assert!(sysstat_should_poll(Some(now - SYSSTAT_POLL_INTERVAL), false, now));
+        // 在途但未到看门狗 → 不采
+        assert!(!sysstat_should_poll(
+            Some(now - SYSSTAT_INFLIGHT_TIMEOUT + std::time::Duration::from_secs(1)),
+            true,
+            now
+        ));
+        // 在途且超过看门狗 → 放行重试（防永久卡死）
+        assert!(sysstat_should_poll(Some(now - SYSSTAT_INFLIGHT_TIMEOUT), true, now));
+        // 时钟回拨用 saturating_duration_since，不 panic
+        assert!(!sysstat_should_poll(Some(now + std::time::Duration::from_secs(10)), true, now));
+    }
+
+    #[test]
+    fn sysstat_cmd_quotes_markers_for_zsh() {
+        // 回归：裸 ===CPU=== 在 zsh（含 oh-my-zsh）下触发 `=` 文件名展开，
+        // 变成查找命令 `==CPU===` 而失败（198 上的现象）。每个分隔符必须单引号包裹。
+        for marker in ["CPU", "MEM", "LOAD", "NET", "DISK"] {
+            assert!(
+                SYSSTAT_CMD.contains(&format!("echo '==={marker}==='")),
+                "marker {marker} must be quoted in SYSSTAT_CMD: {SYSSTAT_CMD}"
+            );
+        }
+        // 不能残留裸标记（引号只加在 echo 参数上，输出仍是 ===CPU=== 给 parse 切分）
+        assert!(!SYSSTAT_CMD.contains("echo ==="), "unquoted marker in {SYSSTAT_CMD}");
+    }
 
     #[test]
     fn parse_sysstat_sample() {

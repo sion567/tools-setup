@@ -190,7 +190,29 @@ impl JobManager {
         let rt = self.rt.clone();
 
         rt.spawn(async move {
-            let _permit = semaphore.acquire_owned().await;
+            // 排队等待必须有上限：并行槽位/共享连接锁被长作业占住时，若无限期等待，
+            // 作业永远不产生 Finished → App.running 永不递减 → 机器树一直显示"运行中×N"。
+            // 超时按 timed_out 收尾，保证事件闭环、计数回落。
+            let _permit = match tokio::time::timeout(
+                Duration::from_secs(ACQUIRE_TIMEOUT_SECS),
+                semaphore.acquire_owned(),
+            )
+            .await
+            {
+                Ok(p) => p.ok(),
+                Err(_) => {
+                    let _ = events_tx.send(JobEvent::Log {
+                        machine_id: machine_id.clone(),
+                        job_id,
+                        text: format!("[ERROR] 等待并行槽位超时（{ACQUIRE_TIMEOUT_SECS}s），作业未执行\n"),
+                    });
+                    let _ = events_tx.send(JobEvent::Finished {
+                        machine_id, job_id, title,
+                        result: Ok(ExecOutcome { exit_code: None, timed_out: true, watchdog_fired: false }),
+                    });
+                    return;
+                }
+            };
             let _ = events_tx.send(JobEvent::Log {
                 machine_id: machine_id.clone(),
                 job_id,
@@ -207,8 +229,101 @@ impl JobManager {
                     Err(e.context("连接失败"))
                 }
                 Ok(conn) => {
-                    let mut guard = conn.lock().await;
-                    run_job(&mut **guard, &req, &uploads, &events_tx, job_id, &machine_id, stdin_rx).await
+                    match tokio::time::timeout(
+                        Duration::from_secs(ACQUIRE_TIMEOUT_SECS),
+                        conn.lock(),
+                    )
+                    .await
+                    {
+                        Ok(mut guard) => {
+                            run_job(&mut **guard, &req, &uploads, &events_tx, job_id, &machine_id, stdin_rx).await
+                        }
+                        Err(_) => {
+                            let _ = events_tx.send(JobEvent::Log {
+                                machine_id: machine_id.clone(),
+                                job_id,
+                                text: format!("[ERROR] 等待机器连接超时（{ACQUIRE_TIMEOUT_SECS}s）：该机有长作业占用，本次未执行\n"),
+                            });
+                            Ok(ExecOutcome { exit_code: None, timed_out: true, watchdog_fired: false })
+                        }
+                    }
+                }
+            };
+
+            let _ = events_tx.send(JobEvent::Finished { machine_id, job_id, title, result });
+        });
+        job_id
+    }
+
+    /// 旁路作业：自建独立连接执行，不占全局并行 permit、也不抢共享连接池的
+    /// per-machine 互斥锁。专供高频只读采样（sysstat）——长作业（云镜像下载）
+    /// 独占共享连接时，走普通 spawn 会永远排在同一把锁后面。
+    /// 事件流（Log/Finished）与普通作业一致，handle_finished 无需区分来源。
+    pub fn spawn_side(
+        &self,
+        pool: Arc<ConnPool>,
+        machine: Machine,
+        title: String,
+        mut req: ExecRequest,
+    ) -> u64 {
+        let job_id = self.next_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        req.cancel = Some(cancel.clone());
+        let (stdin_tx, stdin_rx) = mpsc::channel(8);
+        let events_tx = self.events_tx.clone();
+        let machine_id = machine.id.clone();
+        let machine_name = machine.name.clone();
+
+        if let Ok(mut g) = self.handles.lock() {
+            g.insert(job_id, JobHandle {
+                id: job_id,
+                machine_id: machine_id.clone(),
+                machine_name: machine_name.clone(),
+                title: title.clone(),
+                started_at: std::time::Instant::now(),
+                started_unix: crate::util::now_unix_secs(),
+                cancel: cancel.clone(),
+                stdin_tx: stdin_tx.clone(),
+            });
+        }
+
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let _ = events_tx.send(JobEvent::Log {
+                machine_id: machine_id.clone(),
+                job_id,
+                text: format!("[开始] {title}\n"),
+            });
+
+            // 连接建立必须自带超时：RealSsh::connect 无 connect-timeout，
+            // 纯裸连在不通的网络上会挂好几分钟（本内网无 RST 的已知坑）。
+            let result = match tokio::time::timeout(
+                Duration::from_secs(SIDE_CONNECT_TIMEOUT_SECS),
+                pool.open_side_channel(&machine),
+            )
+            .await
+            {
+                Err(_) => {
+                    let _ = events_tx.send(JobEvent::Log {
+                        machine_id: machine_id.clone(),
+                        job_id,
+                        text: format!("[ERROR] 旁路连接超时（{SIDE_CONNECT_TIMEOUT_SECS}s）\n"),
+                    });
+                    Err(anyhow::anyhow!("旁路连接超时"))
+                }
+                Ok(Err(e)) => {
+                    let _ = events_tx.send(JobEvent::Log {
+                        machine_id: machine_id.clone(),
+                        job_id,
+                        text: format!("[ERROR] 旁路连接失败: {e}\n"),
+                    });
+                    Err(e.context("旁路连接失败"))
+                }
+                Ok(Ok(mut backend)) => {
+                    exec_stream_loop(
+                        &mut *backend, &req, &events_tx, job_id, &machine_id, stdin_rx,
+                    )
+                    .await
                 }
             };
 
@@ -217,6 +332,13 @@ impl JobManager {
         job_id
     }
 }
+
+/// 旁路连接建立超时（秒）。采样是每 3 秒一次的高频只读操作，连接必须快速失败。
+const SIDE_CONNECT_TIMEOUT_SECS: u64 = 8;
+
+/// 普通作业排队等待上限（秒）：等并行槽位、等共享连接锁。
+/// 不设上限会让作业在长作业后面无限排队，永远收不了尾、running 计数卡死。
+const ACQUIRE_TIMEOUT_SECS: u64 = 30;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_job(
@@ -240,6 +362,20 @@ async fn run_job(
         }
         backend.upload_file(&path, &content).await?;
     }
+    exec_stream_loop(backend, req, events_tx, job_id, machine_id, stdin_rx).await
+}
+
+/// 纯执行段：流式收输出 + 超时/看门狗判定。普通作业与旁路作业共用同一份逻辑，
+/// 避免两条路径行为漂移。调用方负责连接与上传。
+#[allow(clippy::too_many_arguments)]
+async fn exec_stream_loop(
+    backend: &mut dyn SshBackend,
+    req: &ExecRequest,
+    events_tx: &std::sync::mpsc::Sender<JobEvent>,
+    job_id: u64,
+    machine_id: &str,
+    stdin_rx: mpsc::Receiver<String>,
+) -> Result<ExecOutcome> {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
     let exec_fut = backend.exec_stream(req, out_tx, stdin_rx);
     tokio::pin!(exec_fut);

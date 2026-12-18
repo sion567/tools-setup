@@ -651,6 +651,24 @@ impl App {
         job_id
     }
 
+    /// 旁路采样作业：走独立 SSH 连接，不占共享连接锁与全局并行 permit。
+    /// 与普通 spawn_raw 一样登记 step_tag/batch/运行计数，handle_finished 完全复用。
+    pub(crate) fn spawn_side_raw(
+        &mut self,
+        machine: Machine,
+        title: String,
+        step_tag: String,
+        req: ExecRequest,
+    ) -> u64 {
+        let machine_id = machine.id.clone();
+        let batch_id = self.batch_ctx.as_ref().map(|b| b.id).unwrap_or(0);
+        let job_id = self.jobs.spawn_side(self.pool.clone(), machine, title, req);
+        self.job_steps.insert(job_id, (machine_id.clone(), step_tag));
+        self.job_batch.insert(job_id, batch_id);
+        *self.running.entry(machine_id).or_insert(0) += 1;
+        job_id
+    }
+
     /// 执行一个步骤（唯一入口；netplan 类操作自动前置预检）
     pub(crate) fn launch_step(&mut self, machine_id: &str, step_id: &str) {
         let Some(step) = self.registry.iter().find(|s| s.id == step_id).cloned() else {
@@ -1024,6 +1042,12 @@ impl App {
 
         let Some((mid, step_tag)) = step_ctx else { return };
 
+        // 宿主机活性探测 / 系统指标采样是页面自动刷新用的后台检查：
+        // 不归档、不入历史、失败不弹错（每几秒一次，入了历史就是刷屏）
+        let is_host_probe = step_tag == "kvm-host-probe";
+        let is_sysstat = step_tag == "ops-sysstat";
+        let is_background = is_host_probe || is_sysstat;
+
         // ---- 可疑连接淘汰 ----
         // 无输出超时/总超时/被取消/异常收场的连接不可信（实测会出现在同一条连接上
         // 后续 exec 永久无输出的情况），直接从池中淘汰；下次执行自动重建（重连 < 1s）。
@@ -1032,7 +1056,9 @@ impl App {
             None => true,
             Some(o) => o.timed_out || o.watchdog_fired || o.exit_code == Some(130),
         };
-        if suspect && !step_tag.starts_with("kvm-console") {
+        // sysstat 走独立旁路连接：它超时/取消不代表共享连接坏了，更不能把长作业
+        // （云镜像下载）正在用的池连接淘汰掉——否则会把创建中的 VM 作业连累断线。
+        if suspect && !step_tag.starts_with("kvm-console") && !is_sysstat {
             let pool = self.pool.clone();
             let mid2 = mid.clone();
             self.jobs.spawn_future(async move { pool.drop_machine(&mid2).await });
@@ -1061,11 +1087,6 @@ impl App {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| mid.clone());
         let is_console = step_tag.starts_with("kvm-console");
-        // 宿主机活性探测 / 系统指标采样是页面自动刷新用的后台检查：
-        // 不归档、不入历史、失败不弹错（每几秒一次，入了历史就是刷屏）
-        let is_host_probe = step_tag == "kvm-host-probe";
-        let is_sysstat = step_tag == "ops-sysstat";
-        let is_background = is_host_probe || is_sysstat;
         let archive_text = if is_console || is_background {
             String::new()
         } else {
@@ -1145,7 +1166,9 @@ impl App {
 
         // ---- 特殊 tag：实时监控的系统指标采样（入图表历史，静默） ----
         if step_tag == "ops-sysstat" {
-            self.ops.sysstat.inflight = false;
+            // 按 id 精确清理：被"停止监控"取消的旧作业迟到收尾时，不该清掉
+            // 用户立刻重启后的新一轮在途状态
+            self.ops.sysstat.finish(job_id);
             if matches!(
                 status,
                 crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
@@ -1155,7 +1178,8 @@ impl App {
                     crate::ui::ops::SysSample::push(hist, s, 150);
                     self.ops.sysstat.last_err.clear();
                 }
-            } else {
+            } else if !canceled {
+                // 用户主动停止监控导致的取消（exit 130）不是故障，不报错
                 self.ops.sysstat.last_err = "采集失败：机器连不上或输出异常".into();
             }
             return;
