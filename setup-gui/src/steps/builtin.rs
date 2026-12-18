@@ -37,7 +37,11 @@ pub const DETECT_CMD: &str = concat!(
     "echo ---KVM---; command -v qemu-system-x86_64 >/dev/null 2>&1 && echo HAS_QEMU; ",
     "[ -e /dev/kvm ] && echo HAS_DEVKVM; ",
     "systemctl is-active libvirtd 2>/dev/null; ",
-    "virsh -c qemu:///system list --all 2>/dev/null | grep -c '^ *[0-9]' || true"
+    "virsh -c qemu:///system list --all 2>/dev/null | grep -c '^ *[0-9]' || true; ",
+    "echo ---CPU---; awk -F: '/model name/{print substr($2,2); exit}' /proc/cpuinfo 2>/dev/null; nproc 2>/dev/null; ",
+    "echo ---MEM---; awk '/MemTotal/{print $2*1024}' /proc/meminfo 2>/dev/null; ",
+    "echo ---DISK---; lsblk -dn -o NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3==\"disk\"'; ",
+    "echo ---HOST---; uname -n 2>/dev/null; uname -r 2>/dev/null"
 );
 
 /// 连通性体检：直连 + 代理
@@ -194,7 +198,7 @@ fn provider_name(host: &str) -> &'static str {
 
 /// 解析探测输出里的现状段落（---NET--- / ---MIRROR--- / ---DOCKER--- / ---ROUTE---）
 pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
-    use crate::model::{NicInfo, ProbeReport};
+    use crate::model::{DiskInfo, NicInfo, ProbeReport};
     let section = |marker: &str| -> String {
         out.split(marker)
             .nth(1)
@@ -235,7 +239,41 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         .next()
         .unwrap_or("");
     let kvm_raw = section("---KVM---");
-    let kvm_raw = kvm_raw.split("---HEALTH---").next().unwrap_or("");
+    let kvm_raw = kvm_raw
+        .split("---CPU---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    // 硬件/系统属性段（CPU 型号与核数 / 内存字节 / 物理磁盘 / 主机名与内核）——
+    // 多为固定不变的属性，右侧属性窗口展示
+    let cpu_raw = section("---CPU---");
+    let cpu_raw = cpu_raw
+        .split("---MEM---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let mem_raw = section("---MEM---");
+    let mem_raw = mem_raw
+        .split("---DISK---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let disk_raw = section("---DISK---");
+    let disk_raw = disk_raw
+        .split("---HOST---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let host_raw = section("---HOST---");
+    let host_raw = host_raw.split("---HEALTH---").next().unwrap_or("");
     let route_line = section("---ROUTE---")
         .split("---NET---")
         .next()
@@ -329,6 +367,33 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
             }
         }
     }
+
+    // 硬件/系统属性
+    let mut cpu_lines = cpu_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    report.cpu_model = cpu_lines.next().unwrap_or("").to_string();
+    report.cpu_cores = cpu_lines
+        .next()
+        .and_then(|l| l.parse::<u32>().ok())
+        .unwrap_or(0);
+    report.mem_total_bytes = mem_raw
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.parse::<u64>().ok())
+        .unwrap_or(0);
+    // lsblk 行：NAME SIZE TYPE MODEL...（TYPE=disk 已由采集端过滤；MODEL 可能含空格）
+    for l in disk_raw.lines() {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if t.len() >= 2 && t.get(2).copied() == Some("disk") {
+            report.disks.push(DiskInfo {
+                name: t[0].to_string(),
+                size: t[1].to_string(),
+                model: if t.len() > 3 { t[3..].join(" ") } else { String::new() },
+            });
+        }
+    }
+    let mut host_lines = host_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    report.hostname = host_lines.next().unwrap_or("").to_string();
+    report.kernel = host_lines.next().unwrap_or("").to_string();
     report
 }
 
@@ -766,8 +831,29 @@ pub fn builtin_steps() -> Vec<StepDef> {
         },
     ];
 
-    // ---- 更新/维护（运维日常动作；order 200+ 排在流水线尾部，按需勾选）----
-    let mut sys_update = StepDef {
+    // ---- 更新/维护（运维日常动作；order 190+ 排在流水线尾部，按需勾选）----
+    let index_update = StepDef {
+        id: "index-update".into(),
+        title: "刷新软件源索引".into(),
+        order: 190,
+        families: both.clone(),
+        roles: vec![],
+        ubuntu_only: false,
+        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} index-update".into(),
+        params: vec![],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Normal,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "只刷新软件源索引（apt-get update / dnf makecache），不升级任何软件包——\
+            高频轻操作，日常随便跑；要升级软件包用「更新系统软件包」".into(),
+        native: false,
+    };
+
+    let sys_update = StepDef {
         id: "sys-update".into(),
         title: "更新系统软件包".into(),
         order: 200,
@@ -784,11 +870,34 @@ pub fn builtin_steps() -> Vec<StepDef> {
         caps: CapFlags::default(),
         suggest_skip_if_direct: false,
         description: "刷新索引并升级全部软件包（deb: apt upgrade 非交互、配置冲突保留原值；\
-            rhel: dnf upgrade）。内核更新后需重启才生效".into(),
+            rhel: dnf upgrade）。**不含内核**——内核更新请用专门的「更新系统内核」步骤（需重启）。\
+            只想刷索引不升级：用「刷新软件源索引」".into(),
         native: false,
     };
 
-    let mut docker_update = StepDef {
+    let kernel_update = StepDef {
+        id: "kernel-update".into(),
+        title: "更新系统内核".into(),
+        order: 230,
+        families: both.clone(),
+        roles: vec![],
+        ubuntu_only: false,
+        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} kernel-update".into(),
+        params: vec![],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Warn,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "单独升级内核（deb: 探测元包 generic/virtual/hwe 等后显式升级 + 固件；\
+            rhel: dnf update kernel*）。**需重启才生效**——建议在可接受的重启窗口执行，\
+            远程重启用运维台的 reboot；旧内核保留，起不来可在 grub 选旧版回退".into(),
+        native: false,
+    };
+
+    let docker_update = StepDef {
         id: "docker-update".into(),
         title: "更新 Docker CE".into(),
         order: 210,
@@ -809,7 +918,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         native: false,
     };
 
-    let mut k8s_update = StepDef {
+    let k8s_update = StepDef {
         id: "k8s-update".into(),
         title: "更新 K8s 组件".into(),
         order: 220,
@@ -837,7 +946,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         native: false,
     };
 
-    v.extend([sys_update, docker_update, k8s_update]);
+    v.extend([index_update, sys_update, docker_update, k8s_update, kernel_update]);
 
     // ---- KVM 系列（Ubuntu 宿主机）----
     // 基础三步（check/oslist/install）在装机向导展示；其余由 KVM 管理页使用。
@@ -883,7 +992,8 @@ pub fn builtin_steps() -> Vec<StepDef> {
     let mut bridge = kvm_base("kvm-bridge", "桥接网卡 → br0", 30);
     bridge.template = "bash {script} bridge -i {iface} -b {br}".into();
     bridge.params = vec![
-        ParamDef::text("iface", "宿主机网卡", "", None, true),
+        ParamDef::text("iface", "宿主机网卡", "", None, true)
+            .with_help("探测后自动带入默认路由网卡；多网卡时是下拉框"),
         ParamDef::text("br", "桥名", "br0", None, true),
     ];
     bridge.pty = true;
@@ -898,10 +1008,12 @@ pub fn builtin_steps() -> Vec<StepDef> {
         ParamDef::text("mem", "内存 MB", "2048", None, true),
         ParamDef::text("vcpu", "vCPU", "2", None, true),
         ParamDef::text("disk", "磁盘 GB", "20", None, true),
-        ParamDef::text("vmuser", "登录用户", "ubuntu", None, true),
+        ParamDef::text("vmuser", "登录用户", "", None, true)
+            .with_help("留空 = 自动带入宿主机的登录账号（打开卡片即填入）"),
         ParamDef::text("vmpass", "登录密码", "", Some("-p"), false)
             .with_help("留空=自动生成（完成后从输出捕获并显示）"),
-        ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true),
+        ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true)
+            .with_help("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）"),
         ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0),
         ParamDef::checkbox("autostart", "宿主机开机自启", false, "--autostart"),
         ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
@@ -1260,6 +1372,10 @@ mod tests {
             "---DOCKER---\nDocker version 27.5.1, build 9f9e405\n",
             "{\"registry-mirrors\": [\"https://docker.m.daocloud.io\", \"https://registry.docker-cn.com\"]}\n",
             "---KVM---\nHAS_QEMU\nHAS_DEVKVM\nactive\n3\n",
+            "---CPU---\nIntel(R) Core(TM) i7-10700 CPU @ 2.90GHz\n16\n",
+            "---MEM---\n33733360896\n",
+            "---DISK---\nsda 100G disk Samsung SSD 860 EVO Basic\nnvme0n1 1.8T disk\n",
+            "---HOST---\nhost-241\n5.15.0-91-generic\n",
             "---HEALTH---\n---DIRECT---\nHTTP/2 301\n"
         );
         let p = parse_probe(out);
@@ -1278,6 +1394,18 @@ mod tests {
         assert!(p.kvm_dev);
         assert_eq!(p.libvirtd, "active");
         assert_eq!(p.vm_count, Some(3));
+        // 硬件/系统属性（多为固定属性，属性窗口展示）
+        assert_eq!(p.cpu_model, "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz");
+        assert_eq!(p.cpu_cores, 16);
+        assert_eq!(p.mem_total_display(), "31.4 GiB");
+        assert_eq!(p.hostname, "host-241");
+        assert_eq!(p.kernel, "5.15.0-91-generic");
+        assert_eq!(p.disks.len(), 2);
+        assert_eq!(p.disks[0].name, "sda");
+        assert_eq!(p.disks[0].size, "100G");
+        assert_eq!(p.disks[0].model, "Samsung SSD 860 EVO Basic");
+        assert_eq!(p.disks[1].model, "", "无型号的虚拟盘 model 为空");
+        assert!(p.cpu_summary().contains("16 核"));
     }
 
     #[test]

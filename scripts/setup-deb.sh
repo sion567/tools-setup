@@ -361,22 +361,78 @@ do_k8s() {
     echo "Next: sudo bash $0 runtime"
 }
 
-# ---------- update: 系统软件包更新（索引 + 全量升级） ----------
-do_update() {
+# ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
+do_index_update() {
     need_root "$@"
     detect_distro
     use_apt_proxy
 
     echo "Refreshing apt index ..."
     apt-get update
-    echo "Upgrading installed packages (non-interactive, keep existing configs) ..."
-    DEBIAN_FRONTEND=noninteractive apt-get -y \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        upgrade
 
     echo ""
-    echo "[ok] system packages upgraded (kernel updates take effect after reboot)"
+    echo "[ok] apt index refreshed (no packages upgraded)"
+}
+
+# ---------- update: 系统软件包更新（索引 + 全量升级，不含内核） ----------
+do_update() {
+    need_root "$@"
+    detect_distro
+    use_apt_proxy
+
+    # 内核族包临时 pin 成 -1（禁止安装/升级），日常升级不碰内核；
+    # 内核更新走专门的 kernel-update（需重启，属计划内操作）。用完即删，不留持久配置
+    local pin="/etc/apt/preferences.d/99-gui-no-kernel"
+    cat > "$pin" <<'EOF'
+Package: /linux-(image|headers|modules|firmware|generic|virtual|lowlatency|signed|kvm|aws|gcp|azure|oem)/
+Pin: release *
+Pin-Priority: -1
+EOF
+
+    echo "Refreshing apt index ..."
+    apt-get update
+    echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
+    if DEBIAN_FRONTEND=noninteractive apt-get -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        upgrade; then
+        rm -f "$pin"
+    else
+        rm -f "$pin"
+        die "apt upgrade failed"
+    fi
+
+    echo ""
+    echo "[ok] system packages upgraded (kernel untouched; run 'kernel-update' for kernels)"
+}
+
+# ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
+do_kernel_update() {
+    need_root "$@"
+    detect_distro
+    use_apt_proxy
+
+    apt-get update
+
+    # 找已安装的内核元包：Ubuntu generic/virtual/云变体（含 hwe-XX.XX）；Debian 用 linux-image-<arch> 元包
+    local metas
+    metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
+        | grep -E '^linux-(generic|virtual|lowlatency|kvm|aws|gcp|azure|oem)(-hwe-[0-9]{2}\.[0-9]{2})?$' \
+        | sort -u)
+    if [ -z "$metas" ]; then
+        metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
+            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | sort -u)
+    fi
+    [ -n "$metas" ] || die "no kernel meta package found (unknown kernel variant)"
+
+    echo "Upgrading kernel meta package(s): $metas"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
+    # 固件随内核一起更新（个别系统没有该包，失败忽略）
+    DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware 2>/dev/null || true
+
+    echo ""
+    echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
+    echo "     Old kernels are kept (grub fallback available); reboot via the ops page."
 }
 
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
@@ -579,7 +635,9 @@ Usage: sudo bash setup-deb.sh <action> [options]
   mirror [1|2|3|4|host]  switch apt sources to a domestic mirror (or restore)
   docker [1|2|3|4|host] [--test]   install Docker CE (+containerd.io)
   k8s [-k 1.34]          install kubelet/kubeadm/kubectl (official pkgs.k8s.io)
-  update                 refresh apt index and upgrade all packages (non-interactive)
+  index-update           refresh apt index only (no upgrades; safe to run often)
+  update                 refresh apt index and upgrade all packages (kernel excluded)
+  kernel-update          upgrade the kernel meta packages (REBOOT required)
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
   k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime                configure containerd (SystemdCgroup + China pause image)
@@ -604,6 +662,8 @@ main() {
         docker)  do_docker "$@" ;;
         k8s)     do_k8s "$@" ;;
         update)  do_update "$@" ;;
+        index-update)  do_index_update "$@" ;;
+        kernel-update) do_kernel_update "$@" ;;
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;

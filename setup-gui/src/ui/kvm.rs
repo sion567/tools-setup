@@ -29,12 +29,13 @@ pub struct KvmState {
     pub cred_dlg: Option<CredDialog>,
     /// 删除 VM 前先自动打快照
     pub snap_before_destroy: bool,
-    /// 宿主机活性探测在途的 machine_id（进页自动触发，防止叠加下发）
+    /// 宿主机活性探测在途的 machine_id（「重测」触发，防止叠加下发）
     pub host_probing: std::collections::BTreeSet<String>,
     /// machine_id -> 最近一轮探测失败原因（SSH 不可达等）；下拉据此临时移出该机
     pub probe_failed: BTreeMap<String, String>,
-    /// 上一轮宿主机探测的启动时刻（冷却 180 秒内不自动复测）
-    pub last_host_probe: Option<std::time::Instant>,
+    /// machine_id -> os-variant 候选（kvm-oslist 输出的解析结果；
+    /// 创建虚拟机的 os-variant 参数据此变下拉。运行时缓存，重启后重跑 oslist 即刷新）
+    pub os_variants: BTreeMap<String, Vec<String>>,
 }
 
 /// “记录凭据”对话框：为命令行创建的 VM 登记账号密码，按 IP 建/复用装机目标 Machine
@@ -196,6 +197,100 @@ pub fn parse_storage(out: &str) -> String {
         .to_string()
 }
 
+/// 从 oslist 输出提取 os-variant 短 ID，供创建虚拟机的下拉候选。
+/// 兼容三种输出（kvm-setup.sh oslist 的三个分支）：
+/// * osinfo-query os 表格：`ubuntu24.04 | Ubuntu 24.04 LTS | 24.04`
+/// * virt-install --osinfo list（4.x）：一行一个 id
+/// * virt-install --os-variant list（2.x 旧版）：`ubuntu20.04 : Ubuntu 20.04`
+/// 横幅/提示行（== 开头、(none matched)、Full list: 等）不含合法短 ID
+/// （小写字母/数字 + .-_ 组合），按这个特征天然过滤，无需逐行枚举。
+pub fn parse_os_variants(out: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in out.lines() {
+        // osinfo-query 表格取 | 前第一列；其余格式取行首 token
+        let first = line.trim().split('|').next().unwrap_or("");
+        let token = first.split_whitespace().next().unwrap_or("");
+        let token = token.trim_end_matches(':');
+        let ok = !token.is_empty()
+            && token.len() <= 32
+            && token.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && token.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_'
+            });
+        if ok && !ids.iter().any(|i| i == token) {
+            ids.push(token.to_string());
+        }
+    }
+    ids
+}
+
+/// 步骤参数的动态下拉候选（None = 没有候选，回退手输文本框）。
+/// 返回 (值, 显示标签)：
+/// * kvm-create 的 osvar：候选来自该宿主机「列出可用 os-variant」的解析结果
+/// * kvm-bridge 的 iface：探测到的网卡（排除 lo），标签带 IP；探测过才给
+pub(crate) fn param_dynamic_options(
+    app: &App,
+    machine_id: &str,
+    step_id: &str,
+    key: &str,
+) -> Option<Vec<(String, String)>> {
+    match (step_id, key) {
+        ("kvm-create", "osvar") => app
+            .kvm
+            .os_variants
+            .get(machine_id)
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_iter().map(|x| (x.clone(), x)).collect()),
+        ("kvm-bridge", "iface") => {
+            let p = app.state.machine(machine_id)?.probe.as_ref()?;
+            if p.nics.is_empty() {
+                return None;
+            }
+            // 桥接回环没有意义：排除 lo；同一网卡多 IP 时去重，标签带首个 IP
+            let mut opts: Vec<(String, String)> = Vec::new();
+            for n in &p.nics {
+                if n.iface == "lo" || opts.iter().any(|(v, _)| *v == n.iface) {
+                    continue;
+                }
+                let label = if n.ipv4.is_empty() {
+                    n.iface.clone()
+                } else {
+                    format!("{}（{}）", n.iface, n.ipv4)
+                };
+                opts.push((n.iface.clone(), label));
+            }
+            if opts.is_empty() { None } else { Some(opts) }
+        }
+        _ => None,
+    }
+}
+
+/// 参数的动态默认值：仅在参数为空（未手动设置）时由 step_card 带入。
+/// * kvm-create 的 vmuser：默认同宿主机登录账号（VM 账号习惯与宿主机一致）
+/// * kvm-bridge 的 iface：默认探测到的默认路由网卡
+pub(crate) fn param_dynamic_default(
+    app: &App,
+    machine_id: &str,
+    step_id: &str,
+    key: &str,
+) -> Option<String> {
+    match (step_id, key) {
+        ("kvm-create", "vmuser") => app
+            .state
+            .machine(machine_id)
+            .map(|m| m.username.trim().to_string()),
+        ("kvm-bridge", "iface") => app
+            .state
+            .machine(machine_id)?
+            .probe
+            .as_ref()
+            .map(|p| p.primary_iface.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
 /// 下发清单刷新作业
 pub fn refresh_inventory(app: &mut App, machine_id: &str) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
@@ -302,23 +397,14 @@ pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
     ubuntu && p.kvm_installed && p.libvirtd == "active"
 }
 
-/// 下拉的活性保障：进页面/冷却结束自动对候选机静默探测一轮。
-/// 探测成功 → probe 刷新（vm2 这类"装好了但快照过期"的自动上架）；
-/// 探测失败 → 记入 probe_failed（91 这类连不上的自动下架，未列入行给原因）。
-/// force=true（「重测」按钮）跳过冷却；在途时不叠加。
-pub(crate) fn start_host_probe(app: &mut App, force: bool) {
+/// 下拉的活性保障：「重测」按钮手动触发，对候选机静默探测一轮。
+/// 探测成功 → probe 刷新（"装好了但快照过期"的自动上架）；
+/// 探测失败 → 记入 probe_failed（连不上的自动下架，未列入行给原因）。
+/// 不做进页面自动触发：避免和清单首刷叠加、保持行为可预期。
+pub(crate) fn start_host_probe(app: &mut App) {
     if !app.kvm.host_probing.is_empty() {
-        return;
+        return; // 上一轮还在跑
     }
-    if !force
-        && app
-            .kvm
-            .last_host_probe
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(180))
-    {
-        return;
-    }
-    app.kvm.last_host_probe = Some(std::time::Instant::now());
     app.kvm.probe_failed.clear();
     let ids: Vec<String> = app
         .state
@@ -338,9 +424,6 @@ pub(crate) fn start_host_probe(app: &mut App, force: bool) {
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
-    // 进入页面/冷却结束：自动静默探测一轮候选宿主机（下拉保活的机制入口）
-    start_host_probe(app, false);
-
     // 未列入提示：Ubuntu 但未达标，或最近一轮探测失败的机器，带原因——
     // "vm2 装了怎么不出现"（快照过期）和"91 连不上怎么还在"（已移出）在这里一目了然
     let not_ready: Vec<String> = app
@@ -412,7 +495,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
         if ui
             .small_button("重测")
-            .on_hover_text("立即对候选机静默探测一轮，刷新下拉与不可达标记（页面打开和每 3 分钟也会自动复测）")
+            .on_hover_text("手动对候选机静默探测一轮，刷新下拉与不可达标记（连不上的移出、恢复的回来）")
             .clicked()
         {
             retest = true;
@@ -422,7 +505,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         });
     });
     if retest {
-        start_host_probe(app, true);
+        start_host_probe(app);
     }
     if !not_ready.is_empty() {
         ui.label(
@@ -433,7 +516,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         .on_hover_text(
             "成为宿主机的条件：Ubuntu + qemu 已装 + libvirtd 运行中（下拉只收 virsh 可用的机器）。\n\
              手动装过 KVM 的：选中该机 → 装机向导 → 点「重新执行探测」；\n\
-             SSH 不可达的机器在复测连通后会自动回到下拉"
+             点本页「重测」手动检测一轮——连不上的移出下拉，恢复的自动回来"
         );
     }
     ui.separator();
@@ -1050,23 +1133,40 @@ pub(crate) fn cred_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// 生成 `ssh -J` 跳板命令：两段用户名都优先取自机器凭证——
-/// 跳板段取宿主机 Machine 的登录用户（为空则省略 user@，交给本地 ssh 默认）；
+/// 生成 `ssh -J` 跳板命令（链式）：宿主机自身也可能在链上（vm2 的跳板是 241）——
+/// 沿 jump_via 上溯整条链并反转为外层在前，-J 后逗号分隔（OpenSSH 7.8+ 支持多跳）。
+/// 各跳用户名取自各自机器凭证（为空则省略 user@，交给本地 ssh 默认）；
 /// VM 段按 IP 反查已登记机器的用户与端口，未登记时保留 `<vm用户>` 占位
 /// （不臆造默认用户，由使用者自行替换）。root 并非必需：ssh -J 各跳用各自账号。
 pub(crate) fn jump_ssh_command(app: &App, host_machine_id: &str, vm_ip: &str) -> String {
     let Some(host) = app.state.machine(host_machine_id) else {
         return String::new();
     };
-    let mut jump = String::new();
-    if !host.username.trim().is_empty() {
-        jump.push_str(&host.username);
-        jump.push('@');
+    let mut hops: Vec<String> = Vec::new();
+    let mut cur = Some(host.clone());
+    let mut guard = 0;
+    while let Some(m) = cur {
+        guard += 1;
+        if guard > 8 {
+            break; // 与连接层 resolve_jump_chain 同样的深度上限
+        }
+        let mut spec = String::new();
+        if !m.username.trim().is_empty() {
+            spec.push_str(&m.username);
+            spec.push('@');
+        }
+        spec.push_str(m.host.trim());
+        if m.port != 22 {
+            spec.push_str(&format!(":{}", m.port));
+        }
+        hops.push(spec);
+        cur = m
+            .jump_via
+            .as_ref()
+            .and_then(|jid| app.state.machines.iter().find(|x| x.id == *jid))
+            .cloned();
     }
-    jump.push_str(host.host.trim());
-    if host.port != 22 {
-        jump.push_str(&format!(":{}", host.port));
-    }
+    hops.reverse();
     let vm_m = app
         .state
         .machines
@@ -1076,9 +1176,9 @@ pub(crate) fn jump_ssh_command(app: &App, host_machine_id: &str, vm_ip: &str) ->
         Some(m) => (m.username.trim().to_string(), m.port),
         None => ("<vm用户>".to_string(), 22),
     };
-    let mut cmd = format!("ssh -J {jump} {vm_user}@{vm_ip}");
+    let mut cmd = format!("ssh -J {} {vm_user}@{vm_ip}", hops.join(","));
     if vm_port != 22 {
-        cmd.push_str(&format!(" -p {}", vm_port));
+        cmd.push_str(&format!(" -p {vm_port}"));
     }
     cmd
 }
@@ -1237,6 +1337,32 @@ vm4|shut off|||N/A
     fn parse_inventory_empty() {
         assert!(parse_inventory("---VMINV---\n").is_empty());
         assert!(parse_inventory("virsh: command not found").is_empty());
+    }
+
+    #[test]
+    fn parse_os_variants_three_formats_and_banners() {
+        // osinfo-query 表格 + 横幅行（应全部过滤）
+        let out = "== OS variants (-o) known to this host, common families ==\n\
+                   (full power: any OS can be installed)\n\
+                   ubuntu24.04 | Ubuntu 24.04 LTS | 24.04\n\
+                   debian12    | Debian 12       | 12\n\
+                   win11       | Microsoft Windows 11 | 11\n\
+                   \n\
+                   Full list: osinfo-query os\n\
+                   Example: sudo bash kvm-setup.sh create -n vm1 -o ubuntu24.04\n";
+        assert_eq!(parse_os_variants(out), vec!["ubuntu24.04", "debian12", "win11"]);
+        // virt-install --osinfo list（4.x）：一行一个 id
+        assert_eq!(
+            parse_os_variants("ubuntu24.04\nubuntu22.04\nfedora40\n"),
+            vec!["ubuntu24.04", "ubuntu22.04", "fedora40"]
+        );
+        // 旧版 --os-variant list：`id : 名称`
+        assert_eq!(
+            parse_os_variants("ubuntu20.04 : Ubuntu 20.04\nwin10 : Microsoft Windows 10\n"),
+            vec!["ubuntu20.04", "win10"]
+        );
+        // 全是横幅/提示 → 空
+        assert!(parse_os_variants("(none matched)\nFull list: osinfo-query os\n").is_empty());
     }
 
     fn machine_for_host_filter(ubuntu: bool, probe: Option<crate::model::ProbeReport>) -> crate::model::Machine {

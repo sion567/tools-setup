@@ -49,7 +49,7 @@ async fn selftest(host: &str, port: u16, user: &str, pass: &str) -> Result<()> {
     machine.remember_password = true;
 
     println!("[1/6] 连接 {user}@{host}:{port} …");
-    let mut backend = RealSsh::connect(&machine, None).await?;
+    let mut backend = RealSsh::connect(&machine, &[]).await?;
 
     println!("[2/6] 执行命令（非 root）…");
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);

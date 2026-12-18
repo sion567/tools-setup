@@ -370,11 +370,13 @@ impl eframe::App for App {
         self.toasts.retain(|(t, _)| t.elapsed() < Duration::from_secs(7));
 
         // 面板先于中央面板注册（egui 标准顺序）：
-        // 状态栏占最底边、日志面板在其上方，中央面板吃剩余空间
+        // 状态栏占最底边、日志面板在其上方，右侧属性窗口展示机器硬件/系统属性，
+        // 中央面板吃剩余空间
         // （日志面板按页隐藏，先清掉上帧矩形，toast 退回屏幕右下角锚点）
         self.log_panel_rect = None;
         self.draw_top_bar(root);
         self.draw_side_panel(root);
+        self.draw_props_panel(root);
         self.draw_status_bar(root);
         self.draw_logs_panel(root);
         self.draw_central(root);
@@ -427,6 +429,13 @@ impl App {
         for m in &mut state.machines {
             if !known_templates.contains(&m.template_id) {
                 m.template_id = "basic".into();
+            }
+            // 迁移：kvm-create 登录用户旧静态默认 "ubuntu" → 清空。
+            // 现在空值 = 渲染时自动带入宿主机登录账号（用户改过的值不受影响）
+            if let Some(p) = m.params.get_mut("kvm-create") {
+                if p.get("vmuser").map(|v| v.as_str()) == Some("ubuntu") {
+                    p.insert("vmuser".into(), String::new());
+                }
             }
             for st in m.step_states.values_mut() {
                 if st.status == crate::model::StepStatus::Running {
@@ -1234,6 +1243,19 @@ impl App {
                 "static-ip" => self.apply_host_update(&mid),
                 "join-cp" => self.apply_join_capture(&mid, &out_text),
                 "kvm-create" => self.apply_vm_pass(&mid, &out_text),
+                // os-variant 列表按宿主机解析保存：创建虚拟机的 osvar 参数据此变下拉
+                "kvm-oslist" => {
+                    let ids = crate::ui::kvm::parse_os_variants(&out_text);
+                    if ids.is_empty() {
+                        self.toast("os-variant 解析为空（未保存）：检查 osinfo-query / virt-install 是否可用");
+                    } else {
+                        let n = ids.len();
+                        self.kvm.os_variants.insert(mid.clone(), ids);
+                        self.toast(format!(
+                            "os-variant 已保存（{n} 个）：创建虚拟机的 os-variant 参数现在有下拉候选"
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1534,6 +1556,9 @@ impl App {
     }
     fn draw_side_panel(&mut self, root: &mut egui::Ui) {
         ui::machines::side_panel(self, root);
+    }
+    fn draw_props_panel(&mut self, root: &mut egui::Ui) {
+        ui::props_panel(self, root);
     }
     fn draw_central(&mut self, root: &mut egui::Ui) {
         ui::draw_central(self, root);

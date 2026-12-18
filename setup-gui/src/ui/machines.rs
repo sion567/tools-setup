@@ -288,7 +288,9 @@ fn machine_row(
 
     // ---- 子节点（展开时）----
     if kvm_host && expanded {
-        // 1) 已登记的装机目标 Machine：jump_via 指向本宿主机的 VM
+        // 1) 已登记的装机目标 Machine：jump_via 指向本机。
+        //    支持跳板链递归：vm2 的跳板是 241、vm2 里的 x1/x2/x3 跳板是 vm2——
+        //    展开 241 看到 vm2，vm2 有自己的小箭头，展开后看到 x1/x2/x3
         let children: Vec<&crate::model::Machine> = all
             .iter()
             .filter(|c| c.jump_via.as_deref() == Some(m.id.as_str()))
@@ -300,28 +302,7 @@ fn machine_row(
                     .small(),
             );
             for c in &children {
-                ui.horizontal(|ui| {
-                    ui.add_space(30.0);
-                    let (badge, bcolor, btip) = status_badge(c);
-                    ui.label(egui::RichText::new(badge).color(bcolor)).on_hover_text(&btip);
-                    let sel = app.selected.as_deref() == Some(c.id.as_str());
-                    if ui
-                        .selectable_label(sel, c.name.as_str())
-                        .on_hover_text(format!(
-                            "{}@{} · {}\n点击选中，在向导里装机",
-                            c.username,
-                            c.host,
-                            c.distro
-                                .as_ref()
-                                .map(|d| d.pretty.clone())
-                                .unwrap_or_else(|| "未探测".into())
-                        ))
-                        .clicked()
-                    {
-                        app.selected = Some(c.id.clone());
-                        app.log_view_machine = Some(c.id.clone());
-                    }
-                });
+                render_machine_child(app, ui, all, c, 1);
             }
         }
 
@@ -348,6 +329,68 @@ fn machine_row(
         }
         for vm in pending {
             vm_child_row(app, ui, m, vm);
+        }
+    }
+}
+
+/// 侧栏树里已登记子机的递归渲染（支持跳板链）：
+/// x1.jump_via=vm2、vm2.jump_via=241 → 展开 241 看到 vm2，vm2 有自己的小箭头，
+/// 展开后看到 x1/x2/x3。深度上限 8 兜底（配置成环时最多渲染 8 层，不死循环）。
+fn render_machine_child(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    all: &[crate::model::Machine],
+    c: &crate::model::Machine,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let grand: Vec<&crate::model::Machine> = all
+        .iter()
+        .filter(|x| x.jump_via.as_deref() == Some(c.id.as_str()) && x.id != c.id)
+        .collect();
+    let has_grand = !grand.is_empty();
+    ui.horizontal(|ui| {
+        ui.add_space(30.0 + 14.0 * (depth - 1) as f32);
+        let (badge, bcolor, btip) = status_badge(c);
+        ui.label(egui::RichText::new(badge).color(bcolor)).on_hover_text(&btip);
+        let expanded = app.kvm.tree_expanded.contains(&c.id);
+        if has_grand {
+            let arrow = if expanded { "▾" } else { "▸" };
+            if ui
+                .small_button(arrow)
+                .on_hover_text("展开/收起此机的下级子机（跳板链下一级）")
+                .clicked()
+            {
+                if expanded {
+                    app.kvm.tree_expanded.remove(&c.id);
+                } else {
+                    app.kvm.tree_expanded.insert(c.id.clone());
+                }
+            }
+        }
+        let sel = app.selected.as_deref() == Some(c.id.as_str());
+        if ui
+            .selectable_label(sel, c.name.as_str())
+            .on_hover_text(format!(
+                "{}@{} · {}\n点击选中，在向导里装机（跳板链自动逐跳解析）",
+                c.username,
+                c.host,
+                c.distro
+                    .as_ref()
+                    .map(|d| d.pretty.clone())
+                    .unwrap_or_else(|| "未探测".into())
+            ))
+            .clicked()
+        {
+            app.selected = Some(c.id.clone());
+            app.log_view_machine = Some(c.id.clone());
+        }
+    });
+    if has_grand && app.kvm.tree_expanded.contains(&c.id) {
+        for g in &grand {
+            render_machine_child(app, ui, all, g, depth + 1);
         }
     }
 }

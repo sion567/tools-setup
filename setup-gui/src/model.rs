@@ -74,9 +74,35 @@ pub struct NicInfo {
     pub state: String,
 }
 
-/// 探测现状报告：网卡/IP、软件源、Docker（探测步骤采集，随机器持久化）
+/// 单块物理磁盘（探测采集：lsblk TYPE=disk）
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct DiskInfo {
+    /// 设备名（如 sda、nvme0n1）
+    pub name: String,
+    /// 容量（lsblk 的人类可读值，如 100G、1.8T）
+    pub size: String,
+    /// 型号（可能为空：部分虚拟盘没有 MODEL）
+    pub model: String,
+}
+
+/// 探测现状报告：硬件/系统属性 + 网卡/IP、软件源、Docker（探测步骤采集，随机器持久化）。
+/// 硬件属性（CPU/内存/磁盘/主机名/内核）基本固定不变，缓存后右侧属性窗口直接展示。
+/// #[serde(default)]：旧 state.json 里的 probe 缺新字段时按默认值补齐
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct ProbeReport {
+    /// 主机名（uname -n）
+    pub hostname: String,
+    /// 内核版本（uname -r）
+    pub kernel: String,
+    /// CPU 型号（/proc/cpuinfo 的 model name，如 "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz"）
+    pub cpu_model: String,
+    /// 逻辑核数（nproc）
+    pub cpu_cores: u32,
+    /// 内存总量（字节，来自 /proc/meminfo MemTotal）
+    pub mem_total_bytes: u64,
+    /// 物理磁盘列表
+    pub disks: Vec<DiskInfo>,
     /// 有 IPv4 地址的网卡列表
     pub nics: Vec<NicInfo>,
     /// 默认路由网卡 / 网关 / 本机源 IP（来自 `ip route get 1.1.1.1`）
@@ -161,6 +187,25 @@ impl ProbeReport {
             .map(|n| n.ipv4.clone())
             .unwrap_or_else(|| self.primary_ip.clone());
         format!("{} {}", self.primary_iface, ip)
+    }
+
+    /// 内存总量的人类可读（GiB，1 位小数）；未采集返回空
+    pub fn mem_total_display(&self) -> String {
+        if self.mem_total_bytes == 0 {
+            return String::new();
+        }
+        format!("{:.1} GiB", self.mem_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+
+    /// CPU 摘要："Intel(R) ... i7-10700 · 16 核"；未采集返回空
+    pub fn cpu_summary(&self) -> String {
+        if self.cpu_model.is_empty() && self.cpu_cores == 0 {
+            return String::new();
+        }
+        if self.cpu_cores == 0 {
+            return self.cpu_model.clone();
+        }
+        format!("{} · {} 核", self.cpu_model, self.cpu_cores)
     }
 }
 

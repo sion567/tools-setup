@@ -285,15 +285,38 @@ do_k8s() {
     echo "Next: sudo bash $0 runtime   (configure containerd for kubeadm)"
 }
 
-# ---------- update: 系统软件包更新 ----------
+# ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
+do_index_update() {
+    need_root "$@"
+    detect_distro
+    echo "Refreshing package index (dnf makecache) ..."
+    "$(PKG)" makecache
+
+    echo ""
+    echo "[ok] package index refreshed (no packages upgraded)"
+}
+
+# ---------- update: 系统软件包更新（不含内核） ----------
 do_update() {
     need_root "$@"
     detect_distro
-    echo "Upgrading installed packages ..."
-    "$(PKG)" -y upgrade
+    echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
+    "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
 
     echo ""
-    echo "[ok] system packages upgraded (kernel updates take effect after reboot)"
+    echo "[ok] system packages upgraded (kernel untouched; run 'kernel-update' for kernels)"
+}
+
+# ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
+do_kernel_update() {
+    need_root "$@"
+    detect_distro
+    echo "Updating kernel packages ..."
+    "$(PKG)" -y update 'kernel*'
+
+    echo ""
+    echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
+    echo "     Old kernels are kept (grub fallback available); reboot via the ops page."
 }
 
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
@@ -499,7 +522,9 @@ Usage: sudo bash setup-rhel.sh <action> [options]
   mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma)
   docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
   k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo)
-  update               upgrade all packages (dnf/yum)
+  index-update         refresh package index only (no upgrades; safe to run often)
+  update               upgrade all packages (kernel excluded)
+  kernel-update        upgrade the kernel packages (REBOOT required)
   docker-update        upgrade Docker CE packages to latest
   k8s-update [-k 1.34] upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime              configure containerd (SystemdCgroup + China pause image)
@@ -522,6 +547,8 @@ main() {
         docker)  do_docker "$@" ;;
         k8s)     do_k8s "$@" ;;
         update)  do_update "$@" ;;
+        index-update)  do_index_update "$@" ;;
+        kernel-update) do_kernel_update "$@" ;;
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;

@@ -63,7 +63,8 @@ pub trait SshBackend: Send {
 type SharedBackend = Arc<Mutex<Box<dyn SshBackend>>>;
 
 /// 每机器一条长连接；side channel 用于卡死旁路诊断。
-/// machines 索引由 App 同步（跳板机解析用），连接时按 jump_via 自动走 direct-tcpip。
+/// machines 索引由 App 同步（跳板机解析用）：连接时沿 jump_via 解析整条跳板链，
+/// 逐跳 direct-tcpip 钻隧道（支持多级，如 241 → vm2 → x1）。
 pub struct ConnPool {
     conns: Mutex<HashMap<String, SharedBackend>>,
     machines: std::sync::Mutex<HashMap<String, Machine>>,
@@ -84,14 +85,40 @@ impl ConnPool {
         }
     }
 
-    fn resolve_jump(&self, machine: &Machine) -> Result<Option<Machine>> {
-        match &machine.jump_via {
-            None => Ok(None),
-            Some(jid) => match self.machines.lock().ok().and_then(|m| m.get(jid).cloned()) {
-                Some(jm) => Ok(Some(jm)),
-                None => anyhow::bail!("找不到跳板机（id={jid}），请检查机器列表"),
-            },
+    /// 沿 jump_via 上溯整条跳板链（外层在前）：x1.jump_via=vm2、vm2.jump_via=241 → [241, vm2]。
+    /// 环检测（经跳板回到自己/链上重复）+ 深度上限 8（防御配置失误）。
+    /// 每一跳用自己的凭据认证（与 ssh -J 各跳用各自账号一致）。
+    fn resolve_jump_chain(&self, machine: &Machine) -> Result<Vec<Machine>> {
+        let mut chain: Vec<Machine> = Vec::new();
+        let mut cur = machine.clone();
+        loop {
+            let Some(jid) = cur.jump_via.clone() else { break };
+            if chain.len() >= 8 {
+                anyhow::bail!("机器「{}」的跳板链超过 8 层，疑似配置成环", machine.name);
+            }
+            let next = self
+                .machines
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&jid).cloned())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "机器「{}」的跳板机不存在（id={jid}），请检查机器列表",
+                        machine.name
+                    )
+                })?;
+            if next.id == machine.id || chain.iter().any(|m| m.id == next.id) {
+                anyhow::bail!(
+                    "机器「{}」的跳板链成环（经「{}」回到了已走过的机器）",
+                    machine.name,
+                    next.name
+                );
+            }
+            chain.push(next.clone());
+            cur = next;
         }
+        chain.reverse();
+        Ok(chain)
     }
 
     pub async fn get(&self, machine: &Machine) -> Result<SharedBackend> {
@@ -103,9 +130,9 @@ impl ConnPool {
                 return Ok(c.clone());
             }
         }
-        let jump = self.resolve_jump(machine)?;
+        let jumps = self.resolve_jump_chain(machine)?;
         let fresh: SharedBackend =
-            Arc::new(Mutex::new(open_backend(machine, jump.as_ref()).await?));
+            Arc::new(Mutex::new(open_backend(machine, &jumps).await?));
         map.insert(machine.id.clone(), fresh.clone());
         Ok(fresh)
     }
@@ -114,8 +141,8 @@ impl ConnPool {
     /// 当前卡死自愈通过作业级重建连接实现；此 API 供后续主动诊断使用。
     #[allow(dead_code)]
     pub async fn open_side_channel(&self, machine: &Machine) -> Result<Box<dyn SshBackend>> {
-        let jump = self.resolve_jump(machine)?;
-        open_backend(machine, jump.as_ref()).await
+        let jumps = self.resolve_jump_chain(machine)?;
+        open_backend(machine, &jumps).await
     }
 
     pub async fn drop_machine(&self, id: &str) {
@@ -123,7 +150,45 @@ impl ConnPool {
     }
 }
 
-pub async fn open_backend(machine: &Machine, jump: Option<&Machine>) -> Result<Box<dyn SshBackend>> {
-    Ok(Box::new(real::RealSsh::connect(machine, jump).await?))
+pub async fn open_backend(machine: &Machine, jumps: &[Machine]) -> Result<Box<dyn SshBackend>> {
+    Ok(Box::new(real::RealSsh::connect(machine, jumps).await?))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(id: &str, jump: Option<&str>) -> Machine {
+        let mut m = Machine::new(id, "127.0.0.1");
+        m.id = id.to_string();
+        m.jump_via = jump.map(|s| s.to_string());
+        m
+    }
+
+    #[test]
+    fn jump_chain_resolves_outermost_first() {
+        // x1 → vm2 → 241：链解析结果必须外层在前（连接顺序 = 先连 241 再钻 vm2）
+        let pool = ConnPool::new();
+        pool.sync_machines(&[m("x1", Some("vm2")), m("vm2", Some("241")), m("241", None)]);
+        let x1 = m("x1", Some("vm2"));
+        let chain = pool.resolve_jump_chain(&x1).unwrap();
+        assert_eq!(
+            chain.iter().map(|mm| mm.id.as_str()).collect::<Vec<_>>(),
+            vec!["241", "vm2"]
+        );
+        // 无跳板 → 空链
+        assert!(pool.resolve_jump_chain(&m("241", None)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn jump_chain_detects_cycles_and_missing() {
+        let pool = ConnPool::new();
+        // 环：a → b → a
+        pool.sync_machines(&[m("a", Some("b")), m("b", Some("a"))]);
+        assert!(pool.resolve_jump_chain(&m("a", Some("b"))).is_err());
+        // 跳板机不存在（被删了但引用还在）
+        pool.sync_machines(&[m("x", Some("ghost"))]);
+        assert!(pool.resolve_jump_chain(&m("x", Some("ghost"))).is_err());
+    }
+}

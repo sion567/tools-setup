@@ -27,12 +27,16 @@ impl Handler for AcceptAll {
 pub struct RealSsh {
     handle: russh::client::Handle<AcceptAll>,
     broken: Arc<AtomicBool>,
+    /// 多级跳板时的中间跳会话：必须持有——Handle 全部释放会让底层连接关闭、隧道断掉
+    _hops: Vec<russh::client::Handle<AcceptAll>>,
 }
 
 impl RealSsh {
-    /// 连接目标机器。jump = Some(跳板机) 时：先连跳板，再经 direct-tcpip 钻到目标端口，
-    /// 在该通道上完成 SSH 握手（等价 `ssh -J`）。仅支持一级跳板。
-    pub async fn connect(machine: &Machine, jump: Option<&Machine>) -> Result<Self> {
+    /// 连接目标机器。jumps = 跳板链（外层在前，由 ConnPool::resolve_jump_chain 沿
+    /// jump_via 解析，如 x1 → vm2 → 241 得到 [241, vm2]）：
+    /// 先直连 jumps[0]，逐跳经上一跳的 direct-tcpip 连下一跳并认证（各跳用各自凭据，
+    /// 等价 `ssh -J hop1,hop2 目标`），最后经最内层跳板钻到目标机端口完成握手。
+    pub async fn connect(machine: &Machine, jumps: &[Machine]) -> Result<Self> {
         let config = Arc::new(russh::client::Config {
             inactivity_timeout: Some(Duration::from_secs(1800)),
             keepalive_interval: Some(Duration::from_secs(20)),
@@ -40,66 +44,76 @@ impl RealSsh {
             ..Default::default()
         });
 
-        let mut handle = match jump {
+        let mut hops_alive: Vec<russh::client::Handle<AcceptAll>> = Vec::new();
+        let mut handle = match jumps.last() {
             None => {
                 let addr = (machine.host.as_str(), machine.port);
                 russh::client::connect(config, addr, AcceptAll)
                     .await
                     .map_err(|e| anyhow!("SSH 连接 {}:{} 失败: {e}", machine.host, machine.port))?
             }
-            Some(jm) => {
-                // 跳板机自身不允许再带跳板（一级跳板约束）
-                if jm.jump_via.is_some() {
-                    bail!("跳板机「{}」自身还配置了跳板：仅支持一级跳板", jm.name);
-                }
-                let jh = Self::connect_single(jm).await.map_err(|e| {
-                    anyhow!("连接跳板机「{}」({}:{}) 失败: {e}", jm.name, jm.host, jm.port)
+            Some(_) => {
+                // 第一跳：直连并认证
+                let mut cur = Self::connect_direct(&jumps[0], &config).await.map_err(|e| {
+                    anyhow!("连接跳板机「{}」({}:{}) 失败: {e}", jumps[0].name, jumps[0].host, jumps[0].port)
                 })?;
-                let channel = jh
-                    .handle
-                    .channel_open_direct_tcpip(
-                        machine.host.clone(),
-                        machine.port as u32,
-                        "127.0.0.1".to_string(),
-                        0,
-                    )
-                    .await
-                    .map_err(|e| {
-                        anyhow!(
-                            "经跳板机「{}」打开 {}:{} 通道失败: {e}",
-                            jm.name,
-                            machine.host,
-                            machine.port
-                        )
-                    })?;
-                let stream = channel.into_stream();
-                russh::client::connect_stream(config, stream, AcceptAll)
-                    .await
-                    .map_err(|e| {
-                        anyhow!("经跳板机「{}」SSH 到 {}:{} 失败: {e}", jm.name, machine.host, machine.port)
-                    })?
+                // 中间跳：经上一跳钻到下一跳并完成该跳认证
+                for node in &jumps[1..] {
+                    let next = Self::tunnel_connect(&cur, node, &jumps[0].name, &config).await?;
+                    let mut nh = next;
+                    Self::authenticate(&mut nh, node).await?;
+                    hops_alive.push(std::mem::replace(&mut cur, nh));
+                }
+                // 最后经最内层跳板钻到目标机（目标认证统一走函数尾部）
+                let last_name = jumps.last().unwrap().name.clone();
+                let h = Self::tunnel_connect(&cur, machine, &last_name, &config).await?;
+                hops_alive.push(cur);
+                h
             }
         };
 
         Self::authenticate(&mut handle, machine).await?;
-        Ok(Self { handle, broken: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { handle, broken: Arc::new(AtomicBool::new(false)), _hops: hops_alive })
     }
 
-    /// 直连（无跳板）
-    async fn connect_single(machine: &Machine) -> Result<Self> {
-        let config = Arc::new(russh::client::Config {
-            inactivity_timeout: Some(Duration::from_secs(1800)),
-            keepalive_interval: Some(Duration::from_secs(20)),
-            keepalive_max: 6,
-            ..Default::default()
-        });
+    /// 经上一跳的 direct-tcpip 隧道，在隧道上完成到下一节点的 TCP+SSH 握手（返回未认证 Handle）
+    async fn tunnel_connect(
+        via: &russh::client::Handle<AcceptAll>,
+        node: &Machine,
+        via_name: &str,
+        config: &Arc<russh::client::Config>,
+    ) -> Result<russh::client::Handle<AcceptAll>> {
+        let channel = via
+            .channel_open_direct_tcpip(
+                node.host.clone(),
+                node.port as u32,
+                "127.0.0.1".to_string(),
+                0,
+            )
+            .await
+            .map_err(|e| {
+                anyhow!("经跳板机「{via_name}」打开 {}:{} 通道失败: {e}", node.host, node.port)
+            })?;
+        let stream = channel.into_stream();
+        russh::client::connect_stream(config.clone(), stream, AcceptAll)
+            .await
+            .map_err(|e| {
+                anyhow!("经跳板机「{via_name}」SSH 到 {}:{} 失败: {e}", node.host, node.port)
+            })
+    }
+
+    /// 直连（无跳板）并完成认证，返回裸会话 Handle
+    /// （不包成 Self：中间跳的 Handle 需要在 connect 里移动/保活，Self 带 Drop 搬不动）
+    async fn connect_direct(
+        machine: &Machine,
+        config: &Arc<russh::client::Config>,
+    ) -> Result<russh::client::Handle<AcceptAll>> {
         let addr = (machine.host.as_str(), machine.port);
-        let handle = russh::client::connect(config, addr, AcceptAll)
+        let mut handle = russh::client::connect(config.clone(), addr, AcceptAll)
             .await
             .map_err(|e| anyhow!("SSH 连接 {}:{} 失败: {e}", machine.host, machine.port))?;
-        let mut me = Self { handle, broken: Arc::new(AtomicBool::new(false)) };
-        Self::authenticate(&mut me.handle, machine).await?;
-        Ok(me)
+        Self::authenticate(&mut handle, machine).await?;
+        Ok(handle)
     }
 
     async fn authenticate(

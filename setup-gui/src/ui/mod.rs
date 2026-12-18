@@ -403,6 +403,131 @@ pub(crate) fn draw_central(app: &mut App, root: &mut egui::Ui) {
     });
 }
 
+/// 右侧属性窗口（参考 IDE 的属性面板）：展示选中机器的硬件/系统/网络属性。
+/// 内容来自探测采集（多为固定不变的属性，随机器持久化，探测一次长期有效），
+/// 只读、文本可选中复制，随选中机器切换；机器型页面（向导/KVM/运维/备份）显示。
+pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
+    if !matches!(
+        app.tab,
+        Tab::Wizard | Tab::Kvm | Tab::Ops | Tab::Backup
+    ) {
+        return;
+    }
+    let Some(mid) = app.selected.clone() else { return };
+    let Some(m) = app.state.machine(&mid).cloned() else { return };
+    egui::Panel::right("props_panel")
+        .resizable(true)
+        .default_size(300.0)
+        .min_size(220.0)
+        .show(root, |ui| {
+            ui.heading("属性");
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let section = |ui: &mut egui::Ui, title: &str| {
+                    ui.label(egui::RichText::new(title).strong().small());
+                    ui.end_row();
+                };
+                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    if v.is_empty() {
+                        return;
+                    }
+                    ui.label(egui::RichText::new(k).weak().small());
+                    ui.add(egui::Label::new(egui::RichText::new(v).monospace().small()).selectable(true));
+                    ui.end_row();
+                };
+                egui::Grid::new("props_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        // ---- 连接 ----
+                        section(ui, "连接");
+                        row(ui, "名称", m.name.clone());
+                        row(ui, "地址", format!("{}:{}", m.host, m.port));
+                        row(ui, "登录用户", m.username.clone());
+                        // 跳板链（如 241 → vm2）
+                        if let Some(jid) = &m.jump_via {
+                            let mut names: Vec<String> = Vec::new();
+                            let mut cur = Some(jid.clone());
+                            let mut guard = 0;
+                            while let Some(id) = cur {
+                                guard += 1;
+                                if guard > 8 {
+                                    names.push("…".into());
+                                    break;
+                                }
+                                match app.state.machine(&id) {
+                                    Some(mm) => {
+                                        names.push(mm.name.clone());
+                                        cur = mm.jump_via.clone();
+                                    }
+                                    None => {
+                                        names.push("（已删除）".into());
+                                        cur = None;
+                                    }
+                                }
+                            }
+                            row(ui, "跳板链", names.join(" → "));
+                        }
+                        // ---- 系统 ----
+                        if let Some(d) = &m.distro {
+                            section(ui, "系统");
+                            row(ui, "发行版", d.pretty.clone());
+                            row(ui, "架构", d.arch.clone());
+                        }
+                        // ---- 硬件/内核（探测采集） ----
+                        match &m.probe {
+                            Some(p) => {
+                                section(ui, "硬件");
+                                row(ui, "主机名", p.hostname.clone());
+                                row(ui, "内核", p.kernel.clone());
+                                row(ui, "CPU", p.cpu_summary());
+                                row(ui, "内存", p.mem_total_display());
+                                for d in &p.disks {
+                                    row(
+                                        ui,
+                                        &format!("磁盘 {}", d.name),
+                                        if d.model.is_empty() {
+                                            d.size.clone()
+                                        } else {
+                                            format!("{} · {}", d.size, d.model)
+                                        },
+                                    );
+                                }
+                                // ---- 网络 ----
+                                section(ui, "网络");
+                                row(ui, "默认路由", p.primary_nic_summary());
+                                row(ui, "网关", p.primary_gateway.clone());
+                                for n in &p.nics {
+                                    row(ui, &n.iface, n.ipv4.clone());
+                                }
+                                // ---- KVM ----
+                                section(ui, "KVM");
+                                row(ui, "qemu", if p.kvm_installed { "已安装".into() } else { "未安装".into() });
+                                row(ui, "/dev/kvm", if p.kvm_dev { "可用".into() } else { "不可用".into() });
+                                if !p.libvirtd.is_empty() {
+                                    row(ui, "libvirtd", p.libvirtd.clone());
+                                }
+                                if let Some(n) = p.vm_count {
+                                    row(ui, "虚拟机数", n.to_string());
+                                }
+                                row(ui, "探测时间", p.checked_at.clone());
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "（未探测：执行「探测 + 连通性体检」后，此处显示硬件 / 系统 / 网络属性）",
+                                    )
+                                    .weak()
+                                    .small(),
+                                );
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        });
+}
+
 // ---------- 对话框 ----------
 
 pub(crate) fn draw_dialogs(app: &mut App, ctx: &egui::Context) {
@@ -580,7 +705,9 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                         });
                         ui.label(
                             egui::RichText::new(
-                                "NAT 段 VM 等不可直达的机器经此机器跳转（等价 ssh -J）；仅支持一级跳板",
+                                "NAT 段 VM 等不可直达的机器经此机器跳转。支持跳板链：\
+                                vm2 的跳板选 241、x1 的跳板选 vm2，连接时自动逐跳串联\
+                                （等价 ssh -J 241,vm2 目标机，各跳用各自账号）",
                             )
                             .weak()
                             .small(),
@@ -851,30 +978,77 @@ fn netplan_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-/// 首配命令全文：U盘挂载段 + netplan 静态 IP 段。
+/// 首配命令全文：U盘挂载段 + 通用静态 IP 段。
 /// 用途：GUI 与目标机无网络路径，命令经 U 盘带到目标机——
 /// 装完系统插 U 盘，按生成文本里的顺序 lsblk → 挂载到 /mnt/usb → cd 过去 → 配静态 IP。
+/// 静态 IP 段是通用版：首配时机上不知道目标机是什么系统，
+/// 脚本在目标机上自检——有 netplan 走 Ubuntu、有 nmcli 走 RHEL 系/桌面版、
+/// 有 /etc/debian_version 走 Debian 的 interfaces。
 /// 显示与「复制命令」共用这一个构造，保证两处永远一致。
 fn first_config_cmd(fc: &FirstConfig) -> String {
     let iface = if fc.iface.trim().is_empty() { "<网卡>" } else { fc.iface.trim() };
     let ip = if fc.ip.trim().is_empty() { "<IP/前缀>" } else { fc.ip.trim() };
     let gw = if fc.gw.trim().is_empty() { "<网关>" } else { fc.gw.trim() };
     let dns = if fc.dns.trim().is_empty() { "223.5.5.5,114.114.114.114" } else { fc.dns.trim() };
-    let yaml = format!(
-        "network:\n  version: 2\n  ethernets:\n    {iface}:\n      dhcp4: false\n      addresses: [{ip}]\n      routes:\n        - to: default\n          via: {gw}\n      nameservers:\n        addresses: [{dns}]\n"
-    );
-    format!(
-        "# ---- U盘段：本命令先拷进U盘；目标机插U盘后逐行执行 ----\n\
-         lsblk                                  # 找U盘分区：按容量认，一般是 sdb1\n\
-         sudo mkdir -p /mnt/usb\n\
-         sudo mount /dev/sdX1 /mnt/usb          # sdX1 换成上一步 lsblk 看到的U盘分区\n\
-         cd /mnt/usb\n\
-         # ---- 静态 IP 首配（存成 .sh 可整段执行；也可直接逐段粘贴控制台）----\n\
-         sudo sh -c 'mkdir -p /etc/netplan && cat > /etc/netplan/99-console-static.yaml <<EOF'\n\
-         {yaml}\
-         EOF\n\
-         sudo sh -c 'chmod 600 /etc/netplan/99-console-static.yaml && netplan apply'"
-    )
+    let lines = vec![
+        "# ---- U盘段：本命令先拷进U盘；目标机插U盘后逐行执行 ----".to_string(),
+        "lsblk                                  # 找U盘分区：按容量认，一般是 sdb1".into(),
+        "sudo mkdir -p /mnt/usb".into(),
+        "sudo mount /dev/sdX1 /mnt/usb          # sdX1 换成上一步 lsblk 看到的U盘分区".into(),
+        "cd /mnt/usb".into(),
+        "# ---- 静态 IP 首配（通用版，自动适配系统）：可整段粘贴控制台，或存成 .sh 放 U 盘执行 ----".into(),
+        format!("IFACE=\"{iface}\""),
+        format!("IPADDR=\"{ip}\""),
+        format!("GW=\"{gw}\""),
+        format!("DNS=\"{dns}\""),
+        String::new(),
+        "if command -v netplan >/dev/null 2>&1; then".into(),
+        "    echo \"== Ubuntu 系：netplan ==\"".into(),
+        "    sudo tee /etc/netplan/99-console-static.yaml >/dev/null <<EOF".into(),
+        "network:".into(),
+        "  version: 2".into(),
+        "  ethernets:".into(),
+        "    $IFACE:".into(),
+        "      dhcp4: false".into(),
+        "      addresses: [$IPADDR]".into(),
+        "      routes:".into(),
+        "        - to: default".into(),
+        "          via: $GW".into(),
+        "      nameservers:".into(),
+        "        addresses: [$DNS]".into(),
+        "EOF".into(),
+        "    sudo chmod 600 /etc/netplan/99-console-static.yaml".into(),
+        "    sudo netplan apply".into(),
+        "elif command -v nmcli >/dev/null 2>&1; then".into(),
+        "    echo \"== RHEL 系 / 桌面版：NetworkManager ==\"".into(),
+        // 幂等：已有同名连接则改配置，没有则新建
+        "    sudo nmcli con add type ethernet ifname \"$IFACE\" con-name \"static-$IFACE\" \\".into(),
+        "        ipv4.method manual ipv4.addresses \"$IPADDR\" ipv4.gateway \"$GW\" ipv4.dns \"$DNS\" \\".into(),
+        "        || sudo nmcli con mod \"static-$IFACE\" ipv4.method manual ipv4.addresses \"$IPADDR\" ipv4.gateway \"$GW\" ipv4.dns \"$DNS\"".into(),
+        "    sudo nmcli con up \"static-$IFACE\"".into(),
+        "elif [ -f /etc/debian_version ]; then".into(),
+        "    echo \"== Debian 系：/etc/network/interfaces ==\"".into(),
+        "    sudo sh -c \"cat >> /etc/network/interfaces\" <<EOF".into(),
+        String::new(),
+        "auto $IFACE".into(),
+        "iface $IFACE inet static".into(),
+        "    address $IPADDR".into(),
+        "    gateway $GW".into(),
+        "EOF".into(),
+        // Debian 的 dns-nameservers 依赖 resolvconf，不装就直接写 resolv.conf
+        "    for d in $(echo \"$DNS\" | tr ',' ' '); do".into(),
+        "        echo \"nameserver $d\" | sudo tee -a /etc/resolv.conf >/dev/null".into(),
+        "    done".into(),
+        "    sudo ifdown \"$IFACE\" 2>/dev/null".into(),
+        "    sudo ifup \"$IFACE\"".into(),
+        "else".into(),
+        "    echo '!! 未识别的系统：没有 netplan / nmcli / debian 标记，请手动配置静态 IP'".into(),
+        "fi".into(),
+        String::new(),
+        "echo \"== 结果核对 ==\"".into(),
+        "ip -4 addr show \"$IFACE\" 2>/dev/null || ip -4 addr show".into(),
+    ];
+    lines.join("\n")
 }
 
 fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
@@ -886,7 +1060,9 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| {
             ui.label("GUI 需要机器 SSH 可达。新机器有 DHCP 时先用租约 IP 连接即可；完全隔离时在本页填好参数，\
-            把生成的命令拷进U盘带到目标机执行（文本自带 U 盘挂载步骤），或直接拿到物理控制台粘贴。");
+            把生成的命令拷进U盘带到目标机执行（文本自带 U 盘挂载步骤），或直接拿到物理控制台粘贴。\
+            命令是通用的：不知道目标机是什么系统也没关系，脚本会在目标机上自检，\
+            自动走 Ubuntu(netplan) / RHEL 系(nmcli) / Debian(interfaces) 之一。");
             ui.separator();
             egui::Grid::new("first_cfg_grid").num_columns(2).show(ui, |ui| {
                 ui.label("网卡");
@@ -1027,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn first_config_cmd_usb_and_heredoc() {
+    fn first_config_cmd_usb_and_universal() {
         let cmd = first_config_cmd(&sample_fc());
         // U盘段四步齐全且有序：lsblk → mkdir → mount → cd
         let ls = cmd.find("lsblk").expect("缺 lsblk");
@@ -1035,15 +1211,25 @@ mod tests {
         let mount = cmd.find("mount /dev/sdX1 /mnt/usb").expect("缺 mount");
         let cd = cmd.find("cd /mnt/usb").expect("缺 cd");
         assert!(ls < mkdir && mkdir < mount && mount < cd);
-        // netplan 参数落位；空 DNS 用默认兜底
-        assert!(cmd.contains("addresses: [192.168.1.100/24]"));
-        assert!(cmd.contains("223.5.5.5,114.114.114.114"));
-        // heredoc 粘贴把戏保持：起始行 EOF 在引号内、结束行独立、收尾 chmod+apply
-        assert!(cmd.contains("<<EOF'\nnetwork:"));
-        assert!(cmd.contains("\nEOF\nsudo sh -c 'chmod 600"));
+        // 参数落位在脚本头部的变量区（分支引用变量，改一处全生效）
+        assert!(cmd.contains("IFACE=\"enp2s0\""));
+        assert!(cmd.contains("IPADDR=\"192.168.1.100/24\""));
+        assert!(cmd.contains("GW=\"192.168.1.1\""));
+        assert!(cmd.contains("DNS=\"223.5.5.5,114.114.114.114\""));
+        // 三个系统分支齐全，且判定顺序 netplan → nmcli → debian
+        let netplan = cmd.find("command -v netplan").expect("缺 netplan 分支");
+        let nmcli = cmd.find("command -v nmcli").expect("缺 nmcli 分支");
+        let debian = cmd.find("/etc/debian_version").expect("缺 Debian 分支");
+        assert!(netplan < nmcli && nmcli < debian);
+        assert!(cmd.contains("sudo netplan apply"));
+        assert!(cmd.contains("nmcli con add type ethernet"));
+        assert!(cmd.contains("cat >> /etc/network/interfaces"));
+        // heredoc 结构保持：netplan yaml 与 debian 追加段各自有起止
+        assert!(cmd.contains("<<EOF\nnetwork:"));
+        assert!(cmd.contains("\nauto $IFACE"));
         // 空字段回退占位符（提示操作者必须替换）
         let mut fc = sample_fc();
         fc.iface = "  ".into();
-        assert!(first_config_cmd(&fc).contains("<网卡>"));
+        assert!(first_config_cmd(&fc).contains("IFACE=\"<网卡>\""));
     }
 }

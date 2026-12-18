@@ -364,16 +364,60 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                     .show(ui, |ui| {
                         for p in &step.params {
                             ui.label(&p.label);
-                            let mut val =
-                                params.get(&p.key).cloned().unwrap_or_else(|| p.default_value());
+                            let mut val = params.get(&p.key).cloned().unwrap_or_default();
+                            // 未设置过（空）的参数 → 带入动态默认
+                            // （如 VM 登录用户 = 宿主机登录账号、桥接网卡 = 探测到的默认路由网卡）；
+                            // 带入即写回参数表，用户随后可自由修改，不会被反复覆盖
+                            if val.is_empty() {
+                                val = crate::ui::kvm::param_dynamic_default(
+                                    app, machine_id, &step.id, &p.key,
+                                )
+                                .filter(|d| !d.is_empty())
+                                .unwrap_or_else(|| p.default_value());
+                            }
                             match &p.ptype {
                                 ParamType::Text { prefix, .. } => {
-                                    let mut fe = egui::TextEdit::singleline(&mut val)
-                                        .desired_width(240.0);
-                                    if !p.help.is_empty() {
-                                        fe = fe.hint_text(&p.help);
+                                    // 动态下拉候选（值, 标签）：
+                                    // * kvm-create 的 os-variant ← 该宿主机「列出可用 os-variant」的解析
+                                    // * kvm-bridge 的 宿主机网卡 ← 探测到的网卡列表（标签带 IP）
+                                    let dynamic = crate::ui::kvm::param_dynamic_options(
+                                        app, machine_id, &step.id, &p.key,
+                                    );
+                                    if let Some(mut opts) = dynamic {
+                                        // 已有手输值不在候选里时保留为第一项，避免丢配置
+                                        if !val.trim().is_empty() && !opts.iter().any(|(v, _)| *v == val) {
+                                            opts.insert(0, (val.clone(), format!("{val}（当前值）")));
+                                        }
+                                        let shown = opts
+                                            .iter()
+                                            .find(|(v, _)| *v == val)
+                                            .map(|(_, l)| l.clone())
+                                            .unwrap_or_else(|| {
+                                                if val.is_empty() { "选择…".into() } else { val.clone() }
+                                            });
+                                        egui::ComboBox::from_id_salt((
+                                            "param_dyn", machine_id.to_string(),
+                                            step.id.clone(), p.key.clone(),
+                                        ))
+                                        .selected_text(shown)
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in &opts {
+                                                ui.selectable_value(&mut val, v.clone(), l);
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(format!(
+                                            "候选 {} 项，来自本机的探测/检测结果（未检测到候选时此参数是手输文本框）",
+                                            opts.len()
+                                        ));
+                                    } else {
+                                        let mut fe = egui::TextEdit::singleline(&mut val)
+                                            .desired_width(240.0);
+                                        if !p.help.is_empty() {
+                                            fe = fe.hint_text(&p.help);
+                                        }
+                                        ui.add(fe);
                                     }
-                                    ui.add(fe);
                                     if let Some(px) = prefix {
                                         ui.label(egui::RichText::new(format!("(前缀 {px})")).weak().small());
                                     }
