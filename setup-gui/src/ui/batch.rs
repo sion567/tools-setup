@@ -269,12 +269,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     });
     match &stored {
         Some(cmd) => {
-            let mut shown = cmd.clone();
-            ui.add(
-                egui::TextEdit::multiline(&mut shown)
-                    .code_editor()
-                    .desired_rows(2),
-            );
+            crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
             if app.batch.join_preview != *cmd {
                 app.batch.join_preview = cmd.clone();
             }

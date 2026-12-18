@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod batch;
+pub mod highlight;
 pub mod history;
 pub mod ops;
 pub mod kvm;
@@ -1091,14 +1092,9 @@ fn first_config_dialog(app: &mut App, ctx: &egui::Context) {
                         .small(),
                 );
             });
-            // 固定高度 + 内部滚动：TextEdit 会随内容撑高，必须套 ScrollArea 限高
+            // 固定高度 + 内部滚动：全文较长，必须套 ScrollArea 限高
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                let mut shown = cmd.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut shown)
-                        .code_editor()
-                        .desired_width(ui.available_width()),
-                );
+                crate::ui::highlight::code_preview(ui, &cmd, ui.available_width());
             });
         });
     if !open {

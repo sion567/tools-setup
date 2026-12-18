@@ -115,8 +115,8 @@ pub struct OpsState {
     pub maint_rec_text: String,
     /// 日志速查：指定服务名（journalctl -u）
     pub syspeek_unit: String,
-    /// 运维台动作执行状态（key = "machine_id|动作标题"）：页面按钮旁的 ✓/✗ 与
-    /// 顶部「最近动作」状态条的数据源。运行时状态，重启清空（完整记录看任务历史）
+    /// 运维台动作执行状态（key = "machine_id|动作标题"）：页面按钮旁的
+    /// ✓/✗/⟳ 徽标的数据源。运行时状态，重启清空（完整记录看任务历史）
     pub action_runs: BTreeMap<String, ActionRun>,
     /// 实时监控图表（任务管理器性能页风格）的状态与每机历史
     pub sysstat: SysStat,
@@ -619,11 +619,6 @@ pub enum ActionStatus {
 #[derive(Clone, Debug)]
 pub struct ActionRun {
     pub status: ActionStatus,
-    /// 展示时间（HH:MM:SS）
-    pub at: String,
-    /// 排序用
-    pub at_unix: i64,
-    pub summary: String,
 }
 
 fn action_key(mid: &str, title: &str) -> String {
@@ -637,28 +632,20 @@ pub(crate) fn record_action_start(app: &mut App, mid: &str, title: &str) {
 fn record_action_start_st(st: &mut OpsState, mid: &str, title: &str) {
     st.action_runs.insert(
         action_key(mid, title),
-        ActionRun {
-            status: ActionStatus::Running,
-            at: crate::util::now_string_hms(),
-            at_unix: crate::util::now_unix_secs(),
-            summary: "执行中…".into(),
-        },
+        ActionRun { status: ActionStatus::Running },
     );
 }
 
-pub(crate) fn record_action_end(app: &mut App, mid: &str, title: &str, ok: bool, summary: &str) {
-    record_action_end_st(&mut app.ops, mid, title, ok, summary);
+pub(crate) fn record_action_end(app: &mut App, mid: &str, title: &str, ok: bool) {
+    record_action_end_st(&mut app.ops, mid, title, ok);
 }
 
-fn record_action_end_st(st: &mut OpsState, mid: &str, title: &str, ok: bool, summary: &str) {
+fn record_action_end_st(st: &mut OpsState, mid: &str, title: &str, ok: bool) {
     let key = action_key(mid, title);
     // 只在确实登记过（Running）时落定：避免别的入口误写
     if let Some(r) = st.action_runs.get_mut(&key) {
         *r = ActionRun {
             status: if ok { ActionStatus::Ok } else { ActionStatus::Failed },
-            at: crate::util::now_string_hms(),
-            at_unix: crate::util::now_unix_secs(),
-            summary: format!("{} · {}", summary, crate::util::now_string_hms()),
         };
     }
 }
@@ -2203,21 +2190,21 @@ mod action_tests {
     use super::*;
 
     #[test]
-    fn action_run_lifecycle_and_recent_order() {
+    fn action_run_lifecycle() {
         let mut st = OpsState::default();
         // 未登记的动作：查不到状态
         assert!(action_state_in(&st, "m1", "磁盘用量").is_none());
         // 登记执行中 → 落定成功
         record_action_start_st(&mut st, "m1", "磁盘用量");
         assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Running));
-        record_action_end_st(&mut st, "m1", "磁盘用量", true, "exit 0");
+        record_action_end_st(&mut st, "m1", "磁盘用量", true);
         assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Ok));
         // 失败落定
         record_action_start_st(&mut st, "m1", "系统日志 200 行");
-        record_action_end_st(&mut st, "m1", "系统日志 200 行", false, "exit 1");
+        record_action_end_st(&mut st, "m1", "系统日志 200 行", false);
         assert_eq!(action_state_in(&st, "m1", "系统日志 200 行"), Some(ActionStatus::Failed));
         // 未登记过的动作不误写（record_end 守卫）
-        record_action_end_st(&mut st, "m1", "从没点过的动作", true, "exit 0");
+        record_action_end_st(&mut st, "m1", "从没点过的动作", true);
         assert!(action_state_in(&st, "m1", "从没点过的动作").is_none());
         // 按 机器|动作 作键：不同机器的同名动作互不串扰
         record_action_start_st(&mut st, "m2", "磁盘用量");

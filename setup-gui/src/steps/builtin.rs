@@ -1139,6 +1139,13 @@ pub fn builtin_steps() -> Vec<StepDef> {
     oslist.needs_root = false;
     oslist.description = "create -o 的合法值参考（输出原文展示）".into();
 
+    let mut osdb = kvm_base("kvm-osdb-update", "更新 osinfo 系统库", 37);
+    osdb.template = "bash {script} osdb-update".into();
+    osdb.description = "oslist 数据源太旧（下拉缺新 Fedora 条目）时用：先走发行版仓库升级，\
+        不够再导入上游库（GitLab，国内网络不稳）。纯离线做法：把 osinfo-db-*.tar.xz \
+        经「文件传输」传到远端 .config/linux-setup-gui/ 后再跑本步，自动本地导入。\
+        跑完重跑「列出可用 os-variant」刷新下拉".into();
+
     let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 38);
     install.template = "bash {script} install {gui}".into();
     install.params = vec![ParamDef::checkbox("gui", "安装图形管理界面 virt-manager", false, "--gui")];

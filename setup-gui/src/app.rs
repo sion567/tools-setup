@@ -1167,7 +1167,7 @@ impl App {
                 status,
                 crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
             );
-            crate::ui::ops::record_action_end(self, &mid, &title, ok, &base_summary);
+            crate::ui::ops::record_action_end(self, &mid, &title, ok);
         }
 
         // ---- 特殊 tag：运维台作业 ----

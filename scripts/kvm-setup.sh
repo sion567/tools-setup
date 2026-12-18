@@ -7,6 +7,7 @@
 #
 #   kvm-setup.sh check                 # 硬件就绪检查（VT-x/AMD-V、嵌套虚拟化）
 #   kvm-setup.sh oslist                # 列出本机能指定的系统代号（create 的 -o 值）
+#   kvm-setup.sh osdb-update           # 更新 oslist 的数据源 osinfo-db（缺新 Fedora 条目时用）
 #   kvm-setup.sh img-url [-o XX] [--cloud URL]   # 预览云镜像 URL（只探测不下载）
 #   kvm-setup.sh install [--gui]       # 安装 qemu-kvm + libvirt（--gui 加图形界面）
 #   kvm-setup.sh bridge -i ens18       # 桥接宿主机网卡 -> br0（VM 直接进内网）
@@ -43,7 +44,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.13"
+VERSION="1.15"
 
 # 调试模式: sudo DEBUG=1 bash kvm-setup.sh <action> ... 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -73,25 +74,39 @@ CLOUD_IMG_OFFICIAL="https://cloud-images.ubuntu.com/noble/current/noble-server-c
 
 # Fedora 云镜像没有 -latest 稳定文件名（文件名带点版本号，如
 # Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2，每次 compose 都会变），
-# 只能从镜像目录列表动态解析最新文件。USTC 目录是纯 HTML 可 grep；
-# EOL 的 Fedora（如 42）目录只剩 README，解析失败即提示。
-resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> URL 或空
+# 只能从镜像目录列表动态解析最新文件。USTC 目录是纯 HTML 可 grep。
+# EOL 的 Fedora 会被镜像源整目录清掉（2026-12 实测 42: USTC 404、官方
+# releases/ 目录空、文件移到 archives.fedoraproject.org）——第三跳走官方归档。
+# 注意: 本函数必须在"解析不到"时安静地返回空+0（输出空串由 caller 提示），
+# 不能因 grep 无匹配/尾句测试失败触发 set -e/ERR trap 把整个脚本判死
+# （v1.13 的教训：pipefail 让 87 行的 grep 直接 abort，优雅回退没机会跑）。
+resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> URL 或空（总是返回 0）
     local rel
     rel=$(printf '%s' "$1" | tr -d '-')
     rel=${rel#fedora}
     rel=${rel%%[!0-9]*}
     [ -n "$rel" ] || return 0
     local base url
+    # 三跳: USTC(国内直连) -> 官方 releases(需代理/重定向) -> 官方 archive(EOL 版本)
     base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/x86_64/images"
     url=$(curl -s --max-time 15 "$base/" 2>/dev/null \
-        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1)
+        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
     if [ -z "$url" ]; then
         # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
         base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images"
         url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
-            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1)
+            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
     fi
-    [ -n "$url" ] && echo "$base/$url"
+    if [ -z "$url" ]; then
+        # EOL 版本官方 releases/ 只剩空壳 → 归档库（国内无 fedora-archive 镜像，直连官方）
+        base="https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/$rel/Cloud/x86_64/images"
+        url=$(curl -s --max-time 20 "$base/" 2>/dev/null \
+            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
+    fi
+    if [ -n "$url" ]; then
+        echo "$base/$url"
+    fi
+    return 0
 }
 
 # ---------- 版本 -> 代号映射表 ----------
@@ -177,8 +192,9 @@ https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-amd64
             if [ -n "$fed" ]; then
                 echo "$fed"
             else
-                echo "WARNING: cannot resolve a Fedora cloud image for '$1' (USTC + official both failed;" >&2
-                echo "         is this Fedora release EOL? check https://alt.fedoraproject.org/cloud/)" >&2
+                echo "WARNING: cannot resolve a Fedora cloud image for '$1' (USTC + official + archive all failed;" >&2
+                echo "         check network/proxy, or pick a supported release at https://alt.fedoraproject.org/cloud/," >&2
+                echo "         or pass --cloud <URL> manually)" >&2
                 echo ""
             fi ;;
         *)
@@ -234,6 +250,9 @@ Usage: sudo bash kvm-setup.sh <action> [options]
 
   check                hardware readiness (VT-x/AMD-V, nested virtualization)
   oslist               list OS variants (-o) supported by this host
+  osdb-update [--from FILE] [--no-upstream]   refresh osinfo-db (oslist data)
+                       distro repo first; local file next; upstream last.
+                       --no-upstream keeps it fully offline (--from helps too)
   img-url [-o XX] [--cloud URL]   preview/verify the default cloud image URL
   install [--gui]      install qemu + libvirt stack (+virt-manager GUI)
   bridge -i <nic>      bridge host NIC -> br0 (VMs join the LAN)
@@ -454,6 +473,121 @@ do_oslist() {
 
     echo ""
     echo "Example: sudo bash $0 create -n vm1 --cloud -o ubuntu24.04 -p 'YourPass123'"
+}
+
+# ---------- osdb-update：更新宿主机的 osinfo-db（oslist 的数据源） ----------
+# 背景: osinfo-db 是发行版打包的数据快照，Ubuntu/RHEL 稳定版仓库常年停在旧版本
+# （缺新 Fedora 条目，oslist 下拉就没有）。上游发布站 2026 年从 pagure 迁到
+# GitLab（osinfo-db-latest.xz 旧短链已 404，别写回）。
+# 策略按"不经外网优先"排序:
+#   1) 发行版包升级（走国内镜像源；Fedora 宿主机通常一步到位）
+#   2) 升级后已含目标 fedora 条目 → 完成，全程不碰 GitLab
+#   3) 本地 release 包：--from FILE，或 GUI 文件传输放到 <家目录>/APP_DIR 下
+#   4) 最后才从上游 GitLab 下载（--no-upstream 可禁用，纯离线）
+# OSDB_MIN_FEDORA 跟随脚本 VERSION 维护：db v20260812 收录到 fedora44。
+OSDB_MIN_FEDORA=44
+OSDB_RELEASE="v20260812"
+
+# osinfo-db 里最新的 fedoraNN 条目号（无 fedora 条目或 osinfo-query 缺失时输出空）
+osdb_fedora_max() {
+    osinfo-query os --fields short-id 2>/dev/null \
+        | grep -oE '^fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
+}
+
+do_osdb_update() {
+    need_root "$@"
+    local from="" no_upstream=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --from)       [ -n "${2:-}" ] || die "osdb-update: --from needs a file path"; from=$2; shift 2 ;;
+            --no-upstream) no_upstream=1; shift ;;
+            *) die "osdb-update: unknown argument $1 (usage: osdb-update [--from FILE] [--no-upstream])" ;;
+        esac
+    done
+
+    # 导入工具缺失时先补装（走发行版源，不经 GitLab；oslist 依赖的 osinfo-query 顺带确认）
+    if ! command -v osinfo-db-import >/dev/null 2>&1; then
+        echo "[info] osinfo-db-import not found, installing from distro repo..."
+        if command -v dnf >/dev/null 2>&1; then
+            dnf install -y osinfo-db-tools || die "dnf install osinfo-db-tools failed"
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y osinfo-db-tools || die "yum install osinfo-db-tools failed"
+        elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq || true
+            apt-get install -y osinfo-db-import || die "apt-get install osinfo-db-import failed"
+        else
+            die "no dnf/yum/apt-get; install osinfo-db-tools manually first"
+        fi
+    fi
+    command -v osinfo-query >/dev/null 2>&1 \
+        || echo "[warn] osinfo-query missing (osinfo-tools) - install it to verify: apt install osinfo-tools"
+
+    local cur target=$OSDB_MIN_FEDORA
+    cur=$(osdb_fedora_max)
+    echo "[info] current newest fedora entry: ${cur:-none} (target >= $target)"
+
+    # 第 1 跳：发行版包升级（可能不够新，失败不致命）
+    echo "[info] [1/3] upgrading osinfo-db from distro repo..."
+    if command -v dnf >/dev/null 2>&1; then
+        dnf upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] dnf upgrade osinfo-db: skipped (not in repo or already newest)"
+    elif command -v yum >/dev/null 2>&1; then
+        yum upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] yum upgrade osinfo-db: skipped (not in repo or already newest)"
+    elif command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq || true
+        apt-get install --only-upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] apt osinfo-db: skipped (already newest in repo)"
+    else
+        echo "[warn] no dnf/yum/apt-get, skip distro repo step"
+    fi
+    cur=$(osdb_fedora_max)
+    echo "[info] after distro upgrade: ${cur:-none}"
+    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+        echo "[ok] osinfo-db is fresh enough - no upstream fetch needed"
+        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+        return 0
+    fi
+
+    # 第 2 跳：本地 release 包（--from 指定，或 GUI 文件传输放到脚本上传目录）
+    if [ -z "$from" ]; then
+        local uh
+        # || true：getent 缺失/查不到时 pipefail 会让整条管道非零，set -e 会静默退出
+        uh=$(getent passwd "${SUDO_USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)
+        uh=${uh:-$HOME}
+        from=$(ls -1 "$uh/$APP_DIR"/osinfo-db-*.tar.xz 2>/dev/null | sort -V | tail -1 || true)
+        [ -n "$from" ] && echo "[info] found local osinfo-db package: $from"
+    fi
+    if [ -n "$from" ]; then
+        echo "[info] [2/3] importing local package: $from"
+        osinfo-db-import --system "$from" || die "import failed: $from (corrupt download? re-transfer it)"
+        cur=$(osdb_fedora_max)
+        echo "[info] after local import: ${cur:-none}"
+        if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+            echo "[ok] osinfo-db updated from local package"
+            echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+            return 0
+        fi
+    fi
+
+    # 第 3 跳：上游 GitLab（国内网络可能不稳；--no-upstream 纯离线时跳过）
+    if [ "$no_upstream" = "1" ]; then
+        die "osinfo-db still below target ($cur < $target) and upstream fetch disabled (--no-upstream). Provide a package: osdb-update --from <file>"
+    fi
+    local ver="${OSDB_RELEASE#v}"
+    local url="https://gitlab.com/api/v4/projects/libosinfo%2Fosinfo-db/packages/generic/release-assets/${OSDB_RELEASE}/osinfo-db-${ver}%2Etar%2Exz"
+    echo "[info] [3/3] fetching upstream db from GitLab ($OSDB_RELEASE)..."
+    local tmp="/tmp/osinfo-db-${ver}.tar.xz.$$"
+    curl -sL --max-time 300 -o "$tmp" "$url" && [ -s "$tmp" ] \
+        || { rm -f "$tmp"; die "download failed: $url (network? use --from with a manually transferred file, or --no-upstream to stop here)"; }
+    echo "[info] importing $tmp"
+    osinfo-db-import --system "$tmp" || { rm -f "$tmp"; die "import failed (downloaded file invalid?)"; }
+    rm -f "$tmp"
+    cur=$(osdb_fedora_max)
+    echo "[info] after upstream import: ${cur:-none}"
+    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+        echo "[ok] osinfo-db updated from upstream ($OSDB_RELEASE)"
+        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+    else
+        die "osinfo-db still below target ($cur < $target); newest upstream may not contain it yet - edit OSDB_RELEASE in this script"
+    fi
 }
 
 # ---------- install：安装 KVM 工具链 ----------
@@ -1259,6 +1393,7 @@ main() {
     case "$action" in
         check)    do_check "$@" ;;
         oslist|variants) do_oslist ;;
+        osdb-update) do_osdb_update "$@" ;;
         img-url)  do_img_url "$@" ;;
         install)  do_install "$@" ;;
         bridge)   do_bridge "$@" ;;

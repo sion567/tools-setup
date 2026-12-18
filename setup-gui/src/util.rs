@@ -270,11 +270,6 @@ pub fn now_string() -> String {
     chrono::Local::now().format("%m-%d %H:%M:%S").to_string()
 }
 
-/// 本地时间展示串（HH:MM:SS，运维台动作角标/最近动作条用）
-pub fn now_string_hms() -> String {
-    chrono::Local::now().format("%H:%M:%S").to_string()
-}
-
 /// Unix 秒（任务历史的 started_at 排序/展示用）
 pub fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()

@@ -547,13 +547,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
 
             if let Some((sid, cmd)) = &app.wizard.preview {
                 if sid == &step.id {
-                    let mut shown = cmd.clone();
-                    ui.add(
-                        egui::TextEdit::multiline(&mut shown)
-                            .code_editor()
-                            .desired_rows(2)
-                            .desired_width(720.0),
-                    );
+                    crate::ui::highlight::code_preview(ui, cmd, 720.0);
                 }
             }
         });
