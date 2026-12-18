@@ -7,6 +7,7 @@
 #
 #   kvm-setup.sh check                 # 硬件就绪检查（VT-x/AMD-V、嵌套虚拟化）
 #   kvm-setup.sh oslist                # 列出本机能指定的系统代号（create 的 -o 值）
+#   kvm-setup.sh img-url [-o XX] [--cloud URL]   # 预览云镜像 URL（只探测不下载）
 #   kvm-setup.sh install [--gui]       # 安装 qemu-kvm + libvirt（--gui 加图形界面）
 #   kvm-setup.sh bridge -i ens18       # 桥接宿主机网卡 -> br0（VM 直接进内网）
 #   kvm-setup.sh natrange 192.168.100.0/24   # 修改 default NAT 网段（勿与内网重叠）
@@ -42,7 +43,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.12"
+VERSION="1.13"
 
 # 调试模式: sudo DEBUG=1 bash kvm-setup.sh <action> ... 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -54,10 +55,139 @@ DEFAULT_OS_VARIANT="ubuntu24.04"
 # os-variant 不决定装什么系统（装什么由 --iso/--cloud 镜像决定），
 # 只影响 libvirt 为客户机选择的优化虚拟硬件。传错/传旧问题不大；
 # 不认识的值用 osinfo-query os 或 virt-install --osinfo list 查询
-# 云镜像默认走清华 TUNA 国内源(直连可达、速度快);
-# 检测不可达时自动回退官方源(需代理)。--cloud 手动指定 URL 则不做回退
-DEFAULT_CLOUD_IMG="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
-CLOUD_IMG_OFFICIAL="https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+# 云镜像默认走国内源(直连可达、速度快)，并按 os-variant 自动选择（见下方 cloud_img_pair）。
+# 国内源分工（2026-12 实测 200）: Ubuntu=清华 TUNA，CentOS/Debian=南大 NJU，
+# Fedora=中科大 USTC（文件名带点版本号，动态解析目录取最新，见 resolve_fedora_cloud）
+# （TUNA 没有镜像 centos-cloud/debian-cdimage，且 ubuntu-cloud-images 目录已改版为
+#  <代号>/current/，旧 releases/ 路径已 404——别再写回 releases 结构）
+# 未来版本的自适应: CentOS Stream N 与 Fedora NN 无需改代码；Ubuntu/Debian 的
+# 国内源路径按"代号"组织、代号没法从版本号推出，新版本在 ubuntu_codename/
+# debian_codename 里加一行即可直连国内源，不加则 Ubuntu 落官方直链、Debian 警告回落
+# 检测不可达时自动回退官方源(需代理)。--cloud 手动指定 URL 则不做回退。
+# 注意: 装什么系统由镜像决定，os-variant 只影响 libvirt 的虚拟硬件优化
+IMG_BASE_TUNA="https://mirrors.tuna.tsinghua.edu.cn"
+IMG_BASE_NJU="https://mirrors.nju.edu.cn"
+# 默认镜像 = os-variant 缺省值(ubuntu24.04)用的那条；官方回退 = 同版本官方直链
+DEFAULT_CLOUD_IMG="$IMG_BASE_TUNA/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
+CLOUD_IMG_OFFICIAL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+
+# Fedora 云镜像没有 -latest 稳定文件名（文件名带点版本号，如
+# Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2，每次 compose 都会变），
+# 只能从镜像目录列表动态解析最新文件。USTC 目录是纯 HTML 可 grep；
+# EOL 的 Fedora（如 42）目录只剩 README，解析失败即提示。
+resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> URL 或空
+    local rel
+    rel=$(printf '%s' "$1" | tr -d '-')
+    rel=${rel#fedora}
+    rel=${rel%%[!0-9]*}
+    [ -n "$rel" ] || return 0
+    local base url
+    base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/x86_64/images"
+    url=$(curl -s --max-time 15 "$base/" 2>/dev/null \
+        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1)
+    if [ -z "$url" ]; then
+        # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
+        base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images"
+        url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
+            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1)
+    fi
+    [ -n "$url" ] && echo "$base/$url"
+}
+
+# ---------- 版本 -> 代号映射表 ----------
+# TUNA 的 Ubuntu 云镜像按"代号"组织路径，代号没法从版本号推出，只能查表；
+# Debian 官方路径同样按代号组织。
+# 出新版本后在表里加一行即可继续直连国内源；不加也装得了:
+#   Ubuntu: 自动落官方 releases/<版本>/ 直链(需代理)
+#   Debian: 回落 Ubuntu 镜像并打警告(注意此时系统不对，建议手填 --cloud URL)
+# CentOS Stream / Fedora 无需查表: 路径里有版本号或稳定名，自动适配未来版本
+ubuntu_codename() { # $1=版本号(24.04 等)。只列国内源当前还在镜像的;
+    # EOL 代号被镜像站清理后(如 plucky/oracular 已被 TUNA 删除)删掉即可，
+    # 删了也装得了——探测 404 自动落官方 releases/<版本>/ 直链
+    case $1 in
+        20.04) echo focal ;;
+        22.04) echo jammy ;;
+        24.04) echo noble ;;
+        25.10) echo questing ;;
+        *)     return 1 ;;
+    esac
+}
+
+debian_codename() { # $1=大版本号(12 等)。收录标准: 国内源(NJU)目录实测还在的;
+    # 实测 NJU 已清理 stretch(9) 及更老，官方 cloud.debian.org 亦如此 -> 老版本走 ISO
+    case $1 in
+        10) echo buster ;;
+        11) echo bullseye ;;
+        12) echo bookworm ;;
+        13) echo trixie ;;
+        14) echo forky ;;
+        *)  return 1 ;;
+    esac
+}
+
+# 默认云镜像选择: 按 os-variant 自动适配，输出 "国内镜像 官方镜像" 两个 URL
+cloud_img_pair() { # $1=osvar
+    local rel codename v
+    case "$1" in
+        ubuntu*)
+            v=${1#ubuntu}; v=${v#-}; v=${v%%-*}
+            if codename=$(ubuntu_codename "$v"); then
+                echo "$IMG_BASE_TUNA/ubuntu-cloud-images/$codename/current/$codename-server-cloudimg-amd64.img \
+https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img"
+            else
+                echo "WARNING: no TUNA codename mapped for '$1' (EOL or not-yet-mirrored)." >&2
+                echo "         Trying official cloud-images.ubuntu.com (proxy needed; " >&2
+                echo "         NOTE: official purges <=16.04 too). To use TUNA, add '$v' to ubuntu_codename()." >&2
+                echo "https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img \
+https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img"
+            fi ;;
+        centos*)
+            rel=$(printf '%s' "$1" | tr -d '-')
+            rel=${rel#centos}; rel=${rel#stream}; rel=${rel%%[!0-9]*}
+            if [ "$rel" -ge 9 ] 2>/dev/null; then
+                echo "$IMG_BASE_NJU/centos-cloud/centos/${rel}-stream/x86_64/images/CentOS-Stream-GenericCloud-${rel}-latest.x86_64.qcow2 \
+https://cloud.centos.org/centos/${rel}-stream/x86_64/images/CentOS-Stream-GenericCloud-${rel}-latest.x86_64.qcow2"
+            elif [ "$rel" -eq 7 ] || [ "$rel" -eq 6 ]; then
+                # EOL 且国内镜像站已清理; 官方 cloud.centos.org 还留着 GenericCloud 但服务不稳定(502 频发)
+                echo "WARNING: CentOS $rel is EOL: no China mirror carries it anymore." >&2
+                echo "         Official still serves it (unreliably):" >&2
+                echo "           https://cloud.centos.org/centos/$rel/x86_64/images/CentOS-$rel-x86_64-GenericCloud.qcow2" >&2
+                echo "         Pass that URL via --cloud, or better pick a supported release." >&2
+                echo ""
+            else
+                echo "WARNING: CentOS $rel has NO official cloud images at all (pre-cloud-init era)." >&2
+                echo "         Even if you find one, password injection needs cloud-init in the guest." >&2
+                echo "         Install via --iso instead (ISOs: vault.centos.org)." >&2
+                echo ""
+            fi ;;
+        debian*)
+            rel=$(printf '%s' "$1" | tr -d '-')
+            rel=${rel#debian}; rel=${rel%%[!0-9]*}
+            if codename=$(debian_codename "$rel"); then
+                echo "$IMG_BASE_NJU/debian-cdimage/cloud/$codename/latest/debian-$rel-generic-amd64.qcow2 \
+https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-amd64.qcow2"
+            else
+                echo "WARNING: no codename mapped for '$1' (new Debian release?)." >&2
+                echo "         Add '$rel' to debian_codename() in this script, or pass --cloud URL." >&2
+                echo ""
+            fi ;;
+        fedora*)
+            local fed
+            fed=$(resolve_fedora_cloud "$1")
+            if [ -n "$fed" ]; then
+                echo "$fed"
+            else
+                echo "WARNING: cannot resolve a Fedora cloud image for '$1' (USTC + official both failed;" >&2
+                echo "         is this Fedora release EOL? check https://alt.fedoraproject.org/cloud/)" >&2
+                echo ""
+            fi ;;
+        *)
+            echo "WARNING: no default cloud image for os-variant '$1'." >&2
+            echo "         The OS comes from the image, not os-variant!" >&2
+            echo "         Pass --cloud <URL> for this distro (or use --iso)." >&2
+            echo "" ;;
+    esac
+}
 VM_DIR="/var/lib/libvirt/images"
 TS=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/var/backups/kvm-config/$TS"
@@ -104,6 +234,7 @@ Usage: sudo bash kvm-setup.sh <action> [options]
 
   check                hardware readiness (VT-x/AMD-V, nested virtualization)
   oslist               list OS variants (-o) supported by this host
+  img-url [-o XX] [--cloud URL]   preview/verify the default cloud image URL
   install [--gui]      install qemu + libvirt stack (+virt-manager GUI)
   bridge -i <nic>      bridge host NIC -> br0 (VMs join the LAN)
   natrange <CIDR>      rewrite the default NAT network range, e.g. 192.168.100.0/24
@@ -235,6 +366,58 @@ do_check() {
         echo "Hardware NOT ready - see [FAIL] above."
         return 1
     fi
+}
+
+# ---------- img-url：解析云镜像 URL 并当场探测（不下载、不建 VM） ----------
+# GUI「预览云镜像 URL」按钮用；把"会不会 404"提前到创建之前回答:
+#   * 默认路径: 按 os-variant 走 cloud_img_pair 解析 + 国内源探测(失败自动回退官方)
+#   * --cloud 手填: 只探测这个 URL
+#   * URL 不可达(404/网络不通)在这里就报错退出，而不是等到下载 350MB 时才炸
+do_img_url() {
+    local osvar="$DEFAULT_OS_VARIANT" user_url="" pair url official hdr size tag
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -o) osvar=$2; shift 2 ;;
+            --cloud) if [ -n "${2:-}" ] && [[ "${2:-}" != -* ]]; then user_url=$2; shift 2; else shift 1; fi ;;
+            *) die "img-url: unknown argument $1 (usage: img-url [-o OSVAR] [--cloud URL])" ;;
+        esac
+    done
+    command -v wget >/dev/null 2>&1 || die "wget not found"
+    # 防御: GUI 注入链路失效时模板占位符会原样残留，回落默认而不是把 "{osvar}" 当变体名
+    case "$osvar" in '{osvar}'|'') osvar="$DEFAULT_OS_VARIANT" ;; esac
+
+    if [ -n "$user_url" ]; then
+        url=$user_url
+    else
+        pair=$(cloud_img_pair "$osvar")
+        [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' (see WARNING above)"
+        read -r url official <<< "$pair"
+        if ! wget -q --spider --tries=1 --timeout=8 "$url"; then
+            if [ -n "$official" ]; then
+                echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
+                url=$official
+            else
+                echo "WARNING: cloud-image check failed for $url"
+            fi
+        fi
+    fi
+
+    case "$url" in
+        https://mirrors.*) tag="CN mirror, direct" ;;
+        *)                 tag="OFFICIAL, proxy may be needed" ;;
+    esac
+
+    # HEAD 探测 + 顺便拿文件大小; 失败(404/断网)在这里就死，错误信息带 URL
+    hdr=$(wget -q --spider --server-response --tries=1 --timeout=8 "$url" 2>&1) \
+        || die "image URL unreachable (404 or network): $url"
+    size=$(printf '%s\n' "$hdr" | awk -F': ' 'tolower($1) ~ /content-length/ {v=$NF} END {printf "%.0f", v+0}')
+    echo "[info] cloud image ($tag): $url"
+    if [ -n "$size" ] && [ "$size" -gt 0 ] 2>/dev/null; then
+        echo "[ok] reachable, size $(awk -v b="$size" 'BEGIN{printf "%.0f MB", b/1048576}')"
+    else
+        echo "[ok] reachable (size unknown)"
+    fi
+    echo "[STATUS] ok"
 }
 
 # ---------- oslist：列出本机可用的 os-variant（create 的 -o 值） ----------
@@ -712,7 +895,8 @@ do_uninstall() {
 do_create() {
     need_root "$@"
     need_cmd virt-install
-    local name="" mem=2048 vcpu=2 disk=20 iso="" cloud="" cloud_url="$DEFAULT_CLOUD_IMG" cloud_user=0
+    local name="" mem=2048 vcpu=2 disk=20 iso="" cloud="" cloud_url="" cloud_user=0
+    local cloud_official=""
     local netmode="" br="br0" vmuser="${SUDO_USER:-ubuntu}" vmpass="" osvar="$DEFAULT_OS_VARIANT" autostart=0
 
     while [ $# -gt 0 ]; do
@@ -760,12 +944,29 @@ do_create() {
         echo "[info] NAT mode: VM uses 192.168.122.x, reachable from the host but not the LAN"
     fi
 
-    # 默认镜像(清华)不可达时自动回退官方源; 用户手动指定的 URL 不做回退
-    if [ "$cloud" = "1" ] && [ "$cloud_user" -eq 0 ]; then
-        if ! wget -q --spider --tries=1 --timeout=8 "$cloud_url"; then
-            echo "WARNING: tuna cloud-image check failed, falling back to official (proxy needed)"
-            cloud_url="$CLOUD_IMG_OFFICIAL"
+    # 默认镜像: 按 os-variant 选国内源，探测不可达回退官方源; 用户手动指定的 URL 不做回退。
+    # Fedora 分支是动态解析出的单 URL（本身已做过官方回退），无官方对 => 不再二次回退。
+    # 解析为空(unsupported/EOL/未知系统)时明确报错退出——绝不拿 Ubuntu 镜像顶包装错系统。
+    # 无论默认还是手填，都打印来源标签，让用户一眼看出走的是国内源还是官方源
+    if [ "$cloud" = "1" ]; then
+        if [ "$cloud_user" -eq 0 ]; then
+            local pair
+            pair=$(cloud_img_pair "$osvar")
+            [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' -- pass --cloud <URL> (or --iso), see WARNING above"
+            read -r cloud_url cloud_official <<< "$pair"
+            if ! wget -q --spider --tries=1 --timeout=8 "$cloud_url"; then
+                if [ -n "$cloud_official" ]; then
+                    echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
+                    cloud_url="$cloud_official"
+                else
+                    echo "WARNING: cloud-image check failed for $cloud_url"
+                fi
+            fi
         fi
+        case "$cloud_url" in
+            https://mirrors.*) echo "[info] cloud image (CN mirror, direct): $cloud_url" ;;
+            *)                 echo "[info] cloud image (OFFICIAL, proxy may be needed): $cloud_url" ;;
+        esac
     fi
 
     if [ -n "$iso" ]; then
@@ -1058,6 +1259,7 @@ main() {
     case "$action" in
         check)    do_check "$@" ;;
         oslist|variants) do_oslist ;;
+        img-url)  do_img_url "$@" ;;
         install)  do_install "$@" ;;
         bridge)   do_bridge "$@" ;;
         natrange) do_natrange "$@" ;;

@@ -318,6 +318,8 @@ pub(crate) fn param_dynamic_select_options(
 /// 参数的动态默认值：仅在参数为空（未手动设置）时由 step_card 带入。
 /// * kvm-create 的 vmuser：默认同宿主机登录账号（VM 账号习惯与宿主机一致）
 /// * kvm-bridge 的 iface：默认探测到的默认路由网卡
+/// （kvm-img-url 的 osvar 不在这里：执行/预览时由 builtin::img_url_params 强制
+///   注入「创建虚拟机」卡片的当前值，比渲染期预填更可靠——预览的就是创建时用的）
 pub(crate) fn param_dynamic_default(
     app: &App,
     machine_id: &str,

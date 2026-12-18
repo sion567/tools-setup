@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# ============================================================
+# k8s-ops.sh —— Kubernetes 集群 day-2 运维工具
+#
+# 装机/进集群那半条链在 setup-deb.sh / setup-rhel.sh（k8s/runtime/
+# init/cni/join/reset）；本脚本管集群跑起来之后的日常运维。
+# 与发行版无关（只在 kubectl/kubeadm/etcdctl 层面操作），deb/rhel 通用，
+# 所以独立成文件而不是塞进两个家族脚本。
+#
+# 用法:
+#   sudo bash k8s-ops.sh status                      # 巡检: 节点/异常 Pod/kubelet/etcd/证书
+#   sudo bash k8s-ops.sh drain NODE [--force] [-y]   # cordon + drain（驱逐业务 Pod）
+#   sudo bash k8s-ops.sh uncordon NODE               # 解除排水
+#   sudo bash k8s-ops.sh etcd-backup [DIR] [-k N]    # etcd 快照备份（默认保留 5 份）
+#   sudo bash k8s-ops.sh etcd-verify FILE            # 校验快照文件可读
+#   sudo bash k8s-ops.sh etcd-restore FILE [-y]      # ⚠️ 停本机控制面静态 Pod 后恢复 etcd
+#   sudo bash k8s-ops.sh certs-check                 # 证书到期检查（控制面）
+#   sudo bash k8s-ops.sh certs-renew                 # 全量续期（先备份 pki）+ 重启 kubelet
+#   sudo bash k8s-ops.sh upgrade-plan                # 查看集群升级计划（只读）
+#   sudo bash k8s-ops.sh upgrade-control [-k 1.34] [-y]        # 升级控制面（装包 + upgrade apply）
+#   sudo bash k8s-ops.sh upgrade-node [-k 1.34] [--drain] [-y] # 升级本节点（upgrade node）
+#   sudo bash k8s-ops.sh help
+#
+# 新集群的典型节奏:
+#   装机: setup-deb/rhel 的 k8s -> runtime -> init -> cni -> join
+#   日常: status 巡检 -> 定期 etcd-backup -> certs-check 临期前 certs-renew
+#   升级: upgrade-plan -> upgrade-control -> 逐台 worker upgrade-node
+#
+# 注意:
+#   * 大部分命令需要控制面身份（/etc/kubernetes/admin.conf）；worker 节点
+#     只有 status 可用（且需手工提供 KUBECONFIG），其余命令拒绝执行
+#   * etcd-restore 是全站最高危操作: 停 kubelet + 摘走静态 Pod 清单 +
+#     把 /var/lib/etcd 原样备份后按快照重建，再恢复清单。单控制面集群直接用；
+#     HA 集群恢复的是本成员快照，其余控制面的 /var/lib/etcd 必须手工清空后
+#     重新 kubeadm join（--force 才放行本命令）
+#   * etcd 快照落盘姿势: 借用运行中的 etcd 静态 Pod 里的 etcdctl 执行
+#     snapshot save，写入路径是 /var/lib/etcd（hostPath）即直接落在宿主机上，
+#     再挪到备份目录——不依赖容器里有 tar，kubectl cp 不可用也能跑
+#   * drain/restore 这类破坏性操作: 交互终端要求敲确认词，非交互必须 -y；
+#     GUI 会代答确认词（与 setup-deb/rhel 的 reset 同一套协议）
+#   * 升级只做 kubeadm 侧（plan/apply/node + 装包）；apt/dnf 自动识别，
+#     deb 装完重新 apt-mark hold，rhel 装包自动 --disableexcludes 绕过 repo 排除
+#   * 本文件注释为中文；运行时输出保持英文，避免终端乱码
+# ============================================================
+set -Eeuo pipefail
+
+VERSION="1.0"
+BACKUP_DIR_DEFAULT="/var/backups/k8s-etcd"
+KEEP_DEFAULT=5
+
+# 调试模式: sudo DEBUG=1 bash k8s-ops.sh <action> ... 打印每一步执行轨迹
+if [ "${DEBUG:-0}" = "1" ]; then
+    set -x
+fi
+
+die() {
+    echo "[ERROR] $*" >&2
+    echo "[STATUS] failed" >&2
+    exit 1
+}
+
+on_error() {
+    local rc=$1 cmd=$2 line=$3
+    echo "" >&2
+    echo "[ERROR] k8s-ops.sh v$VERSION aborted (exit code $rc) at line $line" >&2
+    echo "        failed command: $cmd" >&2
+    echo "        debug: sudo DEBUG=1 bash $0 <action> ..." >&2
+    exit "$rc"
+}
+trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
+}
+
+# ---------- 确认协议（与 setup-deb/rhel 的 reset 对齐） ----------
+# 交互终端: 敲确认词; -y: 非交互放行; 都没有: 拒绝执行。
+# GUI 侧 PTY 模式 + confirm_token 代答，三者口径一致。
+confirm_word() {
+    local word=$1 desc=$2 reply
+    echo "DANGEROUS operation: $desc"
+    if [ "${ASSUME:-0}" = "1" ]; then
+        echo "Non-interactive run confirmed via -y."
+    elif [[ -t 0 ]]; then
+        read -r -p "Type '$word' to confirm: " reply
+        [ "$reply" = "$word" ] || die "Cancelled"
+    else
+        die "Non-interactive; add -y to confirm"
+    fi
+}
+
+# ---------- 集群身份 ----------
+setup_kube() {
+    command -v kubectl >/dev/null 2>&1 || die "kubectl not found"
+    [ -n "${KUBECONFIG:-}" ] && return 0
+    [ -f /etc/kubernetes/admin.conf ] || die "kubectl credentials not found (no /etc/kubernetes/admin.conf, KUBECONFIG unset)"
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+}
+
+is_control_plane() {
+    [ -f /etc/kubernetes/admin.conf ] && [ -f /etc/kubernetes/manifests/etcd.yaml ]
+}
+
+need_control_plane() {
+    is_control_plane || die "This action requires a control-plane node (missing /etc/kubernetes/admin.conf or etcd manifest)"
+    setup_kube
+}
+
+# 仅判断凭据是否存在（不 exit），给 worker 节点 --drain 的降级逻辑用
+has_cluster_access() {
+    [ -n "${KUBECONFIG:-}" ] || [ -f /etc/kubernetes/admin.conf ]
+}
+
+# ---------- etcd 访问（借道运行中的静态 Pod） ----------
+etcd_pod() {
+    kubectl -n kube-system get pods -l component=etcd --no-headers -o custom-columns=N:.metadata.name 2>/dev/null | head -1
+}
+
+etcd_pod_count() {
+    kubectl -n kube-system get pods -l component=etcd --no-headers 2>/dev/null | wc -l
+}
+
+# 在 etcd Pod 里执行 etcdctl（证书路径为 kubeadm 默认值）
+etcdctl_in_pod() {
+    kubectl -n kube-system exec "$(etcd_pod)" -- etcdctl \
+        --endpoints=https://127.0.0.1:2379 \
+        --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+        --cert=/etc/kubernetes/pki/etcd/server.crt \
+        --key=/etc/kubernetes/pki/etcd/server.key "$@"
+}
+
+# 从静态 Pod 清单提取 etcd 启动参数（restore 时必须原样带回，否则 member 配置不一致起不来）
+manifest_arg() {
+    grep -oE -- "--$2=[^[:space:]]*" "$1" | head -1 | cut -d= -f2-
+}
+
+# ---------- 升级: 包管理器识别与版本解析 ----------
+PKG=""
+detect_pkg() {
+    if command -v apt-get >/dev/null 2>&1; then PKG=apt
+    elif command -v dnf >/dev/null 2>&1; then PKG=dnf
+    elif command -v yum >/dev/null 2>&1; then PKG=yum
+    else die "no supported package manager (apt-get/dnf/yum)"
+    fi
+}
+
+# resolve_series_version SERIES -> 输出 "upstream full"（如 "1.34.3 1.34.3-1.1"）
+# upstream 给 kubeadm upgrade apply 用，full 给包管理器钉版本用
+resolve_series_version() {
+    local series=$1 full="" up=""
+    case "$PKG" in
+        apt)
+            apt-get update -qq >/dev/null 2>&1 || true
+            full=$(apt-cache madison kubeadm 2>/dev/null | awk -F'|' -v s="$series" \
+                '{ gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 ~ "^"s"\\.") { print $2; exit } }')
+            ;;
+        dnf|yum)
+            full=$("$PKG" --showduplicates list available kubeadm 2>/dev/null | awk -v s="$series" \
+                '$1 ~ /^kubeadm/ && $2 ~ "^"s"\\." { print $2; exit }')
+            ;;
+    esac
+    [ -n "$full" ] || return 1
+    up="${full%%-*}"   # 去掉发行版后缀: 1.34.3-1.1 / 1.34.3-150500.1.1 -> 1.34.3
+    printf '%s %s' "$up" "$full"
+}
+
+# 装指定版本的 kubelet/kubeadm/kubectl（系列内补丁或换系列都走这里）
+# apt 用 pkg=full 钉版（装完重新 hold）；dnf/yum 用 pkg-full + 绕过 repo 的 exclude
+install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
+    local full=$1 p pkgs=""
+    shift
+    for p in "$@"; do
+        case "$PKG" in
+            apt)     pkgs="$pkgs $p=$full" ;;
+            dnf|yum) pkgs="$pkgs $p-$full" ;;
+        esac
+    done
+    case "$PKG" in
+        apt)
+            apt-mark unhold kubelet kubeadm kubectl >/dev/null 2>&1 || true
+            apt-get install -y --allow-change-held-packages $pkgs
+            apt-mark hold kubelet kubeadm kubectl >/dev/null 2>&1 || true
+            ;;
+        dnf|yum)
+            "$PKG" install -y --disableexcludes=kubernetes $pkgs
+            ;;
+    esac
+}
+
+# ============================================================
+# status —— 集群巡检（发现异常置 [STATUS] failed，全部健康则 ok）
+# ============================================================
+do_status() {
+    local healthy=1 not_ready bad_pods
+    setup_kube
+
+    echo "== Nodes =="
+    kubectl get nodes -o wide || { echo "[STATUS] failed" >&2; exit 1; }
+    not_ready=$(kubectl get nodes --no-headers 2>/dev/null \
+        | awk '{ if ($3 != "Ready" && $3 != "Ready,SchedulingDisabled") print "  [WARN] node not Ready: "$1" ("$3")" }' || true)
+    if [ -n "$not_ready" ]; then echo "$not_ready"; healthy=0; fi
+
+    echo ""
+    echo "== Abnormal pods (not Running/Completed) =="
+    bad_pods=$(kubectl get pods -A --no-headers 2>/dev/null \
+        | awk '{ if ($4 != "Running" && $4 != "Completed") print "  "$1"  "$2"  "$4 }' || true)
+    if [ -n "$bad_pods" ]; then echo "$bad_pods"; healthy=0; else echo "  none"; fi
+
+    echo ""
+    echo "== kubelet (local) =="
+    if systemctl is-active --quiet kubelet; then
+        echo "  active"
+    else
+        echo "  [WARN] kubelet not active: $(systemctl is-active kubelet 2>/dev/null || echo unknown)"
+        healthy=0
+    fi
+
+    if is_control_plane; then
+        echo ""
+        echo "== etcd endpoint health =="
+        if kubectl -n kube-system get pods -l component=etcd --no-headers 2>/dev/null | grep -q .; then
+            if ! etcdctl_in_pod endpoint health 2>&1 | sed 's/^/  /'; then healthy=0; fi
+        else
+            echo "  [WARN] etcd pod not found"
+            healthy=0
+        fi
+        echo ""
+        echo "== Certificates =="
+        kubeadm certs check-expiration 2>&1 | sed 's/^/  /' || true
+    fi
+
+    echo ""
+    if [ "$healthy" -eq 1 ]; then
+        echo "[ok] cluster looks healthy"
+        echo "[STATUS] ok"
+    else
+        echo "[WARN] issues found, see [WARN] lines above"
+        echo "[STATUS] failed"
+        exit 1
+    fi
+}
+
+# ============================================================
+# drain / uncordon —— 节点维护
+# ============================================================
+do_drain() {
+    need_root "$@"
+    setup_kube
+    local node="" force=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y)     ASSUME=1 ;;
+            --force) force=1 ;;
+            -*)     die "drain: unknown option $1 (usage: drain NODE [--force] [-y])" ;;
+            *)      node=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$node" ] || die "drain: NODE required (usage: drain NODE [--force] [-y])"
+    kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
+
+    if [ "$(kubectl get node "$node" -o jsonpath='{.spec.unschedulable}')" = "true" ]; then
+        echo "[ok] node '$node' already cordoned, skip cordon"
+        echo "[STATUS] skipped"
+    else
+        kubectl cordon "$node"
+        echo "[ok] node '$node' cordoned"
+    fi
+
+    confirm_word drain "drain evicts all non-DaemonSet pods from '$node' (workloads move to other nodes)"
+    kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data $([ "$force" = "1" ] && echo --force)
+    echo "[ok] node '$node' drained"
+    echo "[STATUS] changed"
+}
+
+do_uncordon() {
+    need_root "$@"
+    setup_kube
+    local node=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -*) die "uncordon: unknown option $1 (usage: uncordon NODE)" ;;
+            *)  node=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$node" ] || die "uncordon: NODE required"
+    kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
+
+    if [ "$(kubectl get node "$node" -o jsonpath='{.spec.unschedulable}')" != "true" ]; then
+        echo "[ok] node '$node' already schedulable"
+        echo "[STATUS] skipped"
+    else
+        kubectl uncordon "$node"
+        echo "[ok] node '$node' is schedulable again"
+        echo "[STATUS] changed"
+    fi
+}
+
+# ============================================================
+# etcd 备份 / 校验 / 恢复（仅控制面）
+# ============================================================
+do_etcd_backup() {
+    need_root "$@"
+    need_control_plane
+    local dir="$BACKUP_DIR_DEFAULT" keep=$KEEP_DEFAULT
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) keep=$2; shift ;;
+            -*) die "etcd-backup: unknown option $1 (usage: etcd-backup [DIR] [-k N])" ;;
+            *)  dir=$1 ;;
+        esac
+        shift
+    done
+    case "$keep" in ''|*[!0-9]*) die "etcd-backup: -k expects a number" ;; esac
+
+    local pod tmp out
+    pod=$(etcd_pod)
+    [ -n "$pod" ] || die "etcd static pod not found (is the control plane healthy?)"
+    mkdir -p "$dir"
+
+    # hostPath /var/lib/etcd: Pod 里写就是宿主机上写，省掉 kubectl cp（etcd 镜像里没有 tar）
+    tmp=/var/lib/etcd/k8s-ops-snapshot.db
+    echo "Saving etcd snapshot via pod $pod -> $tmp ..."
+    etcdctl_in_pod snapshot save "$tmp" >/dev/null
+    echo "Verifying snapshot ..."
+    etcdctl_in_pod snapshot status "$tmp"
+
+    out="$dir/etcd-snapshot-$(date +%Y%m%d-%H%M%S).db"
+    mv "$tmp" "$out"
+    echo "[ok] snapshot saved: $out ($(du -h "$out" | awk '{print $1}'))"
+
+    # 保留最新 keep 份
+    local old
+    old=$(ls -1t "$dir"/etcd-snapshot-*.db 2>/dev/null | tail -n +$((keep + 1)) || true)
+    if [ -n "$old" ]; then
+        echo "Removing old snapshots (keeping $keep):"
+        echo "$old" | sed 's/^/  /'
+        rm -f $old
+    fi
+    echo "[ok] done, keeping $keep newest snapshots in $dir"
+    echo "[STATUS] changed"
+}
+
+do_etcd_verify() {
+    need_root "$@"
+    need_control_plane
+    local file=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -*) die "etcd-verify: unknown option $1 (usage: etcd-verify FILE)" ;;
+            *)  file=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$file" ] && [ -f "$file" ] || die "etcd-verify: snapshot file not found: $file"
+
+    local pod tmp
+    pod=$(etcd_pod)
+    [ -n "$pod" ] || die "etcd static pod not found"
+    tmp=/var/lib/etcd/k8s-ops-verify.db
+    cp -a "$file" "$tmp"
+    etcdctl_in_pod snapshot status "$tmp"
+    rm -f "$tmp"
+    echo "[ok] snapshot is valid"
+    echo "[STATUS] ok"
+}
+
+do_etcd_restore() {
+    need_root "$@"
+    need_control_plane
+    local file="" force=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y)     ASSUME=1 ;;
+            --force) force=1 ;;
+            -*)     die "etcd-restore: unknown option $1 (usage: etcd-restore FILE [-y] [--force])" ;;
+            *)      file=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$file" ] && [ -f "$file" ] || die "etcd-restore: snapshot file not found: $file"
+
+    local members
+    members=$(etcd_pod_count)
+    if [ "$members" -gt 1 ] && [ "$force" -ne 1 ]; then
+        die "HA cluster detected ($members etcd members). Restoring one member from a snapshot leaves \
+the others stale; wipe /var/lib/etcd on the rest and re-join manually. Pass --force only if you know \
+this procedure."
+    fi
+
+    confirm_word restore "this will STOP the control plane on this node, wipe /var/lib/etcd and restore from: $file"
+
+    local ts mdir old_data tmp img mnt etcdctl_bin
+    ts=$(date +%Y%m%d-%H%M%S)
+    mdir="/etc/kubernetes/manifests.bak-$ts"
+    old_data="/var/lib/etcd.bak-$ts"
+    tmp=/var/lib/etcd/k8s-ops-restore.db
+
+    # 1. 快照就位 + 运行中 Pod 验证（此刻 etcd 还活着）
+    cp -a "$file" "$tmp"
+    [ -n "$(etcd_pod)" ] || die "etcd pod not found"
+    echo "Verifying snapshot ..."
+    etcdctl_in_pod snapshot status "$tmp" | sed 's/^/  /'
+
+    # 2. 停 kubelet、摘走静态 Pod 清单（apiserver/etcd/controller-manager 全停）
+    echo "Stopping kubelet and static pods ..."
+    systemctl stop kubelet
+    mkdir -p "$mdir"
+    mv /etc/kubernetes/manifests/*.yaml "$mdir"/
+    local i running=1
+    for i in $(seq 1 30); do
+        if ! pgrep -x kube-apiserver >/dev/null 2>&1 && ! pgrep -x etcd >/dev/null 2>&1; then
+            running=0; break
+        fi
+        sleep 2
+    done
+    if [ "$running" -eq 1 ]; then
+        die "static-pod containers still running after 60s; investigate manually before restoring"
+    fi
+
+    # 3. 原样备份旧数据（恢复失败的退路）
+    echo "Backing up current etcd data -> $old_data ..."
+    mv /var/lib/etcd "$old_data"
+
+    # 4. 从 etcd 镜像里取 etcdctl（镜像没有 shell 也没有宿主机二进制，挂载镜像层拷出来）
+    img=$(grep -E '^[[:space:]]*image:' "$mdir/etcd.yaml" | head -1 | awk '{print $2}' | tr -d '"')
+    [ -n "$img" ] || die "cannot find etcd image in $mdir/etcd.yaml"
+    mnt=/var/lib/k8s-ops-img
+    mkdir -p "$mnt"
+    if ! ctr -n k8s.io images mount "$img" "$mnt" >/dev/null 2>&1; then
+        rmdir "$mnt" 2>/dev/null || true
+        die "ctr images mount failed for $img (is containerd running? is the image unpacked?)"
+    fi
+    etcdctl_bin=$(find "$mnt" -type f -name etcdctl | head -1)
+    [ -n "$etcdctl_bin" ] || { ctr -n k8s.io images unmount "$mnt" >/dev/null 2>&1 || true; die "etcdctl not found inside image $img"; }
+
+    # 5. 按快照重建数据目录——member 参数必须与清单一致，否则 etcd 拒绝启动
+    echo "Restoring etcd data from snapshot ..."
+    "$etcdctl_bin" snapshot restore "$tmp" \
+        --data-dir=/var/lib/etcd-restored \
+        --name "$(manifest_arg "$mdir/etcd.yaml" name)" \
+        --initial-advertise-peer-urls "$(manifest_arg "$mdir/etcd.yaml" initial-advertise-peer-urls)" \
+        --initial-cluster "$(manifest_arg "$mdir/etcd.yaml" initial-cluster)" \
+        --initial-cluster-token "$(manifest_arg "$mdir/etcd.yaml" initial-cluster-token)" >/dev/null
+    ctr -n k8s.io images unmount "$mnt" >/dev/null 2>&1 || true
+    rmdir "$mnt" 2>/dev/null || true
+    rm -f "$tmp"
+
+    mv /var/lib/etcd-restored /var/lib/etcd
+    chmod 700 /var/lib/etcd
+
+    # 6. 清单归位、拉起 kubelet、等控制面回来
+    echo "Restoring manifests and starting kubelet ..."
+    mv "$mdir"/*.yaml /etc/kubernetes/manifests/
+    rmdir "$mdir"
+    systemctl start kubelet
+
+    local ok=0
+    for i in $(seq 1 24); do
+        if kubectl get nodes >/dev/null 2>&1; then ok=1; break; fi
+        sleep 5
+    done
+    if [ "$ok" -eq 1 ]; then
+        echo "[ok] control plane is back"
+    else
+        echo "[WARN] apiserver not reachable within 120s; check: journalctl -u kubelet -f, /var/log/pods/"
+    fi
+    echo "[ok] etcd restored from: $file"
+    echo "     previous data kept at: $old_data (delete it yourself once verified)"
+    if [ "$members" -gt 1 ]; then
+        echo "[WARN] HA cluster: other control-plane nodes still hold STALE etcd data."
+        echo "       Wipe /var/lib/etcd on each and re-join, or restore their snapshots too."
+    fi
+    echo "[STATUS] changed"
+}
+
+# ============================================================
+# 证书（仅控制面；kubeadm 默认一年期，到期 apiserver 整体趴窝）
+# ============================================================
+do_certs_check() {
+    need_root "$@"
+    need_control_plane
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    kubeadm certs check-expiration
+    echo "[ok] see EXPIRES column; renew 30+ days before expiry: sudo bash $0 certs-renew"
+    echo "[STATUS] ok"
+}
+
+do_certs_renew() {
+    need_root "$@"
+    need_control_plane
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    local i
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) ASSUME=1 ;;
+            *)  die "certs-renew: unknown option $1 (usage: certs-renew [-y])" ;;
+        esac
+        shift
+    done
+    confirm_word renew "all kubeadm certificates will be renewed and the control plane restarted (brief outage)"
+
+    local bak="/etc/kubernetes/pki.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a /etc/kubernetes/pki "$bak"
+    echo "[ok] pki backed up to $bak"
+
+    kubeadm certs renew all
+    echo "Restarting kubelet (static pods pick up renewed certs) ..."
+    systemctl restart kubelet
+    for i in $(seq 1 24); do
+        if kubectl get nodes >/dev/null 2>&1; then break; fi
+        sleep 5
+    done
+    kubeadm certs check-expiration
+    echo "[ok] certificates renewed; apiserver reachable: $(kubectl get nodes >/dev/null 2>&1 && echo yes || echo NO - check journalctl -u kubelet)"
+    echo "[STATUS] changed"
+}
+
+# ============================================================
+# 升级（kubeadm 官方流程: 先装新 kubeadm -> apply/node -> 再装 kubelet/kubectl）
+# ============================================================
+do_upgrade_plan() {
+    need_root "$@"
+    need_control_plane
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    detect_pkg
+    case "$PKG" in
+        apt)  apt-get update -qq >/dev/null 2>&1 || true ;;
+        dnf)  dnf makecache -q >/dev/null 2>&1 || true ;;
+        yum)  yum makecache -q >/dev/null 2>&1 || true ;;
+    esac
+    kubeadm upgrade plan
+    echo "[ok] plan generated from current package index"
+    echo "[STATUS] ok"
+}
+
+# 公共前置: 解析目标版本；系列缺省取当前系列。已最新则输出 skipped 提示并退出
+resolve_upgrade_target() { # $1=series(可能为空) -> 设置全局 UP/FULL/CURRENT
+    CURRENT=$(kubeadm version -o short)   # e.g. v1.37.2
+    local series=$1
+    if [ -z "$series" ]; then
+        series=$(printf '%s' "${CURRENT#v}" | awk -F. '{print $1"."$2}')
+        echo "No series given; using current series: v$series"
+    fi
+    if ! resolve_series_version "$series" | { read -r UP FULL; }; then
+        die "no package found for series v$series (pkgs.k8s.io keeps only the last 3 minors)"
+    fi
+    if [ "v$UP" = "$CURRENT" ]; then
+        echo "[ok] already at latest patch of v$series ($CURRENT)"
+        echo "[STATUS] skipped"
+        exit 0
+    fi
+    echo "Target: v$UP (from $CURRENT)"
+}
+
+do_upgrade_control() {
+    need_root "$@"
+    need_control_plane
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    detect_pkg
+    local series=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift ;;
+            -y) ASSUME=1 ;;
+            *)  die "upgrade-control: unknown option $1 (usage: upgrade-control [-k SERIES] [-y])" ;;
+        esac
+        shift
+    done
+    resolve_upgrade_target "$series"
+    confirm_word upgrade "control-plane components will be upgraded to v$UP (apiserver restarts, cluster version goes with it)"
+
+    echo "Running preflight: kubeadm upgrade plan ..."
+    kubeadm upgrade plan
+
+    echo "Installing kubeadm v$UP ..."
+    install_k8s_pkgs "$FULL" kubeadm
+    echo "Applying control-plane upgrade ..."
+    kubeadm upgrade apply "v$UP" --yes
+    echo "Installing kubelet/kubectl v$UP ..."
+    install_k8s_pkgs "$FULL" kubelet kubectl
+    systemctl restart kubelet
+
+    echo "[ok] control plane upgraded: $(kubeadm version -o short)"
+    kubectl get node "$(uname -n)" -o wide 2>/dev/null || true
+    echo "[STATUS] changed"
+}
+
+do_upgrade_node() {
+    need_root "$@"
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
+    detect_pkg
+    local series="" drain=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k)      series=$2; shift ;;
+            -y)      ASSUME=1 ;;
+            --drain) drain=1 ;;
+            *)       die "upgrade-node: unknown option $1 (usage: upgrade-node [-k SERIES] [--drain] [-y])" ;;
+        esac
+        shift
+    done
+    resolve_upgrade_target "$series"
+    confirm_word upgrade "kubelet/kubeadm on this node will be upgraded to v$UP (kubelet restarts, local pods rescheduled by the cluster)"
+
+    local node; node=$(uname -n)
+    if [ "$drain" -eq 1 ]; then
+        if has_cluster_access; then
+            echo "Draining self before upgrade ..."
+            setup_kube
+            kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data || die "drain failed; fix it before upgrading"
+        else
+            echo "[WARN] --drain requested but no cluster credentials on this node (no admin.conf/KUBECONFIG);"
+            echo "       drain this node from the control plane first, then run upgrade-node"
+        fi
+    fi
+
+    echo "Installing kubeadm v$UP ..."
+    install_k8s_pkgs "$FULL" kubeadm
+    echo "Running kubeadm upgrade node ..."
+    kubeadm upgrade node
+    echo "Installing kubelet/kubectl v$UP ..."
+    install_k8s_pkgs "$FULL" kubelet kubectl
+    systemctl restart kubelet
+
+    if [ "$drain" -eq 1 ] && has_cluster_access; then
+        echo "Uncordoning self ..."
+        setup_kube
+        kubectl uncordon "$node"
+    fi
+    echo "[ok] node upgraded: kubelet $(kubelet --version | awk '{print $2}')"
+    echo "[STATUS] changed"
+}
+
+# ============================================================
+# 主流程
+# ============================================================
+usage() {
+    echo "k8s-ops.sh v$VERSION"
+    cat <<'EOF'
+Usage: sudo bash k8s-ops.sh <action> [options]
+
+Actions:
+  status                        cluster health check (nodes/pods/kubelet/etcd/certs)
+  drain NODE [--force] [-y]     cordon + drain (evict non-DaemonSet pods)
+  uncordon NODE                 make node schedulable again
+  etcd-backup [DIR] [-k N]      etcd snapshot (default DIR=/var/backups/k8s-etcd, keep 5)
+  etcd-verify FILE              validate a snapshot file
+  etcd-restore FILE [-y] [--force]  DANGEROUS: stop control plane and restore etcd
+  certs-check                   certificate expiry overview (control plane)
+  certs-renew [-y]              renew all certificates (pki backed up first)
+  upgrade-plan                  kubeadm upgrade plan (read-only)
+  upgrade-control [-k 1.34] [-y]    upgrade control plane (kubeadm upgrade apply)
+  upgrade-node [-k 1.34] [--drain] [-y]  upgrade this node (kubeadm upgrade node)
+  help                          this help
+
+Notes:
+  * control-plane actions need /etc/kubernetes/admin.conf (or KUBECONFIG)
+  * destructive actions: type the confirm word on a TTY, or pass -y
+  * -k accepts a minor series like 1.34; pkgs.k8s.io keeps the last 3 minors
+EOF
+}
+
+main() {
+    [ $# -lt 1 ] && { usage; exit 1; }
+    local action=$1
+    shift
+    case "$action" in
+        status)          do_status "$@" ;;
+        drain)           do_drain "$@" ;;
+        uncordon)        do_uncordon "$@" ;;
+        etcd-backup)     do_etcd_backup "$@" ;;
+        etcd-verify)     do_etcd_verify "$@" ;;
+        etcd-restore)    do_etcd_restore "$@" ;;
+        certs-check)     do_certs_check "$@" ;;
+        certs-renew)     do_certs_renew "$@" ;;
+        upgrade-plan)    do_upgrade_plan "$@" ;;
+        upgrade-control) do_upgrade_control "$@" ;;
+        upgrade-node)    do_upgrade_node "$@" ;;
+        help|-h|--help)  usage ;;
+        *)               die "unknown action: $action (see: bash $0 help)" ;;
+    esac
+}
+
+main "$@"

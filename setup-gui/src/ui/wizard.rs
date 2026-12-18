@@ -580,7 +580,12 @@ fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
         }
         return String::new();
     }
-    let params = m.params.get(&step.id).cloned().unwrap_or_default();
+    let mut params = m.params.get(&step.id).cloned().unwrap_or_default();
+    if step.id == "kvm-img-url" {
+        // 预览按钮永远跟随「创建虚拟机」卡片的 os-variant——预览的就是创建时用的
+        let cv = m.params.get("kvm-create").and_then(|p| p.get("osvar")).cloned();
+        params = builtin::img_url_params(&params, cv.as_deref());
+    }
     match builtin::command_for(step, &params, m.distro.as_ref()) {
         Ok(c) => crate::steps::schema::wrap_final(
             &c,

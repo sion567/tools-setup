@@ -18,6 +18,7 @@ pub enum OpsSub {
     Files,
     Patrol,
     Syspeek,
+    Charts,
 }
 
 // ---------- K8s 数据 ----------
@@ -109,6 +110,9 @@ pub struct OpsState {
     pub adhoc_history: Vec<String>,
     /// 系统速查页选中的机器
     pub syspeek_sel: String,
+    /// 集群维护：etcd 快照恢复命令文本（可编辑持久化——用户可先替换
+    /// <etcd-pod>/<TS> 占位符再复制，编辑内容跨帧保留）
+    pub maint_rec_text: String,
     /// 日志速查：指定服务名（journalctl -u）
     pub syspeek_unit: String,
     /// 运维台动作执行状态（key = "machine_id|动作标题"）：页面按钮旁的 ✓/✗ 与
@@ -659,62 +663,12 @@ fn record_action_end_st(st: &mut OpsState, mid: &str, title: &str, ok: bool, sum
     }
 }
 
-/// 某台机器最近的动作（新的在前，最多 12 条）
-pub fn recent_actions(st: &OpsState, mid: &str) -> Vec<(String, ActionRun)> {
-    let mut v: Vec<(String, ActionRun)> = st
-        .action_runs
-        .iter()
-        .filter(|(k, _)| k.starts_with(&format!("{mid}|")))
-        .map(|(k, r)| (k.splitn(2, '|').nth(1).unwrap_or("").to_string(), r.clone()))
-        .collect();
-    v.sort_by(|a, b| b.1.at_unix.cmp(&a.1.at_unix));
-    v.truncate(12);
-    v
-}
-
 pub(crate) fn action_state(app: &App, mid: &str, title: &str) -> Option<ActionStatus> {
     action_state_in(&app.ops, mid, title)
 }
 
 fn action_state_in(state: &OpsState, mid: &str, title: &str) -> Option<ActionStatus> {
     state.action_runs.get(&action_key(mid, title)).map(|r| r.status)
-}
-
-/// 当前子页对应的机器（最近动作状态条按它过滤）
-fn ops_machine_of(app: &App) -> String {
-    match app.ops.sub.unwrap_or(OpsSub::Adhoc) {
-        OpsSub::Adhoc => app.ops.adhoc_sel.clone(),
-        OpsSub::Syspeek => app.ops.syspeek_sel.clone(),
-        OpsSub::K8s | OpsSub::Maint => app.ops.k8s_sel.clone(),
-        OpsSub::Docker => app.ops.docker_sel.clone(),
-        OpsSub::Files => app.ops.files_pull_machine.clone(),
-        OpsSub::Patrol => String::new(),
-    }
-}
-
-/// 「最近动作」状态条：倒序列出该机最近的动作与结果（悬停看摘要）
-fn action_strip(app: &mut App, ui: &mut egui::Ui, mid: &str) {
-    let runs = recent_actions(&app.ops, mid);
-    if runs.is_empty() {
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("最近动作：").weak().small());
-        for (title, r) in &runs {
-            let (mark, color) = match r.status {
-                ActionStatus::Running => ("⟳", egui::Color32::from_rgb(90, 170, 250)),
-                ActionStatus::Ok => ("✓", egui::Color32::from_rgb(100, 210, 130)),
-                ActionStatus::Failed => ("✗", egui::Color32::from_rgb(240, 110, 110)),
-            };
-            ui.label(
-                egui::RichText::new(format!("{title} {mark} {}", r.at))
-                    .small()
-                    .color(color),
-            )
-            .on_hover_text(format!("{}\n{}", title, r.summary));
-        }
-    });
-    ui.separator();
 }
 
 // ---------- 通用启动器 ----------
@@ -776,6 +730,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         let subs = [
             (OpsSub::Adhoc, "命令台"),
             (OpsSub::Syspeek, "系统速查"),
+            (OpsSub::Charts, "实时图表"),
             (OpsSub::K8s, "K8s 运维"),
             (OpsSub::Docker, "Docker 运维"),
             (OpsSub::Maint, "集群维护"),
@@ -790,12 +745,12 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
-    // 最近动作状态条：该子页选中机器的动作执行痕迹（✓/✗/⟳ + 时间，悬停看摘要）
-    let strip_mid = ops_machine_of(app);
-    action_strip(app, ui, &strip_mid);
+    // 最近动作不再单独展示状态条：按钮旁的 ✓/✗/⟳ 徽标负责即时反馈，
+    // 完整执行记录（何时/哪台/结果/日志）在「任务历史」页
     match app.ops.sub.unwrap() {
         OpsSub::Adhoc => render_adhoc(app, ui),
         OpsSub::Syspeek => render_syspeek(app, ui),
+        OpsSub::Charts => render_charts(app, ui),
         OpsSub::K8s => render_k8s(app, ui),
         OpsSub::Docker => render_docker(app, ui),
         OpsSub::Maint => render_maint(app, ui),
@@ -1024,6 +979,19 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             if ui.add_enabled(!loading, btn).clicked() {
                 k8s_pull(app, &mid, what);
             }
+        }
+        if ui
+            .small_button("kubelet 日志")
+            .on_hover_text("journalctl -u kubelet -n 200：kubelet 服务日志（原在系统速查，按服务归属移到这里）")
+            .clicked()
+        {
+            run_ops_cmd(
+                app, &mid,
+                "服务日志 kubelet",
+                "journalctl -u \"kubelet\" -n 200 --no-pager",
+                "ops-k8s-logs",
+                60,
+            );
         }
     });
     ui.label(egui::RichText::new("需要机器上有 kubectl（控制面默认有）；写操作会先弹确认").weak());
@@ -1280,6 +1248,19 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
                 Some(("清理镜像".into(), "将删除所有未被容器使用的镜像（重新 pull 需要网络）。确认？".into())),
             );
         }
+        if ui
+            .small_button("docker 服务日志")
+            .on_hover_text("journalctl -u docker -n 200：docker daemon 服务日志（原在系统速查，按服务归属移到这里）")
+            .clicked()
+        {
+            run_ops_cmd(
+                app, &mid,
+                "服务日志 docker",
+                "journalctl -u \"docker\" -n 200 --no-pager",
+                "ops-docker-logs",
+                60,
+            );
+        }
     });
     ui.separator();
 
@@ -1384,8 +1365,54 @@ fn render_maint(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.separator();
     ui.label(egui::RichText::new("etcd 快照恢复（手动，应急用）：").weak());
-    let mut rec = "sudo bash -c 'kubectl -n kube-system exec -i <etcd-pod> -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key snapshot restore /var/lib/etcd/snapshot-manual-<TS>.db'".to_string();
-    ui.add(egui::TextEdit::multiline(&mut rec).code_editor().desired_rows(3));
+    // 多行续行格式：显示不折行、复制出来可直接粘贴执行；文本框可编辑且跨帧持久，
+    // 先在框内把 <etcd-pod>/<TS> 替换成实际值，再点复制
+    const ETCD_RESTORE_TMPL: &str = r"sudo kubectl -n kube-system exec -i <etcd-pod> -- etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot restore /var/lib/etcd/snapshot-manual-<TS>.db";
+    if app.ops.maint_rec_text.is_empty() {
+        app.ops.maint_rec_text = ETCD_RESTORE_TMPL.to_string();
+    }
+    let mut rec = app.ops.maint_rec_text.clone();
+    ui.horizontal(|ui| {
+        if ui
+            .small_button("复制命令")
+            .on_hover_text("复制文本框当前内容到剪贴板（可先在框内替换 <etcd-pod> / <TS>）")
+            .clicked()
+        {
+            ui.ctx().copy_text(rec.clone());
+            app.toast("已复制 etcd 恢复命令");
+        }
+        if ui
+            .small_button("重置")
+            .on_hover_text("恢复成模板原文（清掉自己的改动）")
+            .clicked()
+        {
+            app.ops.maint_rec_text = ETCD_RESTORE_TMPL.to_string();
+        }
+        ui.label(
+            egui::RichText::new(
+                "<etcd-pod> = etcd 静态 Pod 名（kubectl -n kube-system get pods -l component=etcd）；\
+                 <TS> = etcd-backup 输出的快照时间戳",
+            )
+            .weak()
+            .small(),
+        );
+    });
+    if ui
+        .add(
+            egui::TextEdit::multiline(&mut rec)
+                .code_editor()
+                .desired_rows(6)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        app.ops.maint_rec_text = rec;
+    }
     ui.label(egui::RichText::new("节点排水/恢复调度在「K8s 运维 → 节点」表格里操作").weak());
 }
 
@@ -1537,7 +1564,8 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
     ui.label(
         egui::RichText::new(
             "系统级日志一键查看（journalctl 优先，无 systemd 时回退 /var/log 文本日志）；\
-            Docker 单容器日志在「Docker 运维」，K8s Pod 日志在「K8s 运维」里点对应行的「日志」",
+            docker 服务日志在「Docker 运维」、kubelet 日志在「K8s 运维」，\
+            单容器日志 / Pod 日志也在对应页里点行的「日志」",
         )
         .weak()
         .small(),
@@ -1596,7 +1624,8 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        for (name, unit) in [("docker 服务", "docker"), ("kubelet", "kubelet"), ("sshd", "ssh")] {
+        // docker 服务日志在「Docker 运维」、kubelet 日志在「K8s 运维」（按服务归属放页）
+        for (name, unit) in [("sshd", "ssh")] {
             if ui
                 .small_button(format!("{name} 日志"))
                 .on_hover_text(format!("journalctl -u {unit} -n 200"))
@@ -1609,10 +1638,29 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
-    // ---- 实时图表（任务管理器性能页风格）----
-    ui.separator();
+    // ---- 实时图表已拆到独立子页 OpsSub::Charts（原页太长且无滚动条看不全）----
+}
+
+// ---- 实时图表（任务管理器性能页风格，独立子页）----
+fn render_charts(app: &mut App, ui: &mut egui::Ui) {
+    let machine_names: Vec<(String, String)> =
+        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("实时图表");
-    let sel0 = sel.clone();
+    ui.label(
+        egui::RichText::new("每 3 秒采样一次（读 /proc 与 df，只读）；与「系统速查」共用同一台被观测机器的采样历史")
+            .weak()
+            .small(),
+    );
+    ui.horizontal(|ui| {
+        ui.label("机器：");
+        if app.ops.syspeek_sel.is_empty() {
+            app.ops.syspeek_sel = app.selected.clone().unwrap_or_default();
+        }
+        machine_combo(ui, "charts_machine", &machine_names, &mut app.ops.syspeek_sel);
+    });
+    ui.separator();
+
+    let sel0 = app.ops.syspeek_sel.clone();
     ui.horizontal(|ui| {
         let on = app.ops.sysstat.on;
         let label = if on { "⏹ 停止监控" } else { "▶ 开始监控" };
@@ -2171,14 +2219,9 @@ mod action_tests {
         // 未登记过的动作不误写（record_end 守卫）
         record_action_end_st(&mut st, "m1", "从没点过的动作", true, "exit 0");
         assert!(action_state_in(&st, "m1", "从没点过的动作").is_none());
-        // recent：新→旧排序，按机器隔离
-        st.action_runs.get_mut(&action_key("m1", "磁盘用量")).unwrap().at_unix = 100;
-        st.action_runs.get_mut(&action_key("m1", "系统日志 200 行")).unwrap().at_unix = 200;
+        // 按 机器|动作 作键：不同机器的同名动作互不串扰
         record_action_start_st(&mut st, "m2", "磁盘用量");
-        let r1 = recent_actions(&st, "m1");
-        let r3 = recent_actions(&st, "m3");
-        assert_eq!(r1.len(), 2);
-        assert_eq!(r1[0].0, "系统日志 200 行", "新的在前");
-        assert!(r3.is_empty());
+        assert_eq!(action_state_in(&st, "m2", "磁盘用量"), Some(ActionStatus::Running));
+        assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Ok));
     }
 }

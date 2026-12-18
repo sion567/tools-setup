@@ -254,6 +254,18 @@ pub fn build_command(
         };
         out = out.replace(&format!("{{{}}}", p.key), &piece);
     }
+    // 兜底替换：模板里存在、但没有参数定义的占位符，用注入值原样替换。
+    // 注入方（prepare_params 的 source、builtin::img_url_params 的 osvar）负责自带转义:
+    // * source 是 "--cloud 'URL'" / "--iso '路径'" 这种多 token 复合值（已内部引好），
+    //   整体再 quote 反而会变成一个带空格的单参数，被脚本判成 unknown option
+    // * osvar 等简单值由注入方 shell_quote
+    // 有参数定义的占位符已在上面处理过，这里替换不到也不会误伤
+    for (k, v) in params {
+        let ph = format!("{{{k}}}");
+        if out.contains(&ph) {
+            out = out.replace(&ph, v.trim());
+        }
+    }
     // 收缩空白（值内部空格已被 shell_quote 保护，这里只影响占位空缺处）
     let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     Ok(collapsed)
@@ -355,6 +367,32 @@ mod tests {
         );
         let empty: std::collections::BTreeMap<_, _> = [].into();
         assert!(build_command(&d, &empty, None).is_err(), "必填参数缺失应报错");
+    }
+
+    #[test]
+    fn build_fallback_placeholder_injection() {
+        // 兜底替换：模板里有占位符但没有对应参数定义——
+        // * 简单值（img-url 的 osvar）：注入方已 shell_quote，原样替换
+        // * 复合值（kvm-create 的 source）：注入方拼好 "flag '值'" 多 token 串，
+        //   必须原样替换（整体再 quote 会变成一个带空格的单参数，脚本判 unknown option）
+        let d = def(
+            "bash {script} img-url -o {osvar} {cloud_url}",
+            vec![ParamDef::text("cloud_url", "URL", "", None, false)],
+        );
+        let p: std::collections::BTreeMap<_, _> =
+            [m("osvar", "centos-stream9"), m("cloud_url", "")].into();
+        assert_eq!(
+            build_command(&d, &p, None).unwrap(),
+            "bash \"$HOME/.config/linux-setup-gui/setup-deb.sh\" img-url -o centos-stream9"
+        );
+
+        let d2 = def("bash {script} create -n vm1 {source}", vec![]);
+        let p2: std::collections::BTreeMap<_, _> =
+            [m("source", "--cloud 'https://example.com/x.img'")].into();
+        assert_eq!(
+            build_command(&d2, &p2, None).unwrap(),
+            "bash \"$HOME/.config/linux-setup-gui/setup-deb.sh\" create -n vm1 --cloud 'https://example.com/x.img'"
+        );
     }
 
     #[test]

@@ -522,6 +522,23 @@ pub fn command_for(
     build_command(def, &p, distro.and_then(|d| d.family))
 }
 
+/// kvm-img-url 的 osvar 注入：永远跟随「创建虚拟机」卡片的当前值。
+/// create 未设置时回落两卡片共同的默认 ubuntu24.04——预览按钮预览的就是
+/// 创建时用的镜像，从机制上杜绝两边不一致（卡片上不再放独立的 os-variant 输入框）。
+/// 兜底替换不做转义，这里自带 shell_quote
+pub fn img_url_params(
+    raw: &BTreeMap<String, String>,
+    create_osvar: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut p = raw.clone();
+    let osv = create_osvar
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ubuntu24.04");
+    p.insert("osvar".into(), crate::util::shell_quote(osv));
+    p
+}
+
 // ---------- 步骤声明 ----------
 
 fn caps(netplan: bool) -> CapFlags {
@@ -967,6 +984,126 @@ pub fn builtin_steps() -> Vec<StepDef> {
 
     v.extend([index_update, sys_update, docker_update, k8s_update, kernel_update]);
 
+    // ---- K8s day-2 运维（k8s-ops.sh，v1.0；order 240+，按需勾选）----
+    // 与发行版无关的单脚本（不区分 deb/rhel），控制面动作限定 roles。
+    // 破坏性动作（drain/restore）走 PTY + confirm_token 代答，与 reset 同协议。
+    let kops = |id: &str, title: &str, order: u32| -> StepDef {
+        StepDef {
+            id: id.into(),
+            title: title.into(),
+            order,
+            families: both.clone(),
+            roles: vec![Role::ControlPlane],
+            ubuntu_only: false,
+            script: Some(ScriptSource::Embedded(ScriptName::K8sOps)),
+            template: String::new(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: String::new(),
+            native: false,
+        }
+    };
+
+    let mut kops_status = kops("kops-status", "K8s 集群巡检", 240);
+    kops_status.template = "bash {script} status".into();
+    kops_status.description = "节点/异常 Pod/kubelet/etcd 健康/证书到期一次看完；\
+        发现异常退出码 1（[STATUS] failed），巡检批次里一眼区分健康机".into();
+
+    let mut kops_backup = kops("kops-etcd-backup", "etcd 快照备份", 241);
+    kops_backup.template = "bash {script} etcd-backup {dir} {keep}".into();
+    kops_backup.params = vec![
+        ParamDef::text("dir", "备份目录", "/var/backups/k8s-etcd", None, false),
+        ParamDef::text("keep", "保留份数", "5", Some("-k"), false),
+    ];
+    kops_backup.description = "借运行中的 etcd 静态 Pod 执行 snapshot save（hostPath 直落宿主机，\
+        不依赖容器里有 tar），保存前先验证快照可读，按份数滚动清理".into();
+
+    let mut kops_restore = kops("kops-etcd-restore", "恢复 etcd 快照 ⚠️", 242);
+    kops_restore.template = "bash {script} etcd-restore {snapshot}".into();
+    kops_restore.params = vec![ParamDef::text(
+        "snapshot",
+        "快照文件路径",
+        "/var/backups/k8s-etcd/etcd-snapshot-XXXXXXXX-XXXXXX.db",
+        None,
+        true,
+    )
+    .with_help("etcd-backup 产物；HA 集群恢复本成员后，其余控制面需清 /var/lib/etcd 重新 join")];
+    kops_restore.pty = true;
+    kops_restore.confirm_token = Some("restore".into());
+    kops_restore.danger = Danger::Destructive;
+    kops_restore.description = "全站最高危：停 kubelet + 摘静态 Pod 清单 + 备份 /var/lib/etcd 后按快照重建，\
+        再恢复清单（GUI 代答确认词 restore；旧数据保留在 /var/lib/etcd.bak-时间戳）".into();
+
+    let mut kops_certs_check = kops("kops-certs-check", "K8s 证书到期检查", 243);
+    kops_certs_check.template = "bash {script} certs-check".into();
+    kops_certs_check.description = "kubeadm certs check-expiration；证书默认一年期，\
+        到期 apiserver 整体趴窝——建议每月巡检，剩 30 天内就续期".into();
+
+    let mut kops_certs_renew = kops("kops-certs-renew", "K8s 证书全量续期", 244);
+    kops_certs_renew.template = "bash {script} certs-renew".into();
+    kops_certs_renew.danger = Danger::Warn;
+    kops_certs_renew.description = "kubeadm certs renew all（先整份备份 /etc/kubernetes/pki）+ 重启 kubelet，\
+        控制面短暂抖动后自动恢复".into();
+
+    let mut kops_upgrade_plan = kops("kops-upgrade-plan", "查看 K8s 升级计划", 245);
+    kops_upgrade_plan.template = "bash {script} upgrade-plan".into();
+    kops_upgrade_plan.description = "kubeadm upgrade plan（只读）；自动刷新包索引保证版本列表是新的".into();
+
+    let mut kops_upgrade_control = kops("kops-upgrade-control", "升级控制面", 246);
+    kops_upgrade_control.template = "bash {script} upgrade-control -k {series} -y".into();
+    kops_upgrade_control.params = vec![ParamDef::select(
+        "series",
+        "目标系列（留当前系列=补丁升级）",
+        &[("", "当前系列·补丁升级"), ("1.36", "1.36"), ("1.37", "1.37"), ("1.38", "1.38")],
+        0,
+    )
+    .with_help("官方升级路径: 先控制面后 worker，逐系列小步走；kubeadm 装包/钉版/锁版本脚本自动处理")];
+    kops_upgrade_control.danger = Danger::Warn;
+    kops_upgrade_control.description = "官方流程三段式: 装新 kubeadm -> kubeadm upgrade apply -> 装新 \
+        kubelet/kubectl 并重启 kubelet；已在该系列最新补丁时自动 [STATUS] skipped".into();
+
+    let mut kops_drain = kops("kops-drain", "排水节点 (cordon+drain)", 247);
+    kops_drain.template = "bash {script} drain {node} {force}".into();
+    kops_drain.params = vec![
+        ParamDef::text("node", "目标节点名", "", None, true).with_help("kubectl get nodes 里的名字"),
+        ParamDef::checkbox("force", "连孤儿 Pod 一起驱逐 (--force)", false, "--force"),
+    ];
+    kops_drain.pty = true;
+    kops_drain.confirm_token = Some("drain".into());
+    kops_drain.danger = Danger::Warn;
+    kops_drain.description = "在控制面上远程排水其他节点（驱逐的业务 Pod 会在别处重建）；\
+        --ignore-daemonsets --delete-emptydir-data 固定带上（GUI 代答确认词 drain）".into();
+
+    let mut kops_uncordon = kops("kops-uncordon", "解除节点排水", 248);
+    kops_uncordon.template = "bash {script} uncordon {node}".into();
+    kops_uncordon.params = vec![ParamDef::text("node", "目标节点名", "", None, true)];
+    kops_uncordon.description = "kubectl uncordon；已是可调度状态时 [STATUS] skipped".into();
+
+    let mut kops_upgrade_node = kops("kops-upgrade-node", "升级本节点 (worker/次控制面)", 249);
+    kops_upgrade_node.template = "bash {script} upgrade-node -k {series} {drain} -y".into();
+    kops_upgrade_node.params = vec![
+        ParamDef::select(
+            "series",
+            "目标系列（留当前系列=补丁升级）",
+            &[("", "当前系列·补丁升级"), ("1.36", "1.36"), ("1.37", "1.37"), ("1.38", "1.38")],
+            0,
+        ),
+        ParamDef::checkbox("drain", "升级前排水本机（需集群凭据）", false, "--drain")
+            .with_help("worker 节点通常没有 admin.conf——从控制面先排水，或勾选后脚本自动跳过并提示"),
+    ];
+    kops_upgrade_node.roles = vec![];
+    kops_upgrade_node.danger = Danger::Warn;
+    kops_upgrade_node.description = "kubeadm upgrade node + 装新 kubelet/kubectl + 重启 kubelet；\
+        控制面必须先升（upgrade-control）".into();
+
+    v.extend([kops_status, kops_backup, kops_restore, kops_certs_check, kops_certs_renew,
+              kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node]);
+
     // ---- KVM 系列（Ubuntu 宿主机）----
     // 基础三步（check/oslist/install）在装机向导展示；其余由 KVM 管理页使用。
     // 三步 order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。
@@ -1047,18 +1184,22 @@ pub fn builtin_steps() -> Vec<StepDef> {
         ParamDef::text("vmpass", "登录密码", "", Some("-p"), false)
             .with_help("留空=自动生成（完成后从输出捕获并显示）"),
         ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true)
-            .with_help("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）"),
+            .with_help("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）；\
+                CentOS/Debian 的 os-variant 会让默认云镜像自动跟着切，不用手填 URL"),
         ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0)
             .with_help("点「刷新」虚拟机清单后自动探测本机网桥：br0 不存在时桥接项置灰并默认选 NAT"),
         ParamDef::checkbox("autostart", "宿主机开机自启", false, "--autostart"),
         ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
-            .with_help("留空=清华 TUNA 的 Ubuntu 24.04 官方云镜像"),
+            .with_help("留空=按 os-variant 自动选国内源（Ubuntu=清华；CentOS/Debian=南大；\
+                Fedora=中科大动态解析），未来版本自动适配。只在装未内置的系统（Alma/Rocky/\
+                FreeBSD 等）、镜像站路径变动救急时才需要手填"),
         ParamDef::text("iso", "ISO 路径(可选)", "", None, false)
             .with_help("与云镜像二选一；ISO 方式需进 console 手动安装"),
     ];
     create.caps = CapFlags { capture_vm_pass: true, ..CapFlags::default() };
     create.danger = Danger::Warn;
-    create.description = "cloud-init 自动注入账号密码（免密 sudo）；随机密码完成后高亮显示".into();
+    create.description = "cloud-init 注入账号+密码（免密 sudo）；登录密码填了就用填的，\
+        留空才随机生成——完成后高亮显示的「login pass」就是这台 VM 的真实密码".into();
 
     let mut list = kvm_base("kvm-list", "虚拟机列表", 50);
     list.template = "bash {script} list".into();
@@ -1149,7 +1290,21 @@ pub fn builtin_steps() -> Vec<StepDef> {
     clone.description = "virt-clone 全量磁盘复制（源 VM 必须关机）；新 VM 的 machine-id 与源相同，\
         同 NAT 段可能同 IP，登录后清一次 /etc/machine-id 即可".into();
 
-    v.extend([check, oslist, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
+    // 预览云镜像 URL：只解析+HEAD 探测，把 404 提前到创建之前暴露（日志打印 CN/OFFICIAL 标签）。
+    // osvar 不设独立参数——执行/预览时由 img_url_params() 注入「创建虚拟机」卡片的当前值
+    let mut imgurl = kvm_base("kvm-img-url", "预览云镜像 URL", 39);
+    imgurl.template = "bash {script} img-url -o {osvar} {cloud_url}".into();
+    imgurl.params = vec![
+        ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
+            .with_help("填了则只检查这个 URL；留空则按「创建虚拟机」卡片的 os-variant 自动解析并当场探测"),
+    ];
+    imgurl.needs_root = false;
+    imgurl.description = "只解析+探测镜像 URL（不下载不建 VM），os-variant 自动取「创建虚拟机」\
+        卡片的当前值：日志打印 [info] cloud image (CN mirror, direct) 或 \
+        (OFFICIAL, proxy may be needed) 标签与文件大小；URL 不可达（404/断网）当场报错\
+        ——创建前就知道会不会 404".into();
+
+    v.extend([check, oslist, imgurl, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
         snapshot, snap_list, snap_restore, snap_delete, clone]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----

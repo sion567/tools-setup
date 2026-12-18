@@ -51,6 +51,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     ScriptName::SetupIp,
                     ScriptName::SetupProxy,
                     ScriptName::KvmSetup,
+                    ScriptName::K8sOps,
                     ScriptName::BkExport,
                     ScriptName::BkImport,
                     ScriptName::BkGenImages,

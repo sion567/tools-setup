@@ -15,6 +15,8 @@ pub const SETUP_PROXY: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-proxy.sh"));
 pub const KVM_SETUP: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/kvm-setup.sh"));
+pub const K8S_OPS: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/k8s-ops.sh"));
 pub const BK_EXPORT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../scripts/docker_bakcup_scripts/export.sh"
@@ -39,6 +41,7 @@ pub enum ScriptName {
     SetupIp,
     SetupProxy,
     KvmSetup,
+    K8sOps,
     BkExport,
     BkImport,
     BkGenImages,
@@ -53,6 +56,7 @@ impl ScriptName {
             ScriptName::SetupIp => "setup-ip.sh",
             ScriptName::SetupProxy => "setup-proxy.sh",
             ScriptName::KvmSetup => "kvm-setup.sh",
+            ScriptName::K8sOps => "k8s-ops.sh",
             ScriptName::BkExport => "export.sh",
             ScriptName::BkImport => "import.sh",
             ScriptName::BkGenImages => "gen-images.sh",
@@ -67,6 +71,7 @@ impl ScriptName {
             ScriptName::SetupIp => SETUP_IP,
             ScriptName::SetupProxy => SETUP_PROXY,
             ScriptName::KvmSetup => KVM_SETUP,
+            ScriptName::K8sOps => K8S_OPS,
             ScriptName::BkExport => BK_EXPORT,
             ScriptName::BkImport => BK_IMPORT,
             ScriptName::BkGenImages => BK_GEN_IMAGES,

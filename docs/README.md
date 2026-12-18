@@ -1,7 +1,7 @@
 # Linux 装机助手（setup-gui）
 
 Rust + egui 桌面应用：通过 SSH 远程执行 `scripts/` 目录的装机脚本（setup-deb.sh / setup-rhel.sh /
-setup-ip.sh / setup-proxy.sh / kvm-setup.sh / docker_bakcup_scripts），点点点完成新机器初始化。
+setup-ip.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / docker_bakcup_scripts），点点点完成新机器初始化。
 不修改任何原始脚本；脚本随 exe 内嵌分发，上传前仅在内存中做代理常量注入。
 
 > 后续规划、已知边界与设计决策记录见 [ROADMAP.md](ROADMAP.md)。
@@ -76,6 +76,32 @@ GUI 解析后覆盖退出码推导的结果；未打标按退出码兜底（0=ok
 `skipped/changed` 都按成功语义推进队列——这让连跑和"重跑失败机器"变得安全。
 批次归属自动记录（向导连跑/分组批量/巡检/失败重跑各自成批次）。
 
+## k8s-ops.sh 子命令（v1.0，GUI 已封装为步骤，order 240+）
+
+装机/进集群在 setup-deb/rhel（k8s → runtime → init → cni → join），集群跑起来之后的
+day-2 运维在本脚本——与发行版无关，单文件，deb/rhel 通用：
+
+```
+status                            # 巡检: 节点/异常 Pod/kubelet/etcd 健康/证书到期（异常→退出码 1）
+drain NODE [--force] [-y]         # cordon + drain（确认词 drain；GUI 代答）
+uncordon NODE                     # 解除排水
+etcd-backup [DIR] [-k N]          # 借运行中的 etcd Pod 做 snapshot save（hostPath 直落宿主机，
+                                  #   不依赖容器里有 tar），保存前验证快照，滚动保留 N 份
+etcd-verify FILE                  # 校验快照可读
+etcd-restore FILE [-y] [--force]  # ⚠️ 全站最高危: 停 kubelet + 摘静态 Pod 清单 + 备份
+                                  #   /var/lib/etcd 后按快照重建（确认词 restore；GUI 代答）。
+                                  #   member 参数从清单原样带回；HA 集群其余成员需清数据重新 join
+certs-check                       # kubeadm certs check-expiration
+certs-renew [-y]                  # renew all（先整份备份 pki）+ 重启 kubelet
+upgrade-plan                      # kubeadm upgrade plan（只读，先刷新包索引）
+upgrade-control [-k 1.34] [-y]    # 装新 kubeadm -> upgrade apply -> 装新 kubelet/kubectl
+upgrade-node [-k 1.34] [--drain] [-y]  # 装新 kubeadm -> upgrade node -> 装新 kubelet/kubectl
+```
+
+约定与既有脚本一致：控制面动作要求 admin.conf（或 KUBECONFIG）；apt/dnf 自动识别
+（deb 自动 unhold→装→hold，rhel 自动 --disableexcludes）；破坏性动作交互终端敲确认词、
+非交互 `-y`、GUI 代答，三层口径一致；输出带 `[STATUS]` 打标。
+
 ## kvm-setup.sh 新增子命令（v1.11，GUI 已封装为步骤）
 
 ```
@@ -87,6 +113,41 @@ clone <src> -n <new> [-y]          # 全量克隆（virt-clone，源必须关机
                                    #   克隆体 machine-id 与源相同，NAT 段可能同 IP，
                                    #   登录后 truncate /etc/machine-id + reboot 修复）
 ```
+
+## kvm-setup.sh v1.13：默认云镜像按 os-variant 自动选择
+
+装什么系统由镜像决定、os-variant 只影响虚拟硬件优化——之前默认镜像写死 Ubuntu 24.04，
+选了 CentOS 的 os-variant 也会装出 Ubuntu。v1.13 起默认镜像跟着 os-variant 走：
+新增只读子命令 `img-url`（GUI 步骤「预览云镜像 URL」，order 39）：按创建时同样的逻辑
+解析 URL 并当场 HEAD 探测，日志打印 `[info] cloud image (CN mirror, direct|OFFICIAL,
+proxy may be needed): URL` 与文件大小，URL 不可达（404/断网）当场报错——
+把"会不会 404"提前到创建之前回答。
+
+| os-variant | 国内源（实测 200） | 官方回退 |
+|---|---|---|
+| ubuntu22/24、jammy/noble | 清华 TUNA `ubuntu-cloud-images/<代号>/current/`（旧 `releases/` 路径已 404） | cloud-images.ubuntu.com |
+| centos-stream N（≥9） | 南大 NJU `centos-cloud/`（TUNA 无此镜像） | cloud.centos.org |
+| debian10/11/12/13/14（buster/bullseye/bookworm/trixie/forky） | 南大 NJU `debian-cdimage/`（实测 NJU 已清理 ≤9 的目录） | cloud.debian.org |
+| fedoraNN | 中科大 USTC `fedora/releases/NN/Cloud/`——文件名带点版本号（`...-43-1.6...qcow2`）无稳定名，动态解析目录取最新；EOL 版本自动落到官方重定向（仍 200 可下） | download.fedoraproject.org |
+
+**未来版本的自适应**（泛化后无需追着版本改死值）：
+- CentOS Stream N、Fedora NN：路径里有版本号/稳定名，**全自动适配**
+- Ubuntu/Debian：国内源路径按"代号"（noble/bookworm...）组织，代号无法从版本号推出——
+  新版本在脚本的 `ubuntu_codename()`/`debian_codename()` 表里加一行即可直连国内源；
+  不加时 Ubuntu 自动落官方直链（需代理）、Debian 警告回落并提示怎么补
+- 云镜像 URL 输入框 = 逃生口：未内置的系统（AlmaLinux/Rocky/FreeBSD/Windows）、
+  镜像站路径变动救急、EOL 版本手填；日常留空即可，自动选择
+- **EOL/未收录系统不再拿 Ubuntu 顶包**：os-variant 对应的镜像解析为空时（centos5-8、
+  未收录的 debian/未知系统）直接报错退出并给出手填指引——绝不允许"警告一下然后
+  装出错误系统"。centos6/7 官方 cloud.centos.org 还留有 GenericCloud（服务不稳定），
+  手填 URL 仍可装；centos5 连云镜像都不存在（pre-cloud-init，密码注入也不工作），只能 ISO
+
+国内源探测失败（`wget --spider`）自动回退官方源；`--cloud` 手动指定 URL 不做回退。
+无论默认还是手填，执行日志里都会有一行来源标签，一眼可判：
+`[info] cloud image (CN mirror, direct): https://mirrors...` = 国内源直连；
+`[info] cloud image (OFFICIAL, proxy may be needed): ...` = 官方源（内网需代理）。
+登录密码：填了就用填的（经 `-p` 传入），留空才随机 16 位生成；
+创建日志里的 `login pass :` 行就是这台 VM 的真实密码（GUI 从该行捕获高亮）。
 
 ## 脚本踩坑的防护（GUI 代答/接管）
 
