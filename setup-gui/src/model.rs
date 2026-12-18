@@ -263,7 +263,6 @@ pub struct Machine {
     pub is_root: bool,
     pub group_id: Option<String>,
     pub role: Role,
-    pub template_id: String,
     pub distro: Option<DistroInfo>,
     pub health: Option<HealthReport>,
     /// 探测现状报告（网卡/源/Docker）；旧 state.json 无此字段 → None
@@ -301,7 +300,6 @@ impl Machine {
             is_root: true,
             group_id: None,
             role: Role::Standalone,
-            template_id: "basic".into(),
             distro: None,
             health: None,
             probe: None,
@@ -356,6 +354,17 @@ impl Default for PatrolConfig {
     }
 }
 
+/// kvm-create 完成时记下的 VM 登录凭据；用于清单“记录凭据”默认值回填。
+/// 与 Machine.auth 一样明文存 state.json（旧字段缺失时 serde 自动补空）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct VmCreatedCred {
+    pub host_machine_id: String,
+    pub vm_name: String,
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppState {
@@ -365,6 +374,8 @@ pub struct AppState {
     pub settings: crate::settings::Settings,
     /// 组 -> 控制面抓到的 join 命令
     pub join_commands: BTreeMap<String, String>,
+    /// kvm-create 时的账号密码（宿主机 machine_id + VM 名 -> 凭据）
+    pub vm_created_creds: Vec<VmCreatedCred>,
     /// 定时巡检
     pub patrol: PatrolConfig,
 }

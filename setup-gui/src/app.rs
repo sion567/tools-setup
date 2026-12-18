@@ -193,7 +193,6 @@ pub(crate) struct MachineEdit {
     pub key_passphrase: String,
     pub is_root: bool,
     pub role: Role,
-    pub template_id: String,
     pub group_idx: i32, // -1 = 无组
     pub jump_via: String, // 空 = 直连；否则为跳板机 machine_id
     pub remember_password: bool,
@@ -214,7 +213,6 @@ impl MachineEdit {
             key_passphrase: String::new(),
             is_root: true,
             role: Role::Standalone,
-            template_id: "basic".into(),
             group_idx: -1,
             jump_via: String::new(),
             remember_password: false,
@@ -246,7 +244,6 @@ impl MachineEdit {
             key_passphrase,
             is_root: m.is_root,
             role: m.role,
-            template_id: m.template_id.clone(),
             group_idx: m
                 .group_id
                 .as_ref()
@@ -323,6 +320,9 @@ pub(crate) struct App {
     pub machine_filter: String,
     dirty: bool,
     last_save: Instant,
+    /// 启动后延迟重发一次 SetTheme：Windows 原生标题栏首次可能仍按浅色绘制
+    /// （白底 + 白色最小化/最大化按钮），切走再回来才变黑。一次性刷新非客户区。
+    title_theme_fix_at: Option<Instant>,
 
     pub toasts: Vec<(Instant, String)>,
     pub machine_edit: Option<MachineEdit>,
@@ -363,6 +363,20 @@ pub(crate) struct App {
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_jobs();
+
+        // Windows 上 egui 首帧的 SetTheme 可能赶在标题栏非客户区稳定之前，
+        // 导致标题栏仍是浅色（最小化/最大化按钮白底白字）。延迟再发一次，
+        // egui-winit 会顺带刷新标题栏；只做一次，避免反复闪烁。
+        if let Some(at) = self.title_theme_fix_at {
+            if Instant::now() >= at {
+                root.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(
+                    egui::SystemTheme::Dark,
+                ));
+                self.title_theme_fix_at = None;
+            } else {
+                root.ctx().request_repaint_after(at - Instant::now());
+            }
+        }
 
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
             self.save_now();
@@ -421,15 +435,7 @@ impl App {
         let mut state = model::load_state(&state_path);
         // 上次退出时仍在运行的作业已随进程消失，残留的"运行中"状态永远等不到收尾，
         // 启动时统一标记为中断，避免徽标无限转圈
-        // 顺带迁移：已移除的 "kvm" 预设（与 basic 等价的空壳）归位 basic
-        let known_templates: Vec<String> = crate::steps::builtin::templates()
-            .into_iter()
-            .map(|(id, _, _)| id.to_string())
-            .collect();
         for m in &mut state.machines {
-            if !known_templates.contains(&m.template_id) {
-                m.template_id = "basic".into();
-            }
             // 迁移：kvm-create 登录用户旧静态默认 "ubuntu" → 清空。
             // 现在空值 = 渲染时自动带入宿主机登录账号（用户改过的值不受影响）
             if let Some(p) = m.params.get_mut("kvm-create") {
@@ -482,6 +488,7 @@ impl App {
             machine_filter: String::new(),
             dirty: false,
             last_save: Instant::now(),
+            title_theme_fix_at: Some(Instant::now() + Duration::from_millis(400)),
             toasts: vec![],
             machine_edit: None,
             confirm: None,
@@ -1340,6 +1347,11 @@ impl App {
         if matches!(step_tag.as_str(), "kvm-install" | "kvm-uninstall") {
             self.launch_step(&mid, builtin::NATIVE_DETECT);
         }
+        // 换源完成后自动重探测：镜像判定（mirror_kind/provider）写进探测现状条与
+        // 向导提示，不重探测的话换完源向导仍显示换源前的"官方源·建议执行"
+        if step_tag == "mirror" {
+            self.launch_step(&mid, builtin::NATIVE_DETECT);
+        }
 
         if !success && step_tag == builtin::NATIVE_DETECT && self.patrol_pending > 0 {
             self.patrol_pending -= 1;
@@ -1604,20 +1616,52 @@ impl App {
     }
 
     fn apply_vm_pass(&mut self, machine_id: &str, out: &str) {
-        if let Some(pw) = builtin::parse_vm_password(out) {
-            // 记下 VM 名，供侧栏"＋ 装机"按 vm 名取回凭据
-            let vm_name = self
-                .state
-                .machine(machine_id)
-                .and_then(|m| m.params.get("kvm-create").and_then(|p| p.get("name")).cloned())
-                .unwrap_or_default();
-            let note = format!("[VM 随机密码] vm={vm_name} pass={pw}（{}）\n", crate::util::now_string());
+        let (vm_name, param_user, param_pass) = self
+            .state
+            .machine(machine_id)
+            .map(|m| {
+                let p = m.params.get("kvm-create");
+                (
+                    p.and_then(|p| p.get("name")).cloned().unwrap_or_default(),
+                    p.and_then(|p| p.get("vmuser")).cloned().unwrap_or_default(),
+                    p.and_then(|p| p.get("vmpass")).cloned().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        let out_user = builtin::parse_vm_login_user(out);
+        let out_pass = builtin::parse_vm_password(out);
+
+        // 创建时的真实凭据：优先脚本输出（随机密码/实际注入用户），其次步骤参数。
+        let user = out_user
+            .or_else(|| if param_user.trim().is_empty() { None } else { Some(param_user) })
+            .unwrap_or_default();
+        let pass = out_pass
+            .clone()
+            .or_else(|| if param_pass.trim().is_empty() { None } else { Some(param_pass) })
+            .unwrap_or_default();
+        if !vm_name.is_empty() && !user.is_empty() && !pass.is_empty() {
+            self.state
+                .vm_created_creds
+                .retain(|c| !(c.host_machine_id == machine_id && c.vm_name == vm_name));
+            self.state.vm_created_creds.push(crate::model::VmCreatedCred {
+                host_machine_id: machine_id.to_string(),
+                vm_name: vm_name.clone(),
+                username: user.clone(),
+                password: pass.clone(),
+            });
+            self.toast(format!(
+                "VM 创建完成，已记录登录凭据 {user} / {pass}（清单「记录凭据」可一键回填）"
+            ));
+        }
+
+        if let Some(pw) = out_pass {
+            // 兼容旧习惯：随机密码仍写入宿主机备注，便于从日志/侧栏查回。
+            let note = format!("[VM 登录密码] vm={vm_name} pass={pw}（{}）\n", crate::util::now_string());
             if let Some(m) = self.state.machine_mut(machine_id) {
                 m.notes.push_str(&note);
             }
-            self.mark_dirty();
-            self.toast(format!("VM 创建完成，随机密码: {pw}（已存入机器备注）"));
         }
+        self.mark_dirty();
     }
 
     fn jobs_rt_spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {

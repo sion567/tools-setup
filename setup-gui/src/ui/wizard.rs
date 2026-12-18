@@ -63,41 +63,6 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.horizontal(|ui| {
         ui.label(format!("{}@{}:{}", m.username, m.host, m.port)).on_hover_text(&m.notes);
-        // 预设可随时切换：只追加勾选（不清除已有勾选/手调参数）
-        let mut tpl = m.template_id.clone();
-        let before = tpl.clone();
-        egui::ComboBox::from_id_salt(("preset", machine_id.clone()))
-            .selected_text(
-                builtin::templates()
-                    .iter()
-                    .find(|(id, _, _)| *id == tpl)
-                    .map(|(_, l, _)| *l)
-                    .unwrap_or(tpl.as_str()),
-            )
-            .show_ui(ui, |ui| {
-                for (id, label, _) in builtin::templates() {
-                    ui.selectable_value(&mut tpl, id.to_string(), label);
-                }
-            })
-            .response
-            .on_hover_text(
-                "预设只决定向导里初始勾选哪些步骤；切换时只追加勾选，不清除已有勾选。\n\
-                 要把这台机用作 KVM 宿主机：切「KVM 宿主机」预设执行「安装 KVM」，\
-                 成功后自动出现在「KVM 管理」页的宿主机下拉里",
-            );
-        if tpl != before {
-            let reg = app.registry.clone();
-            if let Some(mm) = app.state.machine_mut(&machine_id) {
-                crate::steps::apply_template_additive(mm, &reg, &tpl);
-            }
-            app.mark_dirty();
-            let label = builtin::templates()
-                .iter()
-                .find(|(id, _, _)| *id == tpl)
-                .map(|(_, l, _)| *l)
-                .unwrap_or(tpl.as_str());
-            app.toast(format!("已追加预设勾选：{label}（已有勾选保留）"));
-        }
         if ui
             .small_button("重新执行探测")
             .on_hover_text("重新执行「探测 + 连通性体检」步骤（等价于在下方步骤卡点执行）：刷新发行版徽标与直连/代理建议，过程记入日志")

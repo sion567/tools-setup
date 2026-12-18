@@ -107,6 +107,8 @@ do_apply() {
     echo "Backed up existing config -> $BACKUP_DIR"
 
     # 1. apt：以 root 运行的 apt-get 立即生效
+    # 精简/最小化系统可能没有 apt.conf.d 目录，写之前先建，避免 cat 重定向失败
+    mkdir -p "$(dirname "$APT_CONF")"
     cat > "$APT_CONF" <<EOF
 Acquire::http::Proxy "${PROXY_URL}";
 Acquire::https::Proxy "${PROXY_URL}";

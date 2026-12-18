@@ -138,6 +138,17 @@ impl ConsoleSession {
     }
 }
 
+/// 从创建记录里取该 VM 当时用的账号密码（宿主机 machine_id + VM 名）。
+/// 已按 IP 登记过的 Machine 优先级更高，沿用用户后来手工改过的凭据。
+fn find_created_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(String, String)> {
+    app.state
+        .vm_created_creds
+        .iter()
+        .find(|c| c.host_machine_id == host_machine_id && c.vm_name == vm_name)
+        .map(|c| (c.username.clone(), c.password.clone()))
+        .filter(|(_, pass)| !pass.is_empty())
+}
+
 /// 从宿主机 + VM 名找到已存的 VM 登录凭据（按 VM 纯 IP 匹配 Machine）
 fn find_vm_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(String, String)> {
     let ip = app
@@ -169,7 +180,7 @@ pub struct CloneDialog {
 /// ---BRIDGES--- 网桥行（创建虚拟机的网络下拉据此判断 br0 是否已创建）。
 /// 网桥用 sysfs 直读（/sys/class/net/*/bridge 存在即网桥），不依赖 virsh，
 /// libvirtd 抖动时也拿得到
-pub const VM_INVENTORY_CMD: &str = r#"echo '---VMINV---'; for vm in $(virsh list --all --name 2>/dev/null | grep -v '^$'); do state=$(virsh domstate "$vm" 2>/dev/null); line=$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}'); mac=$(echo $line | awk '{print $1}'); ip=$(echo $line | awk '{print $2}'); disk=$(ls -lh /var/lib/libvirt/images/$vm.qcow2 2>/dev/null | awk '{print $5}'); echo "$vm|$state|$ip|$mac|${disk:-N/A}"; done; echo '---STORAGE---'; df -h /var/lib/libvirt/images 2>/dev/null | tail -1; echo '---BRIDGES---'; for d in $(ls /sys/class/net 2>/dev/null); do [ -d "/sys/class/net/$d/bridge" ] && echo "$d"; done"#;
+pub const VM_INVENTORY_CMD: &str = r#"echo '---VMINV---'; for vm in $(virsh list --all --name 2>/dev/null | grep -v '^$'); do state=$(virsh domstate "$vm" 2>/dev/null); line=$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}'); mac=$(echo $line | awk '{print $1}'); ip=$(echo $line | awk '{print $2}'); disk=$(ls -lh /var/lib/libvirt/images/$vm.qcow2 2>/dev/null | awk '{print $5}'); echo "$vm|$state|$ip|$mac|${disk:-N/A}"; done; echo '---STORAGE---'; df -h /var/lib/libvirt/images 2>/dev/null | tail -1; echo '---BRIDGES---'; for d in $(ls /sys/class/net 2>/dev/null); do [ -d "/sys/class/net/$d/bridge" ] && echo "$d"; done; true"#;
 
 pub fn parse_inventory(out: &str) -> Vec<VmInfo> {
     let body = out.split("---VMINV---").nth(1).unwrap_or("");
@@ -698,10 +709,10 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                             let mid = machine_sel.to_string();
                                             if !vm.ip.is_empty()
                                                 && ui.small_button("记录凭据").on_hover_text(
-                                                    "登记或查看该 VM 的 SSH 账号密码（已登记的会自动回填）",
+                                                    "登记或查看该 VM 的 SSH 账号密码（已登记或创建时记录的凭据会自动回填）",
                                                 ).clicked()
                                             {
-                                                // 回填已存凭据：按 VM 纯 IP 找已有 Machine
+                                                // 回填优先级：按 IP 已登记 Machine > 创建时记录的凭据 > 空。
                                                 let ip0 = plain_ip(&vm.ip);
                                                 let saved = app.state.machines.iter().find(|m| plain_ip(&m.host) == ip0);
                                                 let (uc, pc, rc) = match saved {
@@ -710,7 +721,10 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                                         m.login_password().unwrap_or("").to_string(),
                                                         m.is_root,
                                                     ),
-                                                    None => ("ubuntu".into(), String::new(), false),
+                                                    None => match find_created_cred(app, &mid, &vm.name) {
+                                                        Some((u, p)) => (u.clone(), p, u.trim() == "root"),
+                                                        None => ("ubuntu".into(), String::new(), false),
+                                                    },
                                                 };
                                                 app.kvm.cred_dlg = Some(CredDialog {
                                                     host_machine_id: mid.clone(),
@@ -1133,8 +1147,8 @@ pub(crate) fn cred_dialog(app: &mut App, ctx: &egui::Context) {
             });
             ui.label(
                 egui::RichText::new(
-                    "提示：命令行 create 没传 -u 时，用户是执行 sudo 的那个账号（SUDO_USER），不一定是 ubuntu；\
-                     密码是 create -p 指定的值。可用 virsh domifaddr 核对 IP。",
+                    "提示：本工具创建的 VM 已自动回填创建时用的账号密码，核对后保存即可；\
+                     命令行 create 没传 -u 时用户是执行 sudo 的账号（SUDO_USER），不一定是 ubuntu。",
                 )
                 .weak()
                 .small(),
@@ -1388,6 +1402,13 @@ vm4|shut off|||N/A
     fn parse_inventory_empty() {
         assert!(parse_inventory("---VMINV---\n").is_empty());
         assert!(parse_inventory("virsh: command not found").is_empty());
+    }
+
+    #[test]
+    fn inventory_cmd_ends_successfully_without_bridges() {
+        // 无网桥时最后一条 [ -d ... ] && echo 返回 1；末尾必须吞掉，否则清单明明
+        // 解析成功，作业却被判失败（exit=1）。
+        assert!(VM_INVENTORY_CMD.trim_end().ends_with("; true"));
     }
 
     #[test]

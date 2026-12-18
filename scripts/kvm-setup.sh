@@ -52,6 +52,8 @@ if [ "${DEBUG:-0}" = "1" ]; then
 fi
 
 # ---------- 默认参数 ----------
+# GUI 上传脚本的远端目录（与 setup-gui/src/scripts.rs 的 APP_DIR 保持一致）
+APP_DIR=".config/linux-setup-gui"
 DEFAULT_OS_VARIANT="ubuntu24.04"
 # os-variant 不决定装什么系统（装什么由 --iso/--cloud 镜像决定），
 # 只影响 libvirt 为客户机选择的优化虚拟硬件。传错/传旧问题不大；
@@ -80,23 +82,29 @@ CLOUD_IMG_OFFICIAL="https://cloud-images.ubuntu.com/noble/current/noble-server-c
 # 注意: 本函数必须在"解析不到"时安静地返回空+0（输出空串由 caller 提示），
 # 不能因 grep 无匹配/尾句测试失败触发 set -e/ERR trap 把整个脚本判死
 # （v1.13 的教训：pipefail 让 87 行的 grep 直接 abort，优雅回退没机会跑）。
-resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> URL 或空（总是返回 0）
+resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> "CN_URL OFFICIAL_URL" 或单 URL 或空（总是返回 0）
     local rel
     rel=$(printf '%s' "$1" | tr -d '-')
     rel=${rel#fedora}
     rel=${rel%%[!0-9]*}
     [ -n "$rel" ] || return 0
-    local base url
+    local base url cn official
     # 三跳: USTC(国内直连) -> 官方 releases(需代理/重定向) -> 官方 archive(EOL 版本)
     base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/x86_64/images"
-    url=$(curl -s --max-time 15 "$base/" 2>/dev/null \
+    # 国内镜像必须直连：代理常对 mirrors.* 返回 403；--noproxy '*' 只影响这条 curl
+    url=$(curl -s --noproxy '*' --max-time 15 "$base/" 2>/dev/null \
         | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
-    if [ -z "$url" ]; then
-        # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
-        base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images"
-        url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
-            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
+    if [ -n "$url" ]; then
+        # 同时给官方候选：国内源真不可达时，create/img-url 有回退目标，不会卡在同一个 403 URL
+        cn="$base/$url"
+        official="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images/$url"
+        echo "$cn $official"
+        return 0
     fi
+    # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
+    base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images"
+    url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
+        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
     if [ -z "$url" ]; then
         # EOL 版本官方 releases/ 只剩空壳 → 归档库（国内无 fedora-archive 镜像，直连官方）
         base="https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/$rel/Cloud/x86_64/images"
@@ -204,7 +212,47 @@ https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-amd64
             echo "" ;;
     esac
 }
+
+# 国内镜像必须直连：GUI 配的代理常对 mirrors.* 返回 403，但标签仍写 "CN mirror, direct"。
+# $1=URL，其余参数原样传给 wget；官方源继续走环境代理。
+wget_for_url() {
+    local url=$1
+    shift
+    case "$url" in
+        http://mirrors.*|https://mirrors.*) command wget --no-proxy "$@" "$url" ;;
+        *)                                   command wget "$@" "$url" ;;
+    esac
+}
+
+# 日志尽量少：wget 全程 --quiet，只在开始/结束各打一行；下载中不刷进度，
+# 避免 GUI 日志缓冲被高频输出拖垮。
+wget_quiet_progress() { # $1=URL $2=输出文件
+    local url=$1 out=$2
+    echo "[info] downloading cloud image..."
+    wget_for_url "$url" --quiet --tries=2 --timeout=30 -O "$out" \
+        || die "download failed: $url"
+    echo "[ok] download complete: $(basename "$out")"
+}
+
 VM_DIR="/var/lib/libvirt/images"
+
+# 按 os-variant 找已下载过的云镜像缓存：联网解析目录失败时直接用它，
+# 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本，避免旧版顶包。
+cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
+    local osvar=$1 rel
+    case "$osvar" in
+        fedora*)
+            rel=$(printf '%s' "$osvar" | tr -d '-')
+            rel=${rel#fedora}
+            rel=${rel%%[!0-9]*}
+            [ -n "$rel" ] || return 0
+            ls -1 "$VM_DIR"/.cache-Fedora-Cloud-Base-Generic-"${rel}"-*.qcow2 2>/dev/null \
+                | sort -V | tail -1 || true
+            ;;
+    esac
+    return 0
+}
+
 TS=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/var/backups/kvm-config/$TS"
 
@@ -411,7 +459,7 @@ do_img_url() {
         pair=$(cloud_img_pair "$osvar")
         [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' (see WARNING above)"
         read -r url official <<< "$pair"
-        if ! wget -q --spider --tries=1 --timeout=8 "$url"; then
+        if ! wget_for_url "$url" -q --spider --tries=1 --timeout=8; then
             if [ -n "$official" ]; then
                 echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
                 url=$official
@@ -427,7 +475,7 @@ do_img_url() {
     esac
 
     # HEAD 探测 + 顺便拿文件大小; 失败(404/断网)在这里就死，错误信息带 URL
-    hdr=$(wget -q --spider --server-response --tries=1 --timeout=8 "$url" 2>&1) \
+    hdr=$(wget_for_url "$url" -q --spider --server-response --tries=1 --timeout=8 2>&1) \
         || die "image URL unreachable (404 or network): $url"
     size=$(printf '%s\n' "$hdr" | awk -F': ' 'tolower($1) ~ /content-length/ {v=$NF} END {printf "%.0f", v+0}')
     echo "[info] cloud image ($tag): $url"
@@ -490,8 +538,19 @@ OSDB_RELEASE="v20260812"
 
 # osinfo-db 里最新的 fedoraNN 条目号（无 fedora 条目或 osinfo-query 缺失时输出空）
 osdb_fedora_max() {
-    osinfo-query os --fields short-id 2>/dev/null \
-        | grep -oE '^fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
+    local ids
+    if command -v osinfo-query >/dev/null 2>&1; then
+        ids=$(osinfo-query os --fields short-id 2>/dev/null || true)
+    else
+        # 与 oslist 同口径：只装 virt-install 时也能判断 osinfo-db 新旧，
+        # 避免把"查不到"误当成"数据库太旧"而白走一趟上游下载。
+        ids=$(virt-install --osinfo list 2>/dev/null || true)
+        if [ -z "$ids" ]; then
+            ids=$(virt-install --os-variant list 2>/dev/null || true)
+        fi
+    fi
+    printf '%s\n' "$ids" \
+        | grep -oE 'fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
 }
 
 do_osdb_update() {
@@ -514,13 +573,18 @@ do_osdb_update() {
             yum install -y osinfo-db-tools || die "yum install osinfo-db-tools failed"
         elif command -v apt-get >/dev/null 2>&1; then
             apt-get update -qq || true
-            apt-get install -y osinfo-db-import || die "apt-get install osinfo-db-import failed"
+            apt-get install -y osinfo-db-tools || die "apt-get install osinfo-db-tools failed"
+            command -v osinfo-db-import >/dev/null 2>&1 \
+                || die "osinfo-db-import still missing after installing osinfo-db-tools"
         else
             die "no dnf/yum/apt-get; install osinfo-db-tools manually first"
         fi
     fi
-    command -v osinfo-query >/dev/null 2>&1 \
-        || echo "[warn] osinfo-query missing (osinfo-tools) - install it to verify: apt install osinfo-tools"
+    if command -v osinfo-query >/dev/null 2>&1; then
+        :
+    else
+        echo "[info] osinfo-query missing - using virt-install list for freshness check (full list: install osinfo-tools)"
+    fi
 
     local cur target=$OSDB_MIN_FEDORA
     cur=$(osdb_fedora_max)
@@ -1030,7 +1094,7 @@ do_create() {
     need_root "$@"
     need_cmd virt-install
     local name="" mem=2048 vcpu=2 disk=20 iso="" cloud="" cloud_url="" cloud_user=0
-    local cloud_official=""
+    local cloud_official="" cloud_from_cache=0
     local netmode="" br="br0" vmuser="${SUDO_USER:-ubuntu}" vmpass="" osvar="$DEFAULT_OS_VARIANT" autostart=0
 
     while [ $# -gt 0 ]; do
@@ -1078,29 +1142,37 @@ do_create() {
         echo "[info] NAT mode: VM uses 192.168.122.x, reachable from the host but not the LAN"
     fi
 
-    # 默认镜像: 按 os-variant 选国内源，探测不可达回退官方源; 用户手动指定的 URL 不做回退。
-    # Fedora 分支是动态解析出的单 URL（本身已做过官方回退），无官方对 => 不再二次回退。
-    # 解析为空(unsupported/EOL/未知系统)时明确报错退出——绝不拿 Ubuntu 镜像顶包装错系统。
-    # 无论默认还是手填，都打印来源标签，让用户一眼看出走的是国内源还是官方源
+    # 默认镜像: 先查本地缓存，再按 os-variant 联网解析；用户手填 URL 不做回退。
+    # 镜像站目录临时不可达不该否定上次已经下好的镜像，尤其 Fedora 每次要动态解析文件名。
     if [ "$cloud" = "1" ]; then
         if [ "$cloud_user" -eq 0 ]; then
-            local pair
-            pair=$(cloud_img_pair "$osvar")
-            [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' -- pass --cloud <URL> (or --iso), see WARNING above"
-            read -r cloud_url cloud_official <<< "$pair"
-            if ! wget -q --spider --tries=1 --timeout=8 "$cloud_url"; then
-                if [ -n "$cloud_official" ]; then
-                    echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
-                    cloud_url="$cloud_official"
-                else
-                    echo "WARNING: cloud-image check failed for $cloud_url"
+            local pair cached
+            cached=$(cached_cloud_image_for "$osvar")
+            if [ -n "$cached" ] && [ -s "$cached" ]; then
+                cloud_url=$cached
+                cloud_from_cache=1
+            else
+                pair=$(cloud_img_pair "$osvar")
+                [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' -- pass --cloud <URL> (or --iso), see WARNING above"
+                read -r cloud_url cloud_official <<< "$pair"
+                if ! wget_for_url "$cloud_url" -q --spider --tries=1 --timeout=8; then
+                    if [ -n "$cloud_official" ]; then
+                        echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
+                        cloud_url="$cloud_official"
+                    else
+                        echo "WARNING: cloud-image check failed for $cloud_url"
+                    fi
                 fi
             fi
         fi
-        case "$cloud_url" in
-            https://mirrors.*) echo "[info] cloud image (CN mirror, direct): $cloud_url" ;;
-            *)                 echo "[info] cloud image (OFFICIAL, proxy may be needed): $cloud_url" ;;
-        esac
+        if [ "$cloud_from_cache" = 1 ]; then
+            echo "[info] cloud image (local cache): $cloud_url"
+        else
+            case "$cloud_url" in
+                https://mirrors.*) echo "[info] cloud image (CN mirror, direct): $cloud_url" ;;
+                *)                 echo "[info] cloud image (OFFICIAL, proxy may be needed): $cloud_url" ;;
+            esac
+        fi
     fi
 
     if [ -n "$iso" ]; then
@@ -1123,7 +1195,12 @@ do_create() {
         fi
         # 本地缓存: 同一镜像只下载一次，后续 create 直接复用;
         # 想强制刷新就删掉缓存文件再跑
-        local cache="$VM_DIR/.cache-$(basename "$cloud_url")" ud
+        local cache="" ud
+        if [ "$cloud_from_cache" = 1 ]; then
+            cache=$cloud_url
+        else
+            cache="$VM_DIR/.cache-$(basename "$cloud_url")"
+        fi
         if [ -s "$cache" ]; then
             echo "Using cached cloud image: $cache ($(du -h "$cache" | awk '{print $1}'))"
             echo "  (to force re-download: rm $cache)"
@@ -1131,13 +1208,9 @@ do_create() {
             echo "Downloading cloud image (uses proxy env if configured):"
             echo "  $cloud_url"
             echo "  target: $cache  (~350 MB, may take minutes on a slow link)"
-            # 不用 -q: 要有进度，避免几百 MB 下载时看起来像卡死；但也不能用
-            # bar:force——那是用 \r 原地重绘的 TTY 进度条，GUI 日志按 \n 切成行，
-            # 每次重绘都堆成一行刷屏（满屏 "-Generic-42... 0%[ ] eta 1h41m"）。
-            # dot:mega 每 MB 一个点、按行输出，几百 MB 也只有几行，GUI 里干净。
-            # 先下到 .part 临时名，成功后才改名——防止半截文件被缓存误用
-            wget --tries=2 --timeout=30 --progress=dot:mega -O "$cache.part" "$cloud_url" \
-                || die "download failed: $cloud_url (proxy configured? re-login after setup-proxy.sh)"
+            # 全程静默下载，只在开始/结束各打一行日志，避免高频输出拖慢 GUI。
+            # 先下到 .part 临时名，成功后才改名——防止半截文件被缓存误用。
+            wget_quiet_progress "$cloud_url" "$cache.part"
             mv "$cache.part" "$cache"
         fi
         cp "$cache" "$diskimg"

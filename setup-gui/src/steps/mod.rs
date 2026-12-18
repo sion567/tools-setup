@@ -23,40 +23,11 @@ pub fn find_step<'a>(reg: &'a [StepDef], id: &str) -> Option<&'a StepDef> {
     reg.iter().find(|s| s.id == id)
 }
 
-/// 应用模板到机器：初始化默认勾选集合与参数默认值（保留已有值）
-pub fn apply_template(machine: &mut Machine, reg: &[StepDef], template_id: &str) {
-    machine.template_id = template_id.into();
-    let tpl = builtin::templates()
+/// 新建机器默认勾选：探测 + 换源。其余步骤按需在向导里勾，不再有“用途模板”。
+pub fn apply_default_steps(machine: &mut Machine, reg: &[StepDef]) {
+    machine.enabled_steps = [builtin::NATIVE_DETECT.to_string(), "mirror".to_string()]
         .into_iter()
-        .find(|(id, _, _)| *id == template_id);
-    let enabled: Vec<String> = match tpl {
-        Some((_, _, steps)) => steps.into_iter().map(|s| s.to_string()).collect(),
-        None => vec![builtin::NATIVE_DETECT.to_string()],
-    };
-    machine.enabled_steps = enabled.into_iter().collect();
-    for step in reg {
-        if !machine.enabled_steps.contains(&step.id) {
-            continue;
-        }
-        let entry = machine.params.entry(step.id.clone()).or_default();
-        for p in &step.params {
-            entry.entry(p.key.clone()).or_insert_with(|| p.default_value());
-        }
-    }
-}
-
-/// 追加式应用预设：把预设步骤并集进勾选集合并补参数默认值；不清除已有勾选。
-/// （覆盖式 apply_template 仅保留给新建机器用；已有机器切预设一律走这里）
-pub fn apply_template_additive(machine: &mut Machine, reg: &[StepDef], template_id: &str) {
-    machine.template_id = template_id.into();
-    if let Some((_, _, steps)) = builtin::templates()
-        .into_iter()
-        .find(|(id, _, _)| *id == template_id)
-    {
-        for s in steps {
-            machine.enabled_steps.insert(s.to_string());
-        }
-    }
+        .collect();
     for step in reg {
         if !machine.enabled_steps.contains(&step.id) {
             continue;

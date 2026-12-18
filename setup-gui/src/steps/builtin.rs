@@ -30,9 +30,22 @@ pub const DETECT_CMD: &str = concat!(
     "cat /etc/os-release 2>/dev/null; echo ---ARCH---; uname -m; ",
     "echo ---ROUTE---; ip -4 route get 1.1.1.1 2>/dev/null | head -1; ",
     "echo ---NET---; ip -4 -o addr show 2>/dev/null | head -20; ",
+    // ---MIRROR--- 只统计"启用中"的源：
+    // * yum 系：awk 按 [section] 缓存 baseurl/metalink 行，enabled=0 的 section 整段丢弃
+    //   （否则 cisco-openh264 / updates-testing 这类禁用仓库的官方 metalink 也计入，
+    //    六比六平票把已换好阿里云主源的机器判成"官方源"）
+    // * deb822 .sources：同理过滤 Enabled: no 的 stanza；传统 sources.list/*.list 无禁用概念
+    //   （mawk 不认 [[:space:]]，awk 里用 [ \\t]）
     "echo ---MIRROR---; ( grep -hE '^(deb|deb-src|URIs:) ' /etc/apt/sources.list ",
-    "/etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null; ",
-    "grep -hE '^(baseurl|mirrorlist|metalink)[[:space:]]*=' /etc/yum.repos.d/*.repo 2>/dev/null ) | head -20; ",
+    "/etc/apt/sources.list.d/*.list 2>/dev/null; ",
+    "awk 'FNR==1{f++} /^\\[[^]]*\\]/{s=substr($0,2,index($0,\"]\")-2)} ",
+    "/^[ \\t]*enabled[ \\t]*=[ \\t]*0/{dis[f SUBSEP s]=1} ",
+    "/^(baseurl|mirrorlist|metalink)[ \\t]*=/{k=f SUBSEP s;urls[k]=urls[k] $0 \"\\n\"} ",
+    "END{for(x in urls)if(!(x in dis))printf \"%s\",urls[x]}' ",
+    "/etc/yum.repos.d/*.repo /usr/share/dnf5/repos.d/*.repo 2>/dev/null; ",
+    "awk 'BEGIN{buf=\"\";dis=0} /^[ \\t]*$/{if(buf!=\"\"&&!dis)printf \"%s\",buf;buf=\"\";dis=0;next} ",
+    "tolower($1)==\"enabled:\"&&tolower($2)~/^no/{dis=1} /^(deb|deb-src|URIs):[ \\t]/{buf=buf $0 \"\\n\"} ",
+    "END{if(buf!=\"\"&&!dis)printf \"%s\",buf}' /etc/apt/sources.list.d/*.sources 2>/dev/null ) | head -20; ",
     "echo ---DOCKER---; docker -v 2>/dev/null; ",
     "cat /etc/docker/daemon.json 2>/dev/null; ",
     "echo ---KVM---; command -v qemu-system-x86_64 >/dev/null 2>&1 && echo HAS_QEMU; ",
@@ -339,21 +352,35 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         }
     }
 
-    // 软件源：提取每行的 host 并分类
+    // 软件源：提取每行的 host，按出现次数加权投票定整体判定。
+    // 不能只看第一个 host：残留的次要官方仓库（如 fedora-cisco-openh264，
+    // 国内无镜像、repo 文件名排序又恰在最前）会把已换好主源的机器误判成"官方源"
     let mut hosts: Vec<String> = Vec::new();
+    let (mut domestic, mut official) = (0usize, 0usize);
+    let mut first_domestic = String::new();
     for line in mirror_raw.lines() {
         if let Some(h) = url_host(line) {
             if !hosts.contains(&h) {
-                hosts.push(h);
+                hosts.push(h.clone());
+            }
+            match classify_host(&h) {
+                "domestic" => {
+                    domestic += 1;
+                    if first_domestic.is_empty() {
+                        first_domestic = h;
+                    }
+                }
+                "official" => official += 1,
+                _ => {}
             }
         }
     }
     report.mirror_hosts = hosts.iter().take(6).cloned().collect();
-    if let Some(first) = hosts.first() {
-        report.mirror_kind = classify_host(first).to_string();
-        if report.mirror_kind == "domestic" {
-            report.mirror_provider = provider_name(first).to_string();
-        }
+    if domestic > official {
+        report.mirror_kind = "domestic".into();
+        report.mirror_provider = provider_name(&first_domestic).to_string();
+    } else if official > 0 {
+        report.mirror_kind = "official".into();
     } else {
         report.mirror_kind = "unknown".into();
     }
@@ -434,6 +461,19 @@ pub fn parse_vm_password(output: &str) -> Option<String> {
         if let Some(rest) = line.trim().strip_prefix("login pass :") {
             let v = rest.trim();
             if !v.is_empty() && !v.contains('*') {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 从 create 输出抓 `login user :` 行（create 实际注入的 VM 登录用户）
+pub fn parse_vm_login_user(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("login user :") {
+            let v = rest.trim();
+            if !v.is_empty() {
                 return Some(v.to_string());
             }
         }
@@ -659,7 +699,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             danger: Danger::Warn,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "apt/dnf 仓库换国内镜像，自动备份原配置".into(),
+            description: "apt/dnf 仓库换国内镜像（含 Fedora 44+），自动备份原配置".into(),
             native: false,
         },
         // ---- Docker ----
@@ -1420,42 +1460,6 @@ pub fn builtin_steps() -> Vec<StepDef> {
     v
 }
 
-/// 装机流水线模板：模板 id -> (名称, 默认勾选的步骤 id)
-pub fn templates() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
-    vec![
-        (
-            "basic",
-            "普通机器（换源 + Docker）",
-            vec![NATIVE_DETECT, "proxy", "mirror", "docker"],
-        ),
-        (
-            "k8s",
-            "K8s 节点（全链条）",
-            vec![
-                NATIVE_DETECT,
-                "static-ip",
-                "proxy",
-                "mirror",
-                "docker",
-                "k8s",
-                "runtime",
-                "init",
-                "cni",
-                "join-cp",
-                NATIVE_JOIN_WORKER,
-            ],
-        ),
-        // KVM 宿主机预设：向导里勾「硬件检查 + 安装 KVM」；
-        // 安装成功后 GUI 自动重探测，probe.kvm_installed 置位，
-        // 该机随即出现在「KVM 管理」页的宿主机下拉里（is_kvm_host 口径）
-        (
-            "kvm",
-            "KVM 宿主机（虚拟化平台）",
-            vec![NATIVE_DETECT, "kvm-check", "kvm-install"],
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +1592,8 @@ mod tests {
 
         let out = "[ok] VM vm1 created and booting\n     login user : ubuntu\n     login pass : AbCdEf123456\n     find its IP: ...";
         assert_eq!(parse_vm_password(out).unwrap(), "AbCdEf123456");
+        assert_eq!(parse_vm_login_user(out).unwrap(), "ubuntu");
+        assert!(parse_vm_login_user("no login line").is_none());
     }
 
     #[test]
@@ -1658,25 +1664,38 @@ mod tests {
     }
 
     #[test]
-    fn kvm_basic_steps_and_presets_consistent() {
+    fn parse_probe_mirror_mixed_weighted_vote() {
+        // 换源后的典型 Fedora：主源已到国内，残留一个排在最前的次要官方仓库
+        // （fedora-cisco-openh264，国内无镜像）——加权多数应判 domestic 而非 official
+        let out = concat!(
+            "---MIRROR---\n",
+            "metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-cisco-openh264-44&arch=x86_64\n",
+            "baseurl=https://mirrors.aliyun.com/fedora/releases/$releasever/Everything/x86_64/\n",
+            "baseurl=https://mirrors.aliyun.com/fedora/updates/$releasever/Everything/x86_64/\n",
+        );
+        let p = parse_probe(out);
+        assert_eq!(p.mirror_kind, "domestic", "第一个 host 是官方源也不该翻转整体判定");
+        assert_eq!(p.mirror_provider, "阿里云");
+        // 反例：domestic 不占多数（如仅 docker-ce 走国内镜像）仍判 official
+        let out2 = concat!(
+            "---MIRROR---\n",
+            "metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-44&arch=x86_64\n",
+            "baseurl=https://mirrors.aliyun.com/docker-ce/linux/fedora/44/x86_64/stable\n",
+        );
+        let p2 = parse_probe(out2);
+        assert_eq!(p2.mirror_kind, "official");
+        assert_eq!(p2.mirror_provider, "");
+    }
+
+    #[test]
+    fn kvm_basic_steps_consistent() {
         let reg = builtin_steps();
-        // 基础三步必须真实存在
+        // 基础四步必须真实存在
         for id in KVM_WIZARD_STEPS {
             assert!(reg.iter().any(|s| s.id == *id), "缺 KVM 基础步骤 {id}");
             assert!(is_kvm_basic_step(id));
         }
         assert!(!is_kvm_basic_step("kvm-bridge"), "桥接仍归属 KVM 管理页");
         assert!(!is_kvm_basic_step("kvm-create"), "创建 VM 仍归属 KVM 管理页");
-        // 所有预设引用的步骤 id 都在注册表里（app 启动迁移 known_templates 也依赖预设表）
-        let ids: Vec<_> = reg.iter().map(|s| s.id.as_str()).collect();
-        for (tid, _, steps) in templates() {
-            assert!(!steps.is_empty(), "预设 {tid} 没有勾选任何步骤");
-            for s in steps {
-                assert!(ids.contains(&s), "预设 {tid} 引用了不存在的步骤 {s}");
-            }
-        }
-        // KVM 宿主机预设 = 探测 + 硬件检查 + 安装
-        let kvm_tpl = templates().into_iter().find(|(id, _, _)| *id == "kvm").unwrap();
-        assert_eq!(kvm_tpl.2, vec![NATIVE_DETECT, "kvm-check", "kvm-install"]);
     }
 }

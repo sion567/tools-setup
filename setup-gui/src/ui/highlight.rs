@@ -34,8 +34,11 @@ pub fn code_preview(ui: &mut egui::Ui, text: &str, width: f32) {
         .inner_margin(Margin::symmetric(6, 4))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
-            // 深底框占满目标宽度，观感对齐原来的 code_editor 文本框
-            ui.set_min_width(width);
+            // 深底框占满目标宽度，观感对齐原来的 code_editor 文本框。
+            // 必须扣除 Frame 自身左右内边距（6+6）：Frame 的边距加在内容 min width
+            // 之外，直接 set_min_width(可用宽度) 会让内容比容器宽 12px，
+            // 自适应窗口（首配生成器）下一帧随之变宽——逐帧膨胀直到撑满屏幕
+            ui.set_min_width((width - 12.0).max(0.0));
             ui.add(Label::new(job));
         });
 }

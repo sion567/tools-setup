@@ -81,17 +81,25 @@ use_env_proxy() {
 }
 
 # ---------- 识别发行版 ----------
-detect_distro() {
+detect_distro() { # $1=1 时仅本函数放行 Fedora（换源用；其他动作仍不支持）
+    local allow_fedora=${1:-0}
     [ -r /etc/os-release ] || die "/etc/os-release not found"
     . /etc/os-release
     DIST="${ID:-}"
     case $DIST in
         rocky|almalinux|rhel|centos) ;;
+        fedora)
+            [ "$allow_fedora" = "1" ] \
+                || die "Rocky/AlmaLinux/RHEL/CentOS only, detected: $DIST ${VERSION_ID:-}" ;;
         *) die "Rocky/AlmaLinux/RHEL/CentOS only, detected: $DIST ${VERSION_ID:-}" ;;
     esac
     MAJOR="${VERSION_ID%%.*}"
     [[ "$MAJOR" =~ ^[0-9]+$ ]] || die "Cannot parse VERSION_ID"
-    (( MAJOR >= 8 )) || die "Only RHEL-family 8+ supported (dnf era)"
+    if [ "$DIST" = "fedora" ]; then
+        (( MAJOR >= 39 )) || die "Only Fedora 39+ supported (metalink layout)"
+    else
+        (( MAJOR >= 8 )) || die "Only RHEL-family 8+ supported (dnf era)"
+    fi
 }
 
 # ---------- 镜像选择（菜单或参数） ----------
@@ -128,7 +136,7 @@ pick_mirror() {
 # ---------- mirror: 基础仓库换源 ----------
 do_mirror() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     local arg="${1:-}"
     pick_mirror "$arg"
     if [ -z "$MIRROR" ]; then
@@ -144,17 +152,50 @@ do_mirror() {
         almalinux)
             url_path="almalinux"
             ;;
+        fedora)
+            url_path="fedora"
+            ;;
         *)
-            die "mirror switching supports Rocky/AlmaLinux only (detected: $DIST)"
+            die "mirror switching supports Rocky/AlmaLinux/Fedora only (detected: $DIST)"
             ;;
     esac
 
-    mkdir -p "/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
-    cp -a /etc/yum.repos.d "/var/backups/rhel-config/" 2>/dev/null || true
-    echo "Backed up /etc/yum.repos.d -> $(ls -d /var/backups/rhel-config/* | tail -n1)"
+    local bdir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bdir"
+    cp -a /etc/yum.repos.d "$bdir/" 2>/dev/null || true
+    [ -d /usr/share/dnf5/repos.d ] && cp -a /usr/share/dnf5/repos.d "$bdir/" 2>/dev/null || true
+    echo "Backed up repo configs -> $bdir"
 
-    # 官方标准改法: 注释掉 mirrorlist，把 baseurl 指向国内镜像
-    if [ "$DIST" = "rocky" ]; then
+    if [ "$DIST" = "fedora" ]; then
+        # Fedora 默认用 metalink；国内镜像统一走 /fedora/...，标准 repo 里
+        # 已注释的 #baseurl=http://download.example/pub/fedora/linux 正是模板。
+        # 只替换前缀，保留 $releasever/$basearch 变量与 gpgkey 配置。
+        # Fedora 45+ 的 .repo 迁到 /usr/share/dnf5/repos.d，两处都兼容。
+        local fed_files=() f
+        for f in /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo \
+                 /usr/share/dnf5/repos.d/fedora.repo /usr/share/dnf5/repos.d/fedora-updates.repo; do
+            [ -f "$f" ] && fed_files+=("$f")
+        done
+        [ "${#fed_files[@]}" -gt 0 ] \
+            || die "Fedora repo files not found (/etc/yum.repos.d or /usr/share/dnf5/repos.d)"
+        sed -i.bak \
+            -e 's|^metalink=|#metalink=|g' \
+            -e "s|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://${MIRROR}/fedora|g" \
+            "${fed_files[@]}"
+        grep -q "^baseurl=https://${MIRROR}/fedora" "${fed_files[@]}" 2>/dev/null \
+            || die "Fedora baseurl template not found in repo files (repo layout changed?)"
+        # fedora-cisco-openh264 国内无镜像（阿里云/USTC/南大/TUNA 均不收录，2026-12 实测 404），
+        # 留着启用时每次 dnf 都要等官方源超时 2-3 分钟——禁用（需要 H.264 解码且能出
+        # 官方网的自行改回 enabled=1；换源前的配置在备份目录里有底）
+        for f in /etc/yum.repos.d/fedora-cisco-openh264.repo \
+                 /usr/share/dnf5/repos.d/fedora-cisco-openh264.repo; do
+            if [ -f "$f" ]; then
+                sed -i 's/^enabled=.*/enabled=0/' "$f"
+                echo "[info] disabled fedora-cisco-openh264 (no domestic mirror; re-enable manually if needed)"
+            fi
+        done
+    elif [ "$DIST" = "rocky" ]; then
+        # 官方标准改法: 注释掉 mirrorlist，把 baseurl 指向国内镜像
         sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
             -e "s|^#baseurl=http://dl.rockylinux.org/\\\$contentdir|baseurl=https://${MIRROR}/rockylinux|g" \
             /etc/yum.repos.d/Rocky-*.repo
@@ -519,7 +560,7 @@ usage() {
     cat <<'EOF'
 Usage: sudo bash setup-rhel.sh <action> [options]
 
-  mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma)
+  mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma/Fedora)
   docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
   k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo)
   index-update         refresh package index only (no upgrades; safe to run often)

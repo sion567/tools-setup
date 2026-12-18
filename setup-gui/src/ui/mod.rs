@@ -365,7 +365,7 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                             if p.libvirtd.is_empty() { "未知" } else { p.libvirtd.as_str() }
                         )
                     } else {
-                        "未检测到 qemu。需要虚拟机：切「KVM 宿主机」预设，在装机向导执行「KVM 硬件就绪检查 / 安装 KVM」，装完本条变绿并可进 KVM 管理".to_string()
+                        "未检测到 qemu。需要虚拟机：在装机向导执行「KVM 硬件就绪检查 / 安装 KVM」，装完本条变绿并可进 KVM 管理".to_string()
                     }
                 );
                 let kvm_resp = ui
@@ -628,36 +628,23 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                     });
                     ui.end_row();
 
-                    // 用途模板：仅新建机器时选择初始预设；编辑已有机器不改勾选
-                    if e.id.is_none() {
-                        ui.label("用途模板");
+                    // K8s 角色：只影响 K8s 步骤的显示与 join 编排，随时可改
+                    ui.label("K8s 角色");
+                    ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            for (id, label, _) in crate::steps::builtin::templates() {
-                                ui.radio_value(&mut e.template_id, id.to_string(), label);
-                            }
+                            ui.radio_value(&mut e.role, crate::model::Role::ControlPlane, "控制面");
+                            ui.radio_value(&mut e.role, crate::model::Role::Worker, "Worker");
+                            ui.radio_value(&mut e.role, crate::model::Role::Standalone, "独立");
                         });
-                        ui.end_row();
-                    }
-
-                    // K8s 角色：只影响 K8s 步骤的显示与 join 编排；新建普通机器时无需关心
-                    if e.id.is_some() || e.template_id == "k8s" {
-                        ui.label("K8s 角色");
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut e.role, crate::model::Role::ControlPlane, "控制面");
-                                ui.radio_value(&mut e.role, crate::model::Role::Worker, "Worker");
-                                ui.radio_value(&mut e.role, crate::model::Role::Standalone, "独立");
-                            });
-                            ui.label(
-                                egui::RichText::new(
-                                    "只影响 K8s 步骤的显示与 join 编排；不装 K8s 保持「独立」即可，以后在编辑或批量页随时可改，不影响已勾选的步骤",
-                                )
-                                .weak()
-                                .small(),
-                            );
-                        });
-                        ui.end_row();
-                    }
+                        ui.label(
+                            egui::RichText::new(
+                                "只影响 K8s 步骤的显示与 join 编排；不装 K8s 保持「独立」即可，以后在编辑或批量页随时可改，不影响已勾选的步骤",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    });
+                    ui.end_row();
 
                     ui.label("所属组");
                     ui.horizontal(|ui| {
@@ -806,7 +793,6 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
 
     match &e.id {
         Some(id) => {
-            // 模板只在新建时生效；编辑已有机器不改动 template_id 与勾选
             if let Some(m) = app.state.machine_mut(id) {
                 m.name = e.name.clone();
                 m.host = e.host.clone();
@@ -836,7 +822,7 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
             m.remember_password = e.remember_password;
             m.notes = e.notes.clone();
             let reg = app.registry.clone();
-            crate::steps::apply_template(&mut m, &reg, &e.template_id);
+            crate::steps::apply_default_steps(&mut m, &reg);
             app.selected = Some(m.id.clone());
             app.state.machines.push(m);
         }
