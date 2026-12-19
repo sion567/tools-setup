@@ -55,37 +55,71 @@ fn machine_label(machines: &[Machine], sel: &str) -> String {
         .unwrap_or_else(|| PLACEHOLDER.into())
 }
 
-/// 在弹层里按路径前缀递归画一层；`entries` 为 (id, 完整路径)，已按路径排序。
-fn render_level(
+/// 按 id 建森林：父机不在列表、成环、链触顶的机器都作为根，保证每台机器都可见可选。
+fn machine_parents(machines: &[Machine]) -> BTreeMap<String, Option<String>> {
+    let ids: HashSet<&str> = machines.iter().map(|m| m.id.as_str()).collect();
+    let by_id: BTreeMap<&str, &Machine> =
+        machines.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut out = BTreeMap::new();
+    for m in machines {
+        let mut cur = m;
+        let mut seen: HashSet<&str> = HashSet::new();
+        seen.insert(m.id.as_str());
+        let mut depth = 1;
+        let mut cycle = false;
+        let mut exceeded = false;
+        loop {
+            let Some(pid) = cur.jump_via.as_deref() else { break };
+            if !seen.insert(pid) {
+                cycle = true;
+                break;
+            }
+            let Some(parent) = by_id.get(pid) else { break };
+            if depth >= MAX_DEPTH {
+                exceeded = true;
+                break;
+            }
+            cur = parent;
+            depth += 1;
+        }
+        let parent = if cycle || exceeded || cur.id == m.id {
+            None
+        } else {
+            m.jump_via.clone().filter(|id| ids.contains(id.as_str()))
+        };
+        out.insert(m.id.clone(), parent);
+    }
+    out
+}
+
+fn render_children(
     ui: &mut egui::Ui,
-    parent_path: &str,
+    parent_id: Option<&str>,
     depth: usize,
-    entries: &[(String, String)],
+    machines: &[Machine],
+    parents: &BTreeMap<String, Option<String>>,
     sel: &mut String,
 ) {
     if depth > MAX_DEPTH {
         return;
     }
-    let prefix = if parent_path.is_empty() {
-        String::new()
-    } else {
-        format!("{parent_path}{SEP}")
-    };
-    for (id, path) in entries {
-        let Some(name) = path.strip_prefix(&prefix) else { continue };
-        if name.is_empty() || name.contains(SEP) {
-            continue;
-        }
-        let child_prefix = format!("{path}{SEP}");
-        let has_children = entries.iter().any(|(_, p)| p.starts_with(&child_prefix));
+    let mut children: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| parents.get(m.id.as_str()).and_then(|p| p.as_deref()) == parent_id)
+        .collect();
+    children.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    for m in children {
+        let has_children = machines
+            .iter()
+            .any(|x| parents.get(x.id.as_str()).and_then(|p| p.as_deref()) == Some(m.id.as_str()));
         if has_children {
-            egui::CollapsingHeader::new(name).default_open(true).show(ui, |ui| {
+            egui::CollapsingHeader::new(m.name.as_str()).default_open(true).show(ui, |ui| {
                 // 宿主机本身也要能选：折叠头只管展开，真正的选择放在组内第一行
-                ui.selectable_value(sel, id.clone(), format!("{name}（本机）"));
-                render_level(ui, path, depth + 1, entries, sel);
+                ui.selectable_value(sel, m.id.clone(), format!("{}（本机）", m.name));
+                render_children(ui, Some(&m.id), depth + 1, machines, parents, sel);
             });
         } else {
-            ui.selectable_value(sel, id.clone(), name);
+            ui.selectable_value(sel, m.id.clone(), m.name.as_str());
         }
     }
 }
@@ -96,13 +130,12 @@ pub(crate) fn machine_combo(
     machines: &[Machine],
     sel: &mut String,
 ) {
-    let mut entries: Vec<(String, String)> = machine_paths(machines).into_iter().collect();
-    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    let parents = machine_parents(machines);
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(machine_label(machines, sel))
         .show_ui(ui, |ui| {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                render_level(ui, "", 0, &entries, sel);
+                render_children(ui, None, 1, machines, &parents, sel);
             });
         });
 }
@@ -111,7 +144,7 @@ pub(crate) fn machine_combo(
 mod tests {
     use crate::model::Machine;
 
-    use super::{machine_label, machine_paths};
+    use super::{machine_label, machine_parents, machine_paths};
 
     #[test]
     fn paths_nest_vm_under_host() {
@@ -174,6 +207,19 @@ mod tests {
         let last = &p[&ms[9].id];
         assert_eq!(last.split(" / ").count(), 8);
         assert!(last.starts_with("m2 / "));
+    }
+
+    #[test]
+    fn deep_chain_nodes_stay_selectable() {
+        let ms: Vec<Machine> = (0..10).map(|i| Machine::new(&format!("m{i}"), "1")).collect();
+        let mut ms = ms;
+        for i in 1..10 {
+            ms[i].jump_via = Some(ms[i - 1].id.clone());
+        }
+        let parents = machine_parents(&ms);
+        assert_eq!(parents.len(), ms.len());
+        assert_eq!(parents[&ms[9].id], None);
+        assert_eq!(parents[&ms[7].id], Some(ms[6].id.clone()));
     }
 
     #[test]
