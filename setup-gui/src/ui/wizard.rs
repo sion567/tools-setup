@@ -15,6 +15,17 @@ pub struct WizardState {
     pub group_sel: Option<String>,
 }
 
+/// chip 条单行最多显示几组；`<` `>` 切换当前组时窗口跟随移动。
+const CHIP_WINDOW: usize = 5;
+
+/// 单行滑动窗口的起点：保证选中组始终在窗口内，且尽量少滚动。
+fn chip_window_start(sel_idx: usize, len: usize, window: usize) -> usize {
+    if len <= window {
+        return 0;
+    }
+    sel_idx.saturating_sub(window - 1).min(len - window)
+}
+
 /// 单步状态归约：卡片徽标与 chip 聚合共用同一判定，避免两处漂移。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeKind {
@@ -251,9 +262,25 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             .map(|(g, _)| g.clone()),
     };
 
-    // chip 行（不随卡片滚动，7 组由 horizontal_wrapped 自动换行）
-    ui.horizontal_wrapped(|ui| {
-        for (gid, ids) in &grouped {
+    // chip 条：单行滑动窗口 + 两端 < > 切换当前组（窗口跟随选中组移动，永不换行）
+    let sel_idx = grouped
+        .iter()
+        .position(|(g, _)| selected_group.as_deref() == Some(g.as_str()))
+        .unwrap_or(0);
+    let start = chip_window_start(sel_idx, grouped.len(), CHIP_WINDOW);
+    let end = (start + CHIP_WINDOW).min(grouped.len());
+    let prev_gid = sel_idx.checked_sub(1).and_then(|i| grouped.get(i)).map(|(g, _)| g.clone());
+    let next_gid = grouped.get(sel_idx + 1).map(|(g, _)| g.clone());
+
+    ui.horizontal(|ui| {
+        // < > 直接切换当前组；到边界时禁用
+        let prev_enabled = ui.add_enabled(prev_gid.is_some(), egui::Button::new("<"));
+        if prev_enabled.clicked() {
+            if let Some(gid) = &prev_gid {
+                app.wizard.group_sel = Some(gid.clone());
+            }
+        }
+        for (gid, ids) in &grouped[start..end] {
             let p = group_progress(&m, ids);
             let (badge, color) = group_badge(p);
             let title = app
@@ -274,6 +301,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 p.total.saturating_sub(p.done + p.failed + p.running),
             ));
         }
+        let next_enabled = ui.add_enabled(next_gid.is_some(), egui::Button::new(">"));
+        if next_enabled.clicked() {
+            if let Some(gid) = &next_gid {
+                app.wizard.group_sel = Some(gid.clone());
+            }
+        }
+        ui.label(format!("{}/{}", sel_idx + 1, grouped.len()))
+            .on_hover_text("当前组 / 总组数；用 < > 切换，或点 chip 直接选中");
     });
     ui.separator();
 
@@ -932,6 +967,20 @@ mod tests {
         assert!(!ids.iter().any(|id| id == "kops-etcd-restore"), "etcd 恢复仅控制面");
         assert!(ids.iter().any(|id| id == "join-worker"), "worker 需要 join-worker");
         assert!(ids.iter().any(|id| id == "kops-upgrade-node"), "upgrade-node 全角色");
+    }
+
+    #[test]
+    fn chip_window_keeps_selection_visible() {
+        // 组数不超过窗口：始终从 0 开始
+        assert_eq!(chip_window_start(0, 5, 5), 0);
+        assert_eq!(chip_window_start(4, 5, 5), 0);
+        // 7 组 / 窗口 5：起点 0 覆盖索引 0–4，选中第 5 组（索引 4）仍可见、不滚动
+        assert_eq!(chip_window_start(0, 7, 5), 0);
+        assert_eq!(chip_window_start(4, 7, 5), 0);
+        assert_eq!(chip_window_start(5, 7, 5), 1);
+        assert_eq!(chip_window_start(6, 7, 5), 2);
+        // 窗口右端不越界
+        assert_eq!(chip_window_start(6, 7, 5) + 5, 7);
     }
 
     #[test]
