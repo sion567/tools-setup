@@ -55,6 +55,58 @@ fn machine_label(machines: &[Machine], sel: &str) -> String {
         .unwrap_or_else(|| PLACEHOLDER.into())
 }
 
+/// 在弹层里按路径前缀递归画一层；`entries` 为 (id, 完整路径)，已按路径排序。
+fn render_level(
+    ui: &mut egui::Ui,
+    parent_path: &str,
+    depth: usize,
+    entries: &[(String, String)],
+    sel: &mut String,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let prefix = if parent_path.is_empty() {
+        String::new()
+    } else {
+        format!("{parent_path}{SEP}")
+    };
+    for (id, path) in entries {
+        let Some(name) = path.strip_prefix(&prefix) else { continue };
+        if name.is_empty() || name.contains(SEP) {
+            continue;
+        }
+        let child_prefix = format!("{path}{SEP}");
+        let has_children = entries.iter().any(|(_, p)| p.starts_with(&child_prefix));
+        if has_children {
+            egui::CollapsingHeader::new(name).default_open(true).show(ui, |ui| {
+                // 宿主机本身也要能选：折叠头只管展开，真正的选择放在组内第一行
+                ui.selectable_value(sel, id.clone(), format!("{name}（本机）"));
+                render_level(ui, path, depth + 1, entries, sel);
+            });
+        } else {
+            ui.selectable_value(sel, id.clone(), name);
+        }
+    }
+}
+
+pub(crate) fn machine_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    machines: &[Machine],
+    sel: &mut String,
+) {
+    let mut entries: Vec<(String, String)> = machine_paths(machines).into_iter().collect();
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(machine_label(machines, sel))
+        .show_ui(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                render_level(ui, "", 0, &entries, sel);
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use crate::model::Machine;
