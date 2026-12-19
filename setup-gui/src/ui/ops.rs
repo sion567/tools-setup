@@ -4,6 +4,7 @@
 //! docker 用 `--format` 竖线分隔；解析结果缓存在 OpsState，按机器隔离。
 
 use crate::app::App;
+use crate::ui::machine_combo::machine_combo;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -822,27 +823,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn machine_combo(ui: &mut egui::Ui, id_salt: &str, names: &[(String, String)], sel: &mut String) {
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(
-            names
-                .iter()
-                .find(|(id, _)| id == sel)
-                .map(|(_, n)| n.as_str())
-                .unwrap_or("选择机器…"),
-        )
-        .show_ui(ui, |ui| {
-            for (id, name) in names.iter() {
-                ui.selectable_value(sel, id.clone(), name);
-            }
-        });
-}
-
 // ---- 命令台 ----
 
 fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("Ad-hoc 命令台");
     ui.label(egui::RichText::new("对单台机器或勾选的一批机器并行执行任意命令；输出进底部日志面板").weak());
     ui.separator();
@@ -852,7 +835,7 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.horizontal(|ui| {
         ui.label("单机：");
-        machine_combo(ui, "adhoc_machine", &machine_names, &mut app.ops.adhoc_sel);
+        machine_combo(ui, "adhoc_machine", &app.state.machines, &mut app.ops.adhoc_sel);
         ui.separator();
         ui.label("批量：");
         if ui.button("全选").clicked() {
@@ -1006,13 +989,11 @@ fn k8s_action(app: &mut App, mid: &str, title: &str, cmd: &str, confirm: Option<
 }
 
 fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.horizontal(|ui| {
         ui.heading("K8s 运维");
         ui.label("控制面机器：");
         let _sel = k8s_machine_sel(app);
-        machine_combo(ui, "k8s_panel_machine", &machine_names, &mut app.ops.k8s_sel);
+        machine_combo(ui, "k8s_panel_machine", &app.state.machines, &mut app.ops.k8s_sel);
         let mid = app.ops.k8s_sel.clone();
         for (what, label) in [("nodes", "节点"), ("pods", "Pods"), ("svc", "Services"), ("deploy", "Deployments"), ("events", "Events")] {
             let loading = app.ops.k8s_loading.contains(&format!("{mid}:{what}"));
@@ -1243,15 +1224,13 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
 // ---- Docker ----
 
 fn render_docker(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.horizontal(|ui| {
         ui.heading("Docker 运维");
         ui.label("机器：");
         if app.ops.docker_sel.is_empty() {
             app.ops.docker_sel = app.selected.clone().unwrap_or_default();
         }
-        machine_combo(ui, "docker_panel_machine", &machine_names, &mut app.ops.docker_sel);
+        machine_combo(ui, "docker_panel_machine", &app.state.machines, &mut app.ops.docker_sel);
         let mid = app.ops.docker_sel.clone();
         let loading_ps = app.ops.docker_loading.contains(&format!("{mid}:ps"));
         let loading_img = app.ops.docker_loading.contains(&format!("{mid}:images"));
@@ -1375,15 +1354,13 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
 // ---- 集群维护 ----
 
 fn render_maint(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("集群维护");
     ui.label(egui::RichText::new("在控制面机器上执行；输出见日志面板").weak());
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("控制面：");
         let sel = k8s_machine_sel(app);
-        machine_combo(ui, "maint_machine", &machine_names, &mut app.ops.k8s_sel);
+        machine_combo(ui, "maint_machine", &app.state.machines, &mut app.ops.k8s_sel);
         if ui.button("证书到期检查").on_hover_text("kubeadm certs check-expiration").clicked() {
             run_ops_cmd(app, &sel, "证书到期检查", CERT_CHECK_CMD, "ops-act", 120);
         }
@@ -1474,8 +1451,6 @@ pub const SYSPEEK_WATCH_CMD: &str = concat!(
 );
 
 fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("系统速查");
     ui.label(
         egui::RichText::new("一键执行只读诊断命令，输出见日志面板。全部不改系统，随便点。")
@@ -1487,7 +1462,7 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
         if app.ops.syspeek_sel.is_empty() {
             app.ops.syspeek_sel = app.selected.clone().unwrap_or_default();
         }
-        machine_combo(ui, "syspeek_machine", &machine_names, &mut app.ops.syspeek_sel);
+        machine_combo(ui, "syspeek_machine", &app.state.machines, &mut app.ops.syspeek_sel);
         let sel = app.ops.syspeek_sel.clone();
         if sel.is_empty() {
             ui.label(egui::RichText::new("（先选择机器）").weak());
@@ -1684,8 +1659,6 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
 
 // ---- 实时图表（任务管理器性能页风格，独立子页）----
 fn render_charts(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("实时图表");
     ui.label(
         egui::RichText::new("每 3 秒采样一次（读 /proc 与 df，只读）；与「系统速查」共用同一台被观测机器的采样历史")
@@ -1697,7 +1670,7 @@ fn render_charts(app: &mut App, ui: &mut egui::Ui) {
         if app.ops.syspeek_sel.is_empty() {
             app.ops.syspeek_sel = app.selected.clone().unwrap_or_default();
         }
-        machine_combo(ui, "charts_machine", &machine_names, &mut app.ops.syspeek_sel);
+        machine_combo(ui, "charts_machine", &app.state.machines, &mut app.ops.syspeek_sel);
     });
     ui.separator();
 
@@ -1886,8 +1859,6 @@ fn bar_chart(ui: &mut egui::Ui, title: &str, data: &[f32], y_max: f32, color: eg
 // ---- 文件分发/采集 ----
 
 fn render_files(app: &mut App, ui: &mut egui::Ui) {
-    let machine_names: Vec<(String, String)> =
-        app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
     ui.heading("文件分发 / 采集");
     ui.label(egui::RichText::new("分发：本机文件 → 勾选机器的目标路径（SFTP）；采集：远端文件拉回本机保存").weak());
     ui.separator();
@@ -1950,7 +1921,7 @@ fn render_files(app: &mut App, ui: &mut egui::Ui) {
         if app.ops.files_pull_machine.is_empty() {
             app.ops.files_pull_machine = app.selected.clone().unwrap_or_default();
         }
-        machine_combo(ui, "files_pull_machine", &machine_names, &mut app.ops.files_pull_machine);
+        machine_combo(ui, "files_pull_machine", &app.state.machines, &mut app.ops.files_pull_machine);
         ui.label("远端路径：");
         ui.add(
             egui::TextEdit::singleline(&mut app.ops.files_pull_remote)
