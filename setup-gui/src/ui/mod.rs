@@ -343,6 +343,20 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                 }
                 item(ui, p.docker_summary(), if docker_good { ok } else { warn }, docker_tip);
                 ui.separator();
+                // 时间同步（探测段 ---TIME---；etcd/K8s 对时钟敏感）
+                let time_good = p.ntp_synced;
+                let mut time_tip = if p.ntp_detail.is_empty() {
+                    "未采集到 chrony 状态（未安装 chrony 或 chronyc 不可用）".to_string()
+                } else {
+                    p.ntp_detail.clone()
+                };
+                if time_good {
+                    time_tip.push_str("。已同步，无需处理");
+                } else {
+                    time_tip.push_str("。执行向导里的「时间同步 (chrony)」步骤修正（可指定内网 NTP）");
+                }
+                item(ui, p.time_summary(), if time_good { ok } else { warn }, time_tip);
+                ui.separator();
                 // KVM（与 KVM 页宿主机下拉同口径：qemu 已装 + libvirtd 运行中才算"可用"）
                 let kvm_good = p.kvm_installed && p.libvirtd == "active";
                 let mut kvm_text = if p.kvm_installed {
@@ -373,7 +387,7 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                     .on_hover_text(kvm_tip);
                 if kvm_resp.clicked() {
                     app.tab = crate::app::Tab::Kvm;
-                    // 宿主机下拉只收「Ubuntu + 已装 KVM」；未装的不抢占当前选择
+                    // 宿主机下拉只收「qemu 已装 + libvirt 可用」的机器；未装的不抢占当前选择
                     if crate::ui::kvm::is_kvm_host(m) {
                         app.kvm.machine_sel = mid.clone();
                     }
@@ -535,6 +549,7 @@ pub(crate) fn draw_dialogs(app: &mut App, ctx: &egui::Context) {
     machine_edit_dialog(app, ctx);
     confirm_dialog(app, ctx);
     netplan_dialog(app, ctx);
+    net_guard_dialog(app, ctx);
     first_config_dialog(app, ctx);
     kvm::console_window(app, ctx);
     kvm::clone_dialog(app, ctx);
@@ -603,7 +618,14 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                                     .password(true)
                                     .desired_width(220.0),
                             );
-                            ui.checkbox(&mut e.remember_password, "记住密码（明文存本地 state.json）");
+                            ui.checkbox(
+                                &mut e.remember_password,
+                                if crate::secrets::store().available() {
+                                    "记住密码（存入系统钥匙串，不写 state.json）"
+                                } else {
+                                    "记住密码（钥匙串不可用，明文存本地 state.json）"
+                                },
+                            );
                         } else {
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -962,6 +984,100 @@ fn netplan_dialog(app: &mut App, ctx: &egui::Context) {
         let _ = app.jobs.send_stdin(d.job_id, "\x03");
         app.netplan = None;
         app.toast("已发送 Ctrl+C：立即回滚");
+    }
+}
+
+/// 改网络的步骤的"确认或回滚"窗口（状态机见 netguard.rs）。
+/// 通常不需要人操作: GUI 自己用新连接确认，连不上就等宿主机自动回滚。
+/// 窗口把进度摆出来，并留两个手动出口——连不上时「重试」、看着不对劲时「立即回滚」
+fn net_guard_dialog(app: &mut App, ctx: &egui::Context) {
+    let now = std::time::Instant::now();
+    // 先把要显示的抄出来，渲染时不再借用 App
+    struct Row {
+        mid: String,
+        name: String,
+        step: String,
+        status: String,
+        left: u64,
+        seconds: u64,
+        last_error: String,
+        busy: bool,
+        done: bool,
+    }
+    let rows: Vec<Row> = app
+        .net_guards
+        .iter()
+        .map(|(mid, g)| Row {
+            mid: mid.clone(),
+            name: app
+                .state
+                .machine(mid)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| mid.clone()),
+            step: g.step_title.clone(),
+            status: g.status(now),
+            left: g.left(now),
+            seconds: g.seconds,
+            last_error: g.last_error.clone(),
+            busy: g.confirm_job.is_some(),
+            done: g.result.is_some(),
+        })
+        .collect();
+    let mut retry: Vec<String> = Vec::new();
+    let mut rollback: Vec<String> = Vec::new();
+    for r in &rows {
+        egui::Window::new(format!("! 网络变更待确认：{}", r.name))
+            .id(egui::Id::unique(("net-guard", r.mid.clone())))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("步骤「{}」改了这台机器的网络。", r.step));
+                ui.label(&r.status);
+                let frac = 1.0 - (r.left as f32 / r.seconds.max(1) as f32);
+                ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).show_percentage());
+                if !r.last_error.is_empty() && !r.done {
+                    ui.label(
+                        egui::RichText::new(format!("最近一次：{}", r.last_error))
+                            .color(egui::Color32::from_rgb(240, 190, 90)),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "宿主机上的自动回滚倒计时：到点还没有确认，就还原成变更前的配置。\
+                         平时不用管——连得上会自动确认",
+                    )
+                    .weak()
+                    .small(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!r.busy && !r.done, egui::Button::new("重试"))
+                        .on_hover_text("立刻再试一次连接（默认隔几秒自动重试）")
+                        .clicked()
+                    {
+                        retry.push(r.mid.clone());
+                    }
+                    if ui
+                        .add_enabled(!r.done, egui::Button::new(egui::RichText::new("立即回滚").color(egui::Color32::from_rgb(235, 95, 95))))
+                        .on_hover_text("不等倒计时，现在就还原成变更前的配置")
+                        .clicked()
+                    {
+                        rollback.push(r.mid.clone());
+                    }
+                });
+            });
+    }
+    for mid in retry {
+        if let Some(g) = app.net_guards.get_mut(&mid) {
+            g.retry_now(now);
+            app.toast("马上重试连接");
+        }
+    }
+    for mid in rollback {
+        if let Some(g) = app.net_guards.get_mut(&mid) {
+            g.request_rollback(now);
+            app.push_log(&mid, "[warn] 用户要求立即回滚这次网络变更\n");
+        }
     }
 }
 

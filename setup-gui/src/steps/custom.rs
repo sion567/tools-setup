@@ -7,7 +7,6 @@
 //! order = 35
 //! families = ["deb"]          # 可选：deb / rhel
 //! roles = []                  # 可选：control_plane / worker / standalone
-//! ubuntu_only = false
 //! script = "my-step.sh"       # 同目录下的脚本文件名
 //! template = "bash {script} {mirror} {verbose}"
 //! needs_root = true
@@ -57,7 +56,6 @@ struct CustomStepToml {
     order: u32,
     families: Vec<String>,
     roles: Vec<String>,
-    ubuntu_only: bool,
     script: String,
     template: String,
     needs_root: bool,
@@ -76,7 +74,6 @@ impl Default for CustomStepToml {
             order: 1000,
             families: vec![],
             roles: vec![],
-            ubuntu_only: false,
             script: String::new(),
             template: String::new(),
             needs_root: true,
@@ -101,6 +98,9 @@ struct CustomParamToml {
     required: bool,
     prefix: String,
     flag: String,
+    /// 非空时该参数是密钥: 值经 stdin 传给脚本（`__SECRET__<key>=<值>` 一行），
+    /// 命令行上只放这个 flag。密码不该出现在命令行上（远端 ps 可见）
+    via_stdin: String,
     help: String,
 }
 
@@ -126,6 +126,7 @@ impl Default for CustomParamToml {
             required: false,
             prefix: String::new(),
             flag: String::new(),
+            via_stdin: String::new(),
             help: String::new(),
         }
     }
@@ -140,6 +141,7 @@ fn parse_param(p: CustomParamToml) -> Result<ParamDef> {
             default: value_to_string(&p.default),
             prefix: if p.prefix.is_empty() { None } else { Some(p.prefix.clone()) },
             required: p.required,
+            via_stdin: if p.via_stdin.is_empty() { None } else { Some(p.via_stdin.clone()) },
         },
         "select" => {
             let mut options = Vec::new();
@@ -204,7 +206,6 @@ fn parse_step(t: CustomStepToml) -> Result<StepDef> {
         order: t.order,
         families,
         roles,
-        ubuntu_only: t.ubuntu_only,
         script: Some(ScriptSource::Custom(t.script)),
         template: t.template,
         params,

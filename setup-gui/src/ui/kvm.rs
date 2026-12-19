@@ -1,11 +1,10 @@
-//! KVM 管理页（Ubuntu 宿主机）。
+//! KVM 管理页（任意发行版的 KVM 宿主机）。
 //!
-//! 除脚本封装的动作外，本页内置「虚拟机清单」：
-//! 组合 virsh list --all --name / domstate / domifaddr / 磁盘文件大小 拉取
-//! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行、网桥列表一段（创建虚拟机的
-//! 网络下拉据此置灰未创建的桥）；行按钮下发
-//! 启动/关机/控制台/快照/克隆/删除（删除可选先打快照，仍走红色确认）。
-//! 串行控制台 = virsh console 经既有 PTY 作业系统（任务历史/取消白送）。
+//! 除脚本封装的动作外，本页内置「虚拟机清单」：跑宿主机上的 kvm-setup.sh inventory
+//! （脚本随作业上传），按 ---VMINV--- / ---STORAGE--- / ---BRIDGES--- 切段解析出
+//! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行、网桥列表（创建虚拟机的网络下拉据此
+//! 置灰未创建的桥）；行按钮下发启动/关机/控制台/快照/克隆/删除（删除可选先打快照，
+//! 仍走红色确认）。串行控制台 = virsh console 经既有 PTY 作业系统（任务历史/取消白送）。
 
 use crate::app::App;
 use std::collections::BTreeMap;
@@ -68,7 +67,7 @@ pub struct VmInfo {
     pub state: String,
     pub ip: String,
     pub mac: String,
-    /// 磁盘文件占用（ls -lh 的可读大小；N/A = 没找到约定路径的 qcow2）
+    /// 磁盘占用（libvirt 报告的各块硬盘文件大小之和，如 2.4G；N/A = 没找到磁盘文件）
     pub disk: String,
 }
 
@@ -176,12 +175,38 @@ pub struct CloneDialog {
     pub dst: String,
 }
 
-/// 清单组合命令：每台 VM 一行 `名称|状态|IP|MAC|磁盘`，末尾 ---STORAGE--- 存储行、
-/// ---BRIDGES--- 网桥行（创建虚拟机的网络下拉据此判断 br0 是否已创建）。
-/// 网桥用 sysfs 直读（/sys/class/net/*/bridge 存在即网桥），不依赖 virsh，
-/// libvirtd 抖动时也拿得到
-pub const VM_INVENTORY_CMD: &str = r#"echo '---VMINV---'; for vm in $(virsh list --all --name 2>/dev/null | grep -v '^$'); do state=$(virsh domstate "$vm" 2>/dev/null); line=$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}'); mac=$(echo $line | awk '{print $1}'); ip=$(echo $line | awk '{print $2}'); disk=$(ls -lh /var/lib/libvirt/images/$vm.qcow2 2>/dev/null | awk '{print $5}'); echo "$vm|$state|$ip|$mac|${disk:-N/A}"; done; echo '---STORAGE---'; df -h /var/lib/libvirt/images 2>/dev/null | tail -1; echo '---BRIDGES---'; for d in $(ls /sys/class/net 2>/dev/null); do [ -d "/sys/class/net/$d/bridge" ] && echo "$d"; done; true"#;
+/// 清单输出里的段标记，与 kvm-setup.sh 的 inventory 子命令对应（改动需两边同步）
+pub const INV_BEGIN: &str = "---VMINV---";
+pub const BRIDGES_BEGIN: &str = "---BRIDGES---";
+/// oslist 末尾的短 ID 块（每行一个 os-variant）
+pub const OSIDS_BEGIN: &str = "---OSIDS---";
+/// 收尾标记：清单与 oslist 都以它结束
+pub const SECTIONS_END: &str = "---END---";
 
+/// 清单刷新跑的命令：宿主机上的 kvm-setup.sh inventory。
+/// 清单逻辑放在脚本里——能用桩做单元测试（scripts/__tests__/kvm-setup.bash），
+/// 没有 GUI 时在 SSH 里也能手敲；GUI 只负责切段解析。脚本随作业上传，与普通步骤同一机制
+pub fn inventory_command() -> String {
+    format!(
+        "bash {} inventory",
+        crate::scripts::remote_path("kvm-setup.sh")
+    )
+}
+
+/// 清单输出是否完整：开头的清单段标记与收尾标记都要在。
+/// 缺开头 = 命令根本没跑成（脚本上传/执行失败）；缺收尾 = 输出被截断（SSH 半路断开）。
+/// 两种情况都不是"没有 VM"，调用方不能拿它覆盖缓存
+pub fn inventory_complete(out: &str) -> Result<(), &'static str> {
+    if !out.contains(INV_BEGIN) {
+        return Err("清单命令没有返回结果（脚本上传或执行失败）");
+    }
+    if !out.contains(SECTIONS_END) {
+        return Err("清单输出不完整（连接中断？）");
+    }
+    Ok(())
+}
+
+/// 每台 VM 一行 `名称|状态|IP|MAC|磁盘`，取 ---VMINV--- 与下一段标记之间的内容
 pub fn parse_inventory(out: &str) -> Vec<VmInfo> {
     let body = out.split("---VMINV---").nth(1).unwrap_or("");
     let body = body.split("---STORAGE---").next().unwrap_or(body);
@@ -218,19 +243,32 @@ pub fn parse_storage(out: &str) -> String {
 }
 
 /// 从 ---BRIDGES--- 段提取宿主机网桥名（创建虚拟机的网络下拉据此判断 br0 是否已创建）。
-/// 返回空只表示"段内没有网桥"；"段缺失"（旧格式/命令失败）由调用方用
-/// 输出里是否含 ---BRIDGES--- 标记区分，二者语义不同：前者可置灰桥接项，后者保持静态选项
+/// 返回空只表示"段内没有网桥"；"段缺失"（命令失败）由调用方用
+/// 输出里是否含 ---BRIDGES--- 标记区分，二者语义不同：前者可置灰桥接项，后者保持静态选项。
+/// 遇到下一个段标记（含收尾的 ---END---）即止
 pub fn parse_bridges(out: &str) -> Vec<String> {
-    let body = out.split("---BRIDGES---").nth(1).unwrap_or("");
+    let body = out.split(BRIDGES_BEGIN).nth(1).unwrap_or("");
     body.lines()
         .map(str::trim)
+        .take_while(|l| !l.starts_with("---"))
         .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
         .collect()
 }
 
+/// 像一个 os-variant 短 ID: 小写字母/数字开头，只含小写字母、数字与 . - _，不超过 32 字符
+fn is_osvar_id(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 32
+        && token.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && token
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+}
+
 /// 从 oslist 输出提取 os-variant 短 ID，供创建虚拟机的下拉候选。
-/// 兼容三种输出（kvm-setup.sh oslist 的三个分支）：
+/// 优先读脚本在末尾给的 ---OSIDS--- 块（kvm-setup.sh v1.17 起每行一个短 ID）；
+/// 块缺失时（旧脚本、同名自定义脚本）退回按行猜，兼容三种输出：
 /// * osinfo-query os 表格：`ubuntu24.04 | Ubuntu 24.04 LTS | 24.04`
 /// * virt-install --osinfo list（4.x）：一行一个 id
 /// * virt-install --os-variant list（2.x 旧版）：`ubuntu20.04 : Ubuntu 20.04`
@@ -238,19 +276,28 @@ pub fn parse_bridges(out: &str) -> Vec<String> {
 /// （小写字母/数字 + .-_ 组合），按这个特征天然过滤，无需逐行枚举。
 pub fn parse_os_variants(out: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
+    let push = |ids: &mut Vec<String>, token: String| {
+        if !ids.iter().any(|i| *i == token) {
+            ids.push(token);
+        }
+    };
+    if let Some(body) = out.split(OSIDS_BEGIN).nth(1) {
+        let body = body.split(SECTIONS_END).next().unwrap_or(body);
+        for line in body.lines() {
+            let token = line.trim();
+            if is_osvar_id(token) {
+                push(&mut ids, token.to_string());
+            }
+        }
+        return ids;
+    }
     for line in out.lines() {
         // osinfo-query 表格取 | 前第一列；其余格式取行首 token
         let first = line.trim().split('|').next().unwrap_or("");
         let token = first.split_whitespace().next().unwrap_or("");
         let token = token.trim_end_matches(':');
-        let ok = !token.is_empty()
-            && token.len() <= 32
-            && token.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && token.chars().all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_'
-            });
-        if ok && !ids.iter().any(|i| i == token) {
-            ids.push(token.to_string());
+        if is_osvar_id(token) {
+            push(&mut ids, token.to_string());
         }
     }
     ids
@@ -353,11 +400,11 @@ pub(crate) fn param_dynamic_default(
     }
 }
 
-/// 下发清单刷新作业
+/// 下发清单刷新作业：上传 kvm-setup.sh 并执行 inventory（与普通步骤同一套上传机制）
 pub fn refresh_inventory(app: &mut App, machine_id: &str) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
     let use_sudo = !m.root_login();
-    let cmd = crate::steps::schema::wrap_final(VM_INVENTORY_CMD, use_sudo, false);
+    let cmd = crate::steps::schema::wrap_final(&inventory_command(), use_sudo, false);
     let mut stdin_data = String::new();
     if use_sudo {
         if let Some(pw) = m.login_password() {
@@ -375,8 +422,12 @@ pub fn refresh_inventory(app: &mut App, machine_id: &str) {
         no_output_watchdog: None,
         cancel: None,
     };
+    let uploads = crate::scripts::prepare_uploads(
+        &[crate::scripts::ScriptName::KvmSetup],
+        &app.state.settings.proxy,
+    );
     app.kvm.inventory_loading = true;
-    app.spawn_raw(m, "刷新虚拟机清单".into(), "kvm-inventory".into(), req, vec![]);
+    app.spawn_raw(m, "刷新虚拟机清单".into(), "kvm-inventory".into(), req, uploads);
 }
 
 /// 打开某 VM 的串行控制台（virsh console，PTY 交互；Ctrl+] 或「断开」退出）
@@ -446,17 +497,39 @@ pub(crate) fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key
     app.mark_dirty();
 }
 
-/// KVM 宿主机候选：Ubuntu 且探测到 qemu 已装 + libvirtd 运行中。
-/// 只装了 Ubuntu、没装 KVM 的机器（例如 NAT 段的普通 VM）不应出现在宿主机下拉里；
-/// 只看 qemu 二进制还不够——apt 半路失败/服务没起来的机器 qemu 也在，
+/// KVM 宿主机候选：探测到 qemu 已装 + libvirt 可用。与发行版无关——
+/// KVM 页的全部功能（清单/生命周期/控制台）都走 virsh，virsh 不挑发行版；
+/// apt 系与 dnf/yum 系的宿主机现在都能装（适配在 kvm-setup.sh 里做）。
+/// 只看 qemu 二进制还不够——包管理器半路失败/服务没起来的机器 qemu 也在，
 /// 选中后 virsh 查不到任何东西，会被误判成"宿主机上的 VM 清单丢失"。
-/// KVM 页的全部功能（清单/生命周期/控制台）都走 virsh↔libvirtd，
-/// 所以判定标准就是"libvirtd 活着"。
+/// 所以判定标准就是"libvirt 活着"：单体 libvirtd 或模块化 virtqemud.socket
+/// 任一 active（探测命令已归一成一个状态）。
 /// 安装入口在装机向导（kvm-install 完成——无论成败——GUI 都会自动重探测刷新本判定）。
 pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
-    let ubuntu = m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false);
     let Some(p) = m.probe.as_ref() else { return false };
-    ubuntu && p.kvm_installed && p.libvirtd == "active"
+    p.kvm_installed && p.libvirtd == "active"
+}
+
+/// "未列入"的原因——只点名与 KVM 有关的机器:
+///  * 曾是宿主机、但最近一轮探测连不上的（已移出下拉，要让人看到它为什么没了）
+///  * 装了 qemu 但 libvirt 没起来的（apt/dnf 半路失败、服务未启动的典型残留）
+/// 完全没装 KVM 的机器不列：去掉 Ubuntu 过滤之后它们是绝大多数，列出来会把这一行刷满。
+pub(crate) fn kvm_not_ready_reason(
+    probe_failed: &BTreeMap<String, String>,
+    m: &crate::model::Machine,
+) -> Option<String> {
+    if let Some(reason) = probe_failed.get(&m.id) {
+        return if is_kvm_host(m) { Some(reason.clone()) } else { None };
+    }
+    let p = m.probe.as_ref()?;
+    if !p.kvm_installed || p.libvirtd == "active" {
+        return None;
+    }
+    Some(if p.libvirtd.is_empty() {
+        "libvirtd 未运行".to_string()
+    } else {
+        format!("libvirtd {}", p.libvirtd)
+    })
 }
 
 /// 下拉的活性保障：「重测」按钮手动触发，对候选机静默探测一轮。
@@ -468,14 +541,8 @@ pub(crate) fn start_host_probe(app: &mut App) {
         return; // 上一轮还在跑
     }
     app.kvm.probe_failed.clear();
-    let ids: Vec<String> = app
-        .state
-        .machines
-        .iter()
-        // 候选 = Ubuntu 或未探测（已知非 Ubuntu 的永远当不了宿主机，不浪费连接）
-        .filter(|m| m.distro.as_ref().map_or(true, |d| d.id == "ubuntu"))
-        .map(|m| m.id.clone())
-        .collect();
+    // 候选 = 全部机器：任何 Linux 都可能是宿主机（不再按发行版预筛）
+    let ids: Vec<String> = app.state.machines.iter().map(|m| m.id.clone()).collect();
     if ids.is_empty() {
         return;
     }
@@ -486,35 +553,22 @@ pub(crate) fn start_host_probe(app: &mut App) {
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
-    // 未列入提示：Ubuntu 但未达标，或最近一轮探测失败的机器，带原因——
-    // "vm2 装了怎么不出现"（快照过期）和"91 连不上怎么还在"（已移出）在这里一目了然
+    // 未列入提示：只点名与 KVM 有关的机器（口径见 kvm_not_ready_reason）——
+    // "vm2 装了怎么不出现"（libvirtd 没起来）和"91 连不上怎么没了"（探测失败已移出）在这里一目了然
     let not_ready: Vec<String> = app
         .state
         .machines
         .iter()
-        .filter(|m| m.distro.as_ref().map(|d| d.id == "ubuntu").unwrap_or(false))
-        .filter(|m| !is_kvm_host(m) || app.kvm.probe_failed.contains_key(&m.id))
-        .map(|m| {
-            if let Some(reason) = app.kvm.probe_failed.get(&m.id) {
-                return format!("{}（{reason}）", m.name);
-            }
-            let why = match m.probe.as_ref() {
-                None => "未探测".to_string(),
-                Some(p) if !p.kvm_installed => "未装 KVM".to_string(),
-                Some(p) => format!(
-                    "libvirtd {}",
-                    if p.libvirtd.is_empty() { "未运行" } else { p.libvirtd.as_str() }
-                ),
-            };
-            format!("{}（{}）", m.name, why)
+        .filter_map(|m| {
+            kvm_not_ready_reason(&app.kvm.probe_failed, m).map(|why| format!("{}（{why}）", m.name))
         })
         .collect();
 
     let mut retest = false;
-    // 机器选择：仅列 达标（Ubuntu + qemu + libvirtd 运行中）且本轮探测未失败的宿主机
+    // 机器选择：仅列 达标（qemu 已装 + libvirt 可用）且本轮探测未失败的宿主机
     ui.horizontal(|ui| {
         ui.label("宿主机：");
-        let ubuntu: Vec<_> = app
+        let hosts: Vec<_> = app
             .state
             .machines
             .iter()
@@ -522,17 +576,17 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             .map(|m| (m.id.clone(), m.name.clone()))
             .collect();
         // 选中失效（探测后掉出下拉，如原选中的 91 变不可达）时自动改选第一台
-        if !ubuntu.iter().any(|(id, _)| *id == app.kvm.machine_sel) {
-            app.kvm.machine_sel = ubuntu.first().map(|(id, _)| id.clone()).unwrap_or_default();
+        if !hosts.iter().any(|(id, _)| *id == app.kvm.machine_sel) {
+            app.kvm.machine_sel = hosts.first().map(|(id, _)| id.clone()).unwrap_or_default();
         }
-        if ubuntu.is_empty() {
+        if hosts.is_empty() {
             if !app.kvm.host_probing.is_empty() {
                 ui.spinner();
                 ui.label(egui::RichText::new("候选机检测中…").weak());
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "（没有可用的 Ubuntu 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
+                        "（没有可用的 KVM 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
                     ).weak(),
                 );
             }
@@ -540,14 +594,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         }
         egui::ComboBox::from_id_salt("kvm_machine")
             .selected_text(
-                ubuntu
+                hosts
                     .iter()
                     .find(|(id, _)| *id == app.kvm.machine_sel)
                     .map(|(_, n)| n.as_str())
                     .unwrap_or("选择…"),
             )
             .show_ui(ui, |ui| {
-                for (id, name) in &ubuntu {
+                for (id, name) in &hosts {
                     ui.selectable_value(&mut app.kvm.machine_sel, id.clone(), name);
                 }
             });
@@ -576,7 +630,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 .small(),
         )
         .on_hover_text(
-            "成为宿主机的条件：Ubuntu + qemu 已装 + libvirtd 运行中（下拉只收 virsh 可用的机器）。\n\
+            "成为宿主机的条件：qemu 已装 + libvirt 可用（不挑发行版；下拉只收 virsh 可用的机器）。\n\
+             这里只点名「装了 KVM 但没就绪」和「曾是宿主机但连不上」的机器，没装 KVM 的不列。\n\
              手动装过 KVM 的：选中该机 → 装机向导 → 点「重新执行探测」；\n\
              点本页「重测」手动检测一轮——连不上的移出下拉，恢复的自动回来"
         );
@@ -1405,10 +1460,62 @@ vm4|shut off|||N/A
     }
 
     #[test]
-    fn inventory_cmd_ends_successfully_without_bridges() {
-        // 无网桥时最后一条 [ -d ... ] && echo 返回 1；末尾必须吞掉，否则清单明明
-        // 解析成功，作业却被判失败（exit=1）。
-        assert!(VM_INVENTORY_CMD.trim_end().ends_with("; true"));
+    fn inventory_command_runs_the_script_subcommand() {
+        // 清单逻辑在脚本里，GUI 只跑子命令；密码不在命令行上（sudo -S 从 stdin 读）
+        assert_eq!(
+            inventory_command(),
+            "bash \"$HOME/.config/linux-setup-gui/kvm-setup.sh\" inventory"
+        );
+        assert_eq!(
+            crate::steps::schema::wrap_final(&inventory_command(), true, false),
+            "sudo -S -p '' -E bash \"$HOME/.config/linux-setup-gui/kvm-setup.sh\" inventory"
+        );
+        // 内嵌的脚本确实带这个子命令（exe 与脚本一起发布，两边不能各走各的）
+        let body = crate::scripts::KVM_SETUP;
+        let start = body.find("do_inventory() {").expect("do_inventory defined");
+        let body = &body[start..];
+        assert!(body.contains("INV_BEGIN") && body.contains("SECTIONS_END"));
+        assert!(crate::scripts::KVM_SETUP.contains("inventory) do_inventory"));
+    }
+
+    #[test]
+    fn inventory_complete_rejects_failed_and_truncated_output() {
+        let good = "---VMINV---\n---STORAGE---\n---BRIDGES---\n---END---\n";
+        assert!(inventory_complete(good).is_ok());
+        // 命令没跑成（脚本缺失、远端 bash 报错）：没有清单段标记
+        assert!(inventory_complete("bash: kvm-setup.sh: No such file or directory").is_err());
+        assert!(inventory_complete("").is_err());
+        // 输出被截断（SSH 半路断开）：有开头、没收尾
+        assert!(inventory_complete("---VMINV---\nvm1|running|||\n---STORAGE---\n").is_err());
+    }
+
+    #[test]
+    fn parse_bridges_stop_at_end_marker() {
+        let out = "---VMINV---\n---BRIDGES---\nbr0\nvirbr0\n---END---\n";
+        assert_eq!(parse_bridges(out), vec!["br0", "virbr0"]);
+        // 旧版内联命令的输出没有收尾标记，照样能解析
+        assert_eq!(parse_bridges("---BRIDGES---\nbr0\n"), vec!["br0"]);
+        // 收尾标记绝不能被当成一个叫 "---END---" 的网桥
+        assert!(!parse_bridges(out).iter().any(|b| b.starts_with("---")));
+    }
+
+    #[test]
+    fn parse_os_variants_prefers_machine_block() {
+        // 新脚本: 末尾 ---OSIDS--- 块里就是全部候选（每行一个），横幅行不可能混进来
+        let out = "== OS variants (-o) known to this host, common families ==\n\
+                   ubuntu24.04 | Ubuntu 24.04 LTS | 24.04\n\
+                   \n\
+                   Example: sudo bash kvm-setup.sh create -n vm1 --cloud -o ubuntu24.04\n\
+                   ---OSIDS---\nalmalinux9\nubuntu24.04\nubuntu24.04\n---END---\n";
+        assert_eq!(parse_os_variants(out), vec!["almalinux9", "ubuntu24.04"]);
+        // 块在但是空的: 就是"没有候选"，不再回头去上面的横幅里猜
+        let empty = "ubuntu24.04 | Ubuntu 24.04 LTS\n---OSIDS---\n---END---\n";
+        assert!(parse_os_variants(empty).is_empty());
+        // 块在、收尾标记丢了（输出截断）: 已经到的行照常可用
+        assert_eq!(
+            parse_os_variants("---OSIDS---\nwin11\nfedora44\n"),
+            vec!["win11", "fedora44"]
+        );
     }
 
     #[test]
@@ -1467,48 +1574,77 @@ vm4|shut off|||N/A
         assert_eq!(parse_storage(out), "");
     }
 
-    fn machine_for_host_filter(ubuntu: bool, probe: Option<crate::model::ProbeReport>) -> crate::model::Machine {
+    fn machine_for_host_filter(distro_id: &str, probe: Option<crate::model::ProbeReport>) -> crate::model::Machine {
         let mut m = crate::model::Machine::new("t", "127.0.0.1");
-        if ubuntu {
-            m.distro = Some(crate::model::DistroInfo {
-                id: "ubuntu".into(),
-                ..Default::default()
-            });
-        }
+        m.distro = Some(crate::model::DistroInfo {
+            id: distro_id.into(),
+            ..Default::default()
+        });
         m.probe = probe;
         m
     }
 
-    #[test]
-    fn kvm_host_filter_requires_ubuntu_and_working_libvirtd() {
-        use crate::model::ProbeReport;
+    fn probed(kvm_installed: bool, libvirtd: &str) -> Option<crate::model::ProbeReport> {
+        Some(crate::model::ProbeReport {
+            kvm_installed,
+            libvirtd: libvirtd.into(),
+            ..Default::default()
+        })
+    }
 
-        // Ubuntu + 已装 KVM + libvirtd 运行中 → 宿主机候选
-        assert!(is_kvm_host(&machine_for_host_filter(
-            true,
-            Some(ProbeReport { kvm_installed: true, libvirtd: "active".into(), ..Default::default() }),
-        )));
-        // qemu 在但 libvirtd 没起来（apt 半路失败/服务未启动的典型残留）→ 不刷出来
-        assert!(!is_kvm_host(&machine_for_host_filter(
-            true,
-            Some(ProbeReport { kvm_installed: true, libvirtd: "inactive".into(), ..Default::default() }),
-        )));
-        // libvirtd 状态未知（systemctl 无输出）→ 不刷出来
-        assert!(!is_kvm_host(&machine_for_host_filter(
-            true,
-            Some(ProbeReport { kvm_installed: true, ..Default::default() }),
-        )));
-        // Ubuntu + 没装 KVM（如 vm2 这种 NAT VM）→ 不刷出来
-        assert!(!is_kvm_host(&machine_for_host_filter(
-            true,
-            Some(ProbeReport { kvm_installed: false, libvirtd: "inactive".into(), ..Default::default() }),
-        )));
-        // Ubuntu + 未探测 → 不刷出来
-        assert!(!is_kvm_host(&machine_for_host_filter(true, None)));
-        // 非 Ubuntu + 装了 KVM → 保持原范围，不刷出来
-        assert!(!is_kvm_host(&machine_for_host_filter(
-            false,
-            Some(ProbeReport { kvm_installed: true, libvirtd: "active".into(), ..Default::default() }),
-        )));
+    #[test]
+    fn kvm_host_filter_needs_qemu_and_libvirt_on_any_distro() {
+        // 任何发行版（含国产衍生版、os-release 缺失的空 id）：已装 KVM + libvirt 可用 → 宿主机候选
+        for id in ["ubuntu", "debian", "rocky", "fedora", "openEuler", "Kylin", ""] {
+            assert!(is_kvm_host(&machine_for_host_filter(id, probed(true, "active"))), "distro {id:?}");
+        }
+        // qemu 在但 libvirt 没起来（包管理器半路失败/服务未启动的典型残留）→ 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter("rocky", probed(true, "inactive"))));
+        // libvirt 状态未知（systemctl 无输出）→ 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter("ubuntu", probed(true, ""))));
+        // 没装 KVM（如 NAT 段的普通 VM）→ 不刷出来，哪怕 libvirt 碰巧在跑
+        assert!(!is_kvm_host(&machine_for_host_filter("ubuntu", probed(false, "active"))));
+        // 未探测 → 不刷出来
+        assert!(!is_kvm_host(&machine_for_host_filter("ubuntu", None)));
+    }
+
+    // "未列入"只点名与 KVM 有关的机器：去掉发行版过滤后，普通机器不能再进这一行
+    #[test]
+    fn not_ready_lists_only_kvm_related_machines() {
+        use std::collections::BTreeMap;
+
+        let failed = BTreeMap::from([
+            ("h1".to_string(), "SSH 连接超时".to_string()),
+            ("pc".to_string(), "SSH 连接超时".to_string()),
+        ]);
+
+        // 装了 qemu 但 libvirtd 没起来 → 点名，带状态
+        let mut m = machine_for_host_filter("rocky", probed(true, "inactive"));
+        m.id = "h2".into();
+        assert_eq!(kvm_not_ready_reason(&failed, &m).as_deref(), Some("libvirtd inactive"));
+
+        // 状态未知也点名，措辞是"未运行"
+        m.probe = probed(true, "");
+        assert_eq!(kvm_not_ready_reason(&failed, &m).as_deref(), Some("libvirtd 未运行"));
+
+        // 曾是宿主机、最近一轮探测连不上 → 点名，带原因
+        let mut m = machine_for_host_filter("ubuntu", probed(true, "active"));
+        m.id = "h1".into();
+        assert_eq!(kvm_not_ready_reason(&failed, &m).as_deref(), Some("SSH 连接超时"));
+
+        // 宿主机且探测正常 → 不列
+        m.id = "ok".into();
+        assert_eq!(kvm_not_ready_reason(&failed, &m), None);
+
+        // 没装 KVM 的机器 → 不列，哪怕 libvirt 没起来
+        assert_eq!(kvm_not_ready_reason(&failed, &machine_for_host_filter("ubuntu", probed(false, "inactive"))), None);
+
+        // 没装 KVM 的机器连不上 → 与 KVM 无关，不列
+        let mut m = machine_for_host_filter("ubuntu", probed(false, ""));
+        m.id = "pc".into();
+        assert_eq!(kvm_not_ready_reason(&failed, &m), None);
+
+        // 从未探测过的 → 不列
+        assert_eq!(kvm_not_ready_reason(&failed, &machine_for_host_filter("ubuntu", None)), None);
     }
 }

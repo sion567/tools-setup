@@ -9,8 +9,12 @@ pub struct ProxyConfig {
     pub http_port: u16,
     pub socks_port: u16,
     pub user: String,
-    /// 明文密码（注入时按需 URL 编码）
+    /// 明文密码（注入时按需 URL 编码）。
+    /// 勾了存入钥匙串后 state.json 里这一项是空的，启动时从系统钥匙串取回
     pub password_plain: String,
+    /// 密码已存入系统钥匙串（旧 state.json 没有这个字段 → false）
+    #[serde(default)]
+    pub password_in_keychain: bool,
     pub no_proxy: String,
 }
 
@@ -23,6 +27,7 @@ impl Default for ProxyConfig {
             socks_port: 1080,
             user: "puser".into(),
             password_plain: "Password123!".into(),
+            password_in_keychain: false,
             no_proxy: "localhost,127.0.0.1,::1".into(),
         }
     }

@@ -7,9 +7,12 @@
 
 mod app;
 mod history;
+mod inventory;
 mod jobs;
 mod model;
+mod netguard;
 mod scripts;
+mod secrets;
 mod selftest;
 mod settings;
 mod ssh;

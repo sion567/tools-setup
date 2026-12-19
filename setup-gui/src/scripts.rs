@@ -11,6 +11,8 @@ pub const SETUP_RHEL: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-rhel.sh"));
 pub const SETUP_IP: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-ip.sh"));
+pub const SETUP_TIME: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-time.sh"));
 pub const SETUP_PROXY: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-proxy.sh"));
 pub const KVM_SETUP: &str =
@@ -39,6 +41,7 @@ pub enum ScriptName {
     SetupDeb,
     SetupRhel,
     SetupIp,
+    SetupTime,
     SetupProxy,
     KvmSetup,
     K8sOps,
@@ -54,6 +57,7 @@ impl ScriptName {
             ScriptName::SetupDeb => "setup-deb.sh",
             ScriptName::SetupRhel => "setup-rhel.sh",
             ScriptName::SetupIp => "setup-ip.sh",
+            ScriptName::SetupTime => "setup-time.sh",
             ScriptName::SetupProxy => "setup-proxy.sh",
             ScriptName::KvmSetup => "kvm-setup.sh",
             ScriptName::K8sOps => "k8s-ops.sh",
@@ -69,6 +73,7 @@ impl ScriptName {
             ScriptName::SetupDeb => SETUP_DEB,
             ScriptName::SetupRhel => SETUP_RHEL,
             ScriptName::SetupIp => SETUP_IP,
+            ScriptName::SetupTime => SETUP_TIME,
             ScriptName::SetupProxy => SETUP_PROXY,
             ScriptName::KvmSetup => KVM_SETUP,
             ScriptName::K8sOps => K8S_OPS,
@@ -80,9 +85,9 @@ impl ScriptName {
     }
 
 
-    /// 从脚本内容解析 VERSION="x" 行
+    /// 从脚本内容解析 VERSION="x" 行（kvm-setup.sh 的头注释较长，多扫几行）
     pub fn version_of(content: &str) -> String {
-        for line in content.lines().take(60) {
+        for line in content.lines().take(100) {
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("VERSION=") {
                 return rest.trim_matches('"').trim_matches('\'').to_string();
@@ -278,6 +283,7 @@ mod tests {
             socks_port: 1080,
             user: "u1".into(),
             password_plain: "p!ss".into(),
+            password_in_keychain: false,
             no_proxy: "localhost".into(),
         };
         let out = render_proxy_script(&proxy);
@@ -310,11 +316,42 @@ mod tests {
         assert_eq!(mint.family, Some(crate::model::Family::Deb));
     }
 
+    // 国产衍生版：ID 不在显式名单里、大小写不统一、ID_LIKE 的分隔符有空格也有逗号，
+    // 全靠 ID_LIKE 兜底归入两大家族——换源/装 Docker 的步骤靠它选脚本
+    // （KVM 等与发行版无关的步骤不挑家族）
+    #[test]
+    fn test_parse_os_release_derivatives() {
+        let openeuler = parse_os_release(
+            "NAME=\"openEuler\"\nID=\"openEuler\"\nID_LIKE=\"rhel fedora centos\"\nVERSION_ID=\"24.03\"\n",
+        );
+        assert_eq!(openeuler.family, Some(crate::model::Family::Rhel));
+        assert_eq!(openeuler.id, "openEuler");
+
+        let kylin = parse_os_release("ID=\"kylin\"\nID_LIKE=\"rhel,fedora,centos\"\nVERSION_ID=\"V10\"\n");
+        assert_eq!(kylin.family, Some(crate::model::Family::Rhel));
+
+        // UOS 服务器版与桌面版同 ID、血统不同：判家族只能看 ID_LIKE
+        let uos_server = parse_os_release("ID=uos\nID_LIKE=\"rhel fedora centos\"\n");
+        assert_eq!(uos_server.family, Some(crate::model::Family::Rhel));
+        let uos_desktop = parse_os_release("ID=uos\nID_LIKE=\"debian\"\n");
+        assert_eq!(uos_desktop.family, Some(crate::model::Family::Deb));
+
+        // 两大家族之外（openSUSE 等）→ None：只有与发行版无关的步骤适用
+        let suse = parse_os_release("ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n");
+        assert_eq!(suse.family, None);
+    }
+
     #[test]
     fn test_versions() {
         assert_eq!(ScriptName::version_of(SETUP_DEB), "1.1");
         assert_eq!(ScriptName::version_of(SETUP_RHEL), "1.1");
-        assert_eq!(ScriptName::version_of(SETUP_IP), "1.1");
+        assert_eq!(ScriptName::version_of(SETUP_IP), "1.2");
+        assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
+        assert_eq!(ScriptName::version_of(KVM_SETUP), "1.17");
+        // GUI 下发的"确认/回滚"命令要真的存在于 setup-ip.sh 里
+        assert!(SETUP_IP.contains("net-confirm") && SETUP_IP.contains("net-rollback"));
+        // 清单与 oslist 的机器可读块也是两边契约的一部分
+        assert!(KVM_SETUP.contains("do_inventory") && KVM_SETUP.contains("OSIDS_BEGIN"));
     }
 
     #[test]

@@ -20,6 +20,27 @@ fn nested_child_ids(machines: &[crate::model::Machine]) -> std::collections::BTr
         .collect()
 }
 
+/// 导出台账: 内容生成在 crate::inventory（可单测），这里只管选路径与写文件
+fn export_inventory(app: &mut App, kind: &str) {
+    let (content, file_name) = match kind {
+        "csv" => (
+            crate::inventory::csv(&app.state.machines, &app.state.groups),
+            "机器台账.csv",
+        ),
+        _ => (
+            crate::inventory::markdown(&app.state.machines, &app.state.groups),
+            "机器台账.md",
+        ),
+    };
+    let Some(path) = rfd::FileDialog::new().set_file_name(file_name).save_file() else {
+        return;
+    };
+    match std::fs::write(&path, content) {
+        Ok(_) => app.toast(format!("台账已导出到 {}", path.display())),
+        Err(e) => app.toast(format!("导出失败: {e}")),
+    }
+}
+
 pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
     egui::Panel::left("machines_panel")
         .resizable(true)
@@ -33,6 +54,16 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
                     if ui.small_button("+ 添加").clicked() {
                         app.machine_edit = Some(crate::app::MachineEdit::new());
                     }
+                    ui.menu_button("台账", |ui| {
+                        if ui.button("CSV（Excel 可直接打开）").clicked() {
+                            export_inventory(app, "csv");
+                        }
+                        if ui.button("Markdown（文档）").clicked() {
+                            export_inventory(app, "md");
+                        }
+                    })
+                    .response
+                    .on_hover_text("把机器清单与探测现状导出成台账文件（现状 = 最近一次探测）");
                     if ui.small_button("首配命令").on_hover_text("无 DHCP 机器的物理控制台首配").clicked() {
                         app.first_cfg = Some(crate::app::FirstConfig {
                             iface: String::new(),

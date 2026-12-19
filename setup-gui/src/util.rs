@@ -343,9 +343,195 @@ pub fn classify_line(line: &str) -> LogLevel {
     }
 }
 
+// ---------- 密钥脱敏 ----------
+
+/// 脚本输出的机器可读结果块的起止标记（脚本侧见 kvm-setup.sh 的 emit_result）。
+/// 块内是 `KEY=VALUE` 行，给 GUI 解析用；整块不进日志面板与任务历史。
+pub const RESULT_BEGIN: &str = "---RESULT-BEGIN---";
+pub const RESULT_END: &str = "---RESULT-END---";
+
+/// 输出里不该给人看到的行：保留标签，值换成星号。认两种——
+/// 脚本历史上打印的 `login pass : <密码>`，以及经 stdin 喂给脚本的密钥行
+/// （脚本不会回显它，这里是对 `set -x` 之类情况的兜底）。
+pub fn redact_line(line: &str) -> String {
+    let body = line.trim_end_matches(['\n', '\r']);
+    let nl = &line[body.len()..];
+    let lead = body.len() - body.trim_start().len();
+    let t = &body[lead..];
+    for tag in ["login pass :", crate::steps::schema::STDIN_SECRET_PREFIX] {
+        if t.starts_with(tag) {
+            return format!("{}{tag}********{nl}", &body[..lead]);
+        }
+    }
+    line.to_string()
+}
+
+/// 命令行的"形状"：把单引号里的内容换成 ***，用于写诊断日志。
+/// 用户填的值（含密码、token）都经 shell_quote 变成单引号串，留在外面的是模板骨架——
+/// 骨架足以排查"参数拼错/缺值"，又不会把值落到磁盘上。
+pub fn redact_command(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            out.push(c);
+            continue;
+        }
+        out.push('\'');
+        let mut val = String::new();
+        loop {
+            match chars.next() {
+                Some('\'') | None => break,
+                Some('\\') if chars.peek() == Some(&'\'') => {
+                    val.push('\'');
+                    chars.next();
+                }
+                Some(ch) => val.push(ch),
+            }
+        }
+        if !val.is_empty() {
+            out.push_str("***");
+        }
+        out.push('\'');
+    }
+    out
+}
+
+/// 作业输出的脱敏过滤器（流式、按行）。
+/// * `login pass : xxx` 这类行只留标签（见 redact_line）
+/// * `---RESULT-BEGIN---` … `---RESULT-END---` 之间的 `KEY=VALUE` 行整段不进日志，
+///   解析进 results 供调用方取用——密码这类"机器要读、人不该在日志里看到"的值走这里
+///
+/// SSH 输出是分块到达的，一行可能被切成两块，所以没结束的半行先留着，到齐再处理；
+/// 作业结束时调用 finish() 冲刷。
+#[derive(Default)]
+pub struct SecretFilter {
+    pending: String,
+    in_block: bool,
+    /// 结果块里解析出的 KEY=VALUE
+    pub results: std::collections::BTreeMap<String, String>,
+    /// 脱敏后的完整输出（归档任务历史用）
+    clean: String,
+    /// clean 里已经推给日志面板的字节数
+    shown: usize,
+}
+
+impl SecretFilter {
+    /// 喂入一块原始输出
+    pub fn feed(&mut self, chunk: &str) {
+        self.pending.push_str(chunk);
+        while let Some(pos) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=pos).collect();
+            self.emit_line(&line);
+        }
+    }
+
+    /// 作业结束：冲刷残留的半行
+    pub fn finish(&mut self) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            self.emit_line(&line);
+        }
+    }
+
+    /// 自上次调用以来新增的、可以进日志面板的文本
+    pub fn take_new(&mut self) -> String {
+        let s = self.clean[self.shown..].to_string();
+        self.shown = self.clean.len();
+        s
+    }
+
+    /// 脱敏后的完整输出
+    pub fn clean(&self) -> &str {
+        &self.clean
+    }
+
+    fn emit_line(&mut self, line: &str) {
+        let t = line.trim_end_matches(['\n', '\r']);
+        if self.in_block {
+            if t == RESULT_END {
+                self.in_block = false;
+            } else if let Some((k, v)) = t.split_once('=') {
+                self.results
+                    .entry(k.trim().to_string())
+                    .or_insert_with(|| v.trim().to_string());
+            }
+            return;
+        }
+        if t == RESULT_BEGIN {
+            self.in_block = true;
+            return;
+        }
+        self.clean.push_str(&redact_line(line));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_filter_masks_login_pass_even_across_chunks() {
+        let mut f = SecretFilter::default();
+        f.feed("[ok] VM vm1 created\n     login user : dev\n     login pass : AbCdEf123456\n");
+        assert_eq!(
+            f.take_new(),
+            "[ok] VM vm1 created\n     login user : dev\n     login pass :********\n"
+        );
+        // 一行被切成两块：半行先留着，不能漏出片段
+        let mut f = SecretFilter::default();
+        f.feed("     login pass : AbCd");
+        assert_eq!(f.take_new(), "");
+        f.feed("Ef123456\nnext\n");
+        assert_eq!(f.take_new(), "     login pass :********\nnext\n");
+        // 结尾没有换行的半行在 finish 时冲刷
+        let mut f = SecretFilter::default();
+        f.feed("login pass : X");
+        assert_eq!(f.take_new(), "");
+        f.finish();
+        assert_eq!(f.take_new(), "login pass :********");
+    }
+
+    #[test]
+    fn secret_filter_masks_stdin_secret_line() {
+        let mut f = SecretFilter::default();
+        f.feed("__SECRET__vmpass=AbCdEf123456\n");
+        assert_eq!(f.take_new(), "__SECRET__********\n");
+    }
+
+    // 结果块整段不进日志，键值解析进 results（值里带等号也要保住）
+    #[test]
+    fn secret_filter_keeps_result_block_out_of_logs() {
+        let mut f = SecretFilter::default();
+        f.feed("before\n");
+        f.feed(concat!(
+            "---RESULT-BEGIN---\n",
+            "vm_name=vm1\n",
+            "vm_user=dev\n",
+            "vm_pass=p@ss=w0rd\n",
+            "---RESULT-END---\n",
+            "after\n"
+        ));
+        assert_eq!(f.take_new(), "before\nafter\n");
+        assert_eq!(f.clean(), "before\nafter\n");
+        assert_eq!(f.results.get("vm_name").map(String::as_str), Some("vm1"));
+        assert_eq!(f.results.get("vm_pass").map(String::as_str), Some("p@ss=w0rd"));
+        assert!(!f.in_block, "结果块结束后恢复普通模式");
+    }
+
+    #[test]
+    fn redact_command_hides_quoted_values_keeps_shape() {
+        assert_eq!(
+            redact_command(
+                "sudo -S -p '' -E bash \"$HOME/x.sh\" create -n 'vm 1' -p 'Se cret' -o ubuntu24.04"
+            ),
+            "sudo -S -p '' -E bash \"$HOME/x.sh\" create -n '***' -p '***' -o ubuntu24.04"
+        );
+        // 不带引号的命令原样
+        assert_eq!(redact_command("virsh list --all"), "virsh list --all");
+        // 值里的单引号（shell_quote 写成 '\'' ）不会破坏结构
+        assert_eq!(redact_command("-u 'it'\\''s'"), "-u '***'\\''s''");
+    }
 
     #[test]
     fn shell_quote_basic() {

@@ -6,10 +6,15 @@
 use crate::model::{DistroInfo, Family, Role};
 use crate::scripts::ScriptName;
 
+/// 经 stdin 喂给脚本的密钥行前缀：`__SECRET__<参数 key>=<值>`
+pub const STDIN_SECRET_PREFIX: &str = "__SECRET__";
+
 #[derive(Clone, Debug)]
 pub enum ParamType {
-    /// 单行文本；prefix = 有值时拼在值前（如 "-i"），required = 必填
-    Text { default: String, prefix: Option<String>, required: bool },
+    /// 单行文本；prefix = 有值时拼在值前（如 "-i"），required = 必填。
+    /// via_stdin = Some(flag) 表示这是密钥：值不走命令行（远端 ps 与本机 trace.log 都
+    /// 看得到命令行），命令行上只出现这个 flag，值由执行器经 stdin 喂给脚本
+    Text { default: String, prefix: Option<String>, required: bool, via_stdin: Option<String> },
     /// 下拉；options = (值, 显示名)
     Select { options: Vec<(String, String)> },
     /// 勾选；flag = 勾选时向命令行注入的 flag（必须提供）
@@ -33,9 +38,21 @@ impl ParamDef {
                 default: default.into(),
                 prefix: prefix.map(|s| s.into()),
                 required,
+                via_stdin: None,
             },
             help: String::new(),
         }
+    }
+    /// 把该参数标记为密钥：值经 stdin 传给脚本，命令行上只留 flag（见 ParamType::Text）
+    pub fn via_stdin(mut self, flag: &str) -> Self {
+        if let ParamType::Text { via_stdin, .. } = &mut self.ptype {
+            *via_stdin = Some(flag.into());
+        }
+        self
+    }
+    /// 该参数是否经 stdin 传值
+    pub fn is_stdin_secret(&self) -> bool {
+        matches!(&self.ptype, ParamType::Text { via_stdin: Some(_), .. })
     }
     pub fn select(key: &str, label: &str, options: &[(&str, &str)], default_idx: usize) -> Self {
         let opts: Vec<(String, String)> =
@@ -88,6 +105,9 @@ impl ParamDef {
 pub struct CapFlags {
     /// netplan try 确认接管（倒计时对话框）
     pub netplan_watch: bool,
+    /// 改网络的步骤: 脚本带自动回滚，GUI 看到 ---NET-GUARD--- 标记后另开连接确认
+    /// （见 netguard.rs）。确认或回滚之前，作业的收尾被挂起
+    pub net_confirm: bool,
     /// 从输出抓取 `kubeadm join ...` 命令
     pub capture_join: bool,
     /// 从输出抓取 VM 随机密码（`login pass :` 行）
@@ -103,6 +123,7 @@ impl std::ops::BitOr for CapFlags {
     fn bitor(self, rhs: CapFlags) -> CapFlags {
         CapFlags {
             netplan_watch: self.netplan_watch || rhs.netplan_watch,
+            net_confirm: self.net_confirm || rhs.net_confirm,
             capture_join: self.capture_join || rhs.capture_join,
             capture_vm_pass: self.capture_vm_pass || rhs.capture_vm_pass,
             parse_summary: self.parse_summary || rhs.parse_summary,
@@ -159,8 +180,6 @@ pub struct StepDef {
     pub families: Vec<Family>,
     /// 适用角色；空 = 全部
     pub roles: Vec<Role>,
-    /// 仅 Ubuntu（KVM 系列）
-    pub ubuntu_only: bool,
     pub script: Option<ScriptSource>,
     /// 命令模板，占位符：{script} 与各参数 key；空串 = 原生步骤（特殊处理）
     pub template: String,
@@ -185,7 +204,9 @@ impl StepDef {
         self.script.as_ref().map(|s| s.all_embedded()).unwrap_or_default()
     }
 
-    /// 步骤在这台机器上是否适用
+    /// 步骤在这台机器上是否适用。
+    /// 发行版适配下沉在脚本里（脚本按机器上真实存在的包管理器分派），这里只按家族
+    /// 做粗筛；与发行版无关的步骤（静态 IP、KVM…）families 为空 = 任何 Linux 都适用。
     pub fn applies_to(&self, distro: Option<&DistroInfo>, role: Role) -> bool {
         if !self.roles.is_empty() && !self.roles.contains(&role) {
             return false;
@@ -197,10 +218,7 @@ impl StepDef {
                     _ => return false,
                 }
             }
-            if self.ubuntu_only && d.id != "ubuntu" {
-                return false;
-            }
-        } else if !self.families.is_empty() || self.ubuntu_only {
+        } else if !self.families.is_empty() {
             // 未探测发行版：先只允许与发行版无关的步骤
             return false;
         }
@@ -211,6 +229,7 @@ impl StepDef {
 /// 用参数表拼出命令行（内层命令，不含 sudo 包装）。
 /// 规则：
 /// * Text 有值且带 prefix → "prefix value"；无 prefix → value；required 为空报错
+/// * Text 标记为密钥（via_stdin）且有值 → 命令行上只放它的 flag，值走 stdin_secrets()
 /// * Checkbox 勾选 → flag；未勾选 → ""
 /// * Select → 值本身
 /// * 拼完后收缩多余空白
@@ -233,13 +252,15 @@ pub fn build_command(
     for p in &def.params {
         let raw = params.get(&p.key).cloned().unwrap_or_default();
         let piece = match &p.ptype {
-            ParamType::Text { prefix, required, .. } => {
+            ParamType::Text { prefix, required, via_stdin, .. } => {
                 let v = raw.trim().to_string();
                 if v.is_empty() {
                     if *required {
                         anyhow::bail!("参数「{}」必填", p.label);
                     }
                     String::new()
+                } else if let Some(flag) = via_stdin {
+                    flag.clone()
                 } else {
                     match prefix {
                         Some(px) => format!("{px} {}", crate::util::shell_quote(&v)),
@@ -269,6 +290,29 @@ pub fn build_command(
     // 收缩空白（值内部空格已被 shell_quote 保护，这里只影响占位空缺处）
     let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     Ok(collapsed)
+}
+
+/// 需要经 stdin 喂给脚本的密钥参数：(参数 key, 值)，只含非空值，顺序与参数定义一致
+pub fn stdin_secrets(
+    def: &StepDef,
+    params: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    def.params
+        .iter()
+        .filter(|p| p.is_stdin_secret())
+        .filter_map(|p| {
+            let v = params.get(&p.key).map(|s| s.trim()).unwrap_or_default();
+            (!v.is_empty()).then(|| (p.key.clone(), v.to_string()))
+        })
+        .collect()
+}
+
+/// 密钥在 stdin 上的一行：`__SECRET__<key>=<值>`。
+/// 带前缀是为了让脚本能把它和 stdin 上的其他内容区分开——比如 sudo -S 的密码行：
+/// sudo 凭据还在缓存期时它不会读走那一行，脚本若"读第一行当密码"就会把 sudo 密码
+/// 当成 VM 密码。脚本只认这个前缀，其余行一律丢弃。
+pub fn stdin_secret_line(key: &str, value: &str) -> String {
+    format!("{STDIN_SECRET_PREFIX}{key}={value}\n")
 }
 
 /// sudo / root 包装：生成最终经 SSH 执行的完整命令。
@@ -301,7 +345,6 @@ mod tests {
             order: 0,
             families: vec![],
             roles: vec![],
-            ubuntu_only: false,
             script: Some(ScriptSource::EmbeddedPerFamily {
                 deb: ScriptName::SetupDeb,
                 rhel: ScriptName::SetupRhel,

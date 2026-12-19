@@ -1,7 +1,7 @@
 # Linux 装机助手（setup-gui）
 
 Rust + egui 桌面应用：通过 SSH 远程执行 `scripts/` 目录的装机脚本（setup-deb.sh / setup-rhel.sh /
-setup-ip.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / docker_bakcup_scripts），点点点完成新机器初始化。
+setup-ip.sh / setup-time.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / docker_bakcup_scripts），点点点完成新机器初始化。
 不修改任何原始脚本；脚本随 exe 内嵌分发，上传前仅在内存中做代理常量注入。
 
 > 后续规划、已知边界与设计决策记录见 [ROADMAP.md](ROADMAP.md)。
@@ -15,6 +15,20 @@ linux-setup-gui.exe --selftest # 无窗口自检：SSH/SFTP/sudo -S 全链路（
 ```
 
 依赖：Windows 直接构建（glow/OpenGL 渲染后端，不依赖 wgpu/NASM）。
+
+## 脚本单元测试
+
+```bash
+bash scripts/__tests__/run.sh        # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
+```
+
+四个套件、350+ 条断言，测的是不碰系统、不联网的纯逻辑与命令拼装：
+kvm-setup（家族判定、包名、架构、镜像 URL、libvirt 判活、inventory/oslist 契约、
+桥接还原脚本）、setup-ip（回滚兜底的状态机、各后端还原）、setup-time（chrony 配置）、
+net-guard（两个脚本里的兜底原语逐字一致——单文件分发不引共享库，改一边忘另一边当场红）。
+系统命令全部由桩替代（见 `scripts/__tests__/lib.sh`）。这些脚本以 root 运行、会改网络和删虚拟机，
+而 `bash -n` 查不出逻辑错误——给脚本加功能时在对应 `*.bash` 里加一个 `t_<name>` 函数即可，
+每个踩过的坑都值得留一条用例。
 
 ## 渲染兼容性（RDP / 无 GPU 服务器）
 
@@ -49,13 +63,14 @@ Mesa DLL 即解决。当前 `target/release/` 已附带部署。
 ## 功能
 
 - **机器管理**：机器列表/分组/角色（控制面·Worker），密码或私钥认证，root 直登或 sudo -S 喂密码；
-  密码默认不落盘（勾选"记住密码"才写入 state.json）
+  密码默认不落盘；勾选"记住密码"的存入系统钥匙串（Windows 凭据管理器），不写 state.json；
+  侧栏「台账」菜单把机器清单 + 探测现状导出成 CSV/Markdown（密码永不导出）
 - **探测 + 连通性体检**：发行版/架构识别；直连与代理出网测试 → 自动给代理步骤"建议跳过/建议执行"
-- **单机向导**：静态IP → 代理 → 换源 → Docker → K8s → containerd → init → CNI → join → status/reset；
+- **单机向导**：静态IP → 时间同步 → 代理 → 换源 → Docker → K8s → containerd → init → CNI → join → status/reset；
   每步三态（勾选/单独执行/跳过），支持"连跑勾选步骤（失败即停）"
 - **模板（仅新建预设）**：普通机器 / K8s 节点，只在添加机器时作为初始勾选套用；
   之后步骤勾选在向导里自由增减（向导里切预设为追加式，不清除已有勾选）。
-  KVM 用途不设预设：KVM 管理页按"已探测为 Ubuntu"列出宿主机，独立操作
+  KVM 用途不设预设：KVM 管理页列出「qemu 已装 + libvirt 可用」的宿主机（不挑发行版），独立操作
 - **分组批量**：勾选成员并行执行各自勾选的步骤；Join 编排（控制面抓 join 命令 → 一键下发 worker）；
   执行结果矩阵（机器×步骤着色，失败格子点击跳日志）
 - **KVM 页**：check/install/bridge/create（自动捕获随机密码）/list/start/stop/destroy/autostart/unbridge/uninstall；
@@ -114,6 +129,79 @@ clone <src> -n <new> [-y]          # 全量克隆（virt-clone，源必须关机
                                    #   登录后 truncate /etc/machine-id + reboot 修复）
 ```
 
+## kvm-setup.sh v1.16：多发行版宿主机
+
+宿主机不再限定 Ubuntu。apt 系（Ubuntu/Debian 及衍生）与 dnf/yum 系（Fedora/RHEL/Rocky/Alma/
+CentOS Stream 及 openEuler、麒麟 V10 等 RHEL 血统衍生版）在 x86_64 与 aarch64 上都可以
+`install`；其余子命令只依赖 virsh，本来就与发行版无关。
+
+- **家族按能力判定**：`detect_family` 看机器上实际存在 `apt-get` / `dnf` / `yum` / `zypper`
+  哪个，不查 os-release 的 ID 表（衍生版的 ID 大小写、`ID_LIKE` 分隔符都不统一）。
+  极少见的混装机器可用 `sudo -E KVM_SETUP_FAMILY=deb|rhel` 强制
+- **包名按家族 + 架构**：deb x86_64 装 `qemu-system-x86 …`，deb aarch64 换成
+  `qemu-system-arm qemu-efi-aarch64`，RHEL 系装 `qemu-kvm libvirt virt-install`；
+  install 与 uninstall 共用同一份清单
+- **libvirt 启用跟随发行版默认**：Ubuntu/RHEL 8/9 是单体 `libvirtd`，Fedora 35+ 是模块化
+  `virtqemud.socket`（按需拉起、平时 inactive）。判活取两者任一 active
+- **云镜像跟随宿主机架构**：文件名与目录里的 `amd64/arm64`、`x86_64/aarch64` 自动切换
+- **未知 os-variant 回落 generic**：稳定版发行版的 osinfo-db 偏旧，`virt-install` 4.x 遇到
+  不认识的值会直接报错；查不到清单时不动原值
+- **nmcli 桥接支持 DHCP 连接**：Fedora/Rocky 默认就是 DHCP，此前会直接失败
+- **不支持的系统明确报错**：openSUSE（zypper）与没有已知包管理器的机器，install 会给出
+  手动安装指引
+
+GUI 同步：KVM 系列步骤不再按发行版隐藏（去掉了 `ubuntu_only`）；KVM 管理页的宿主机判定改为
+「qemu 已装 + libvirt 可用」，探测按宿主机架构找 qemu（`qemu-system-$(uname -m)`）；
+「未列入」只点名"装了 KVM 但没就绪"和"连不上"的机器，没装 KVM 的不再列出。
+
+未在真机验证的部分：aarch64 宿主机上的 `create --cloud`（ARM guest 需 UEFI，脚本已加
+`--boot uefi`）、RHEL 系上非 root 用户经 SSH 访问 libvirt socket（可能走 polkit 被拒）、
+nmcli 桥接的 DHCP 分支。
+
+## 改网络的自动回滚（setup-ip v1.2 / kvm-setup v1.17）
+
+改 IP / 桥接 / 撤销桥接会把当前 SSH 会话切断——以前的答案只有 netplan 路径的
+`netplan try`（60 秒回滚），而且它有个死结：会话一断它收到挂断信号就自己回滚，
+改 IP 的场景会话必断，所以新 IP 根本留不住；nmcli/ifupdown/networkd 路径则完全没有回滚。
+
+现在统一为**确认或回滚兜底**（与网络后端无关）：
+
+- 变更前脚本把一份自包含的还原脚本写进 `/run`（tmpfs，重启即清），用
+  `systemd-run --on-active=N` 挂定时器（默认 180 秒；没有 systemd 的机器退到脱离会话的后台进程）
+- 变更本体在一个**独立于会话的子进程**里跑：IP 一换 sshd 会挂断终端并打断还在跑的命令，
+  让变更"做完了却来不及记下已落地"会让兜底把成功变更回滚掉（netplan try 的病根）——
+  子进程成功时自己记下 `applied`，无论如何留下退出码
+- 确认来自哪里都行：交互终端回车 / Ctrl+C 立即回滚；会话断了就由 GUI 从**新地址另开
+  一条连接**执行 `<脚本> net-confirm`（`net-rollback` 立即还原）。做到一半时
+  net-confirm 会答 `not-ready` 拒绝确认，避免把半成品留下
+- GUI 侧是一个状态机（`netguard.rs`）：看到脚本的 `---NET-GUARD---` 标记后挂起原作业的
+  收尾 → 另开连接确认（连不上就重试）→ 按结论改写结果再回放收尾（历史/徽标/队列照常），
+  新地址一直连不上就等宿主机定时器自动还原，机器地址回退到变更前
+- 脚本测试里有一条同步用例：这套兜底原语在 setup-ip.sh 与 kvm-setup.sh 里是**两份逐字一致的
+  拷贝**（单文件分发不引共享库），改一边忘另一边测试当场红
+
+## setup-time.sh v1.0：时间同步（chrony）
+
+`apply [-z 时区] [-S 服务器列表] -y`：装 chrony（缺才装，家族判定同 setup-ip）、
+配置 NTP 服务器与时区（默认 Asia/Shanghai + 阿里云/腾讯 NTP，内网自建 NTP 用 `-S` 指定）、
+等服务真正同步并当场验证（`chronyc tracking` 的 Stratum/Leap）；大偏差机器平滑追时
+（`makestep 1.0 3`），追不上不算失败但 WARN 说清楚。`status` 只读巡检。
+
+GUI 侧：向导新增「时间同步 (chrony)」步骤（order 12，紧跟静态 IP）；
+探测命令带 `---TIME---` 段，属性面板与巡检都会显示「时间: 时区 · 已同步/未同步」——
+K8s/etcd 对时钟敏感，装集群前建议先跑本步。
+
+## kvm-setup.sh v1.17：清单与 oslist 的机器可读契约
+
+- 新增只读子命令 `inventory`：`名称|状态|IP|MAC|磁盘占用` 每台一行 + 存储行 + 网桥列表，
+  以 `---VMINV---/---STORAGE---/---BRIDGES---/---END---` 标记分段，输出缺收尾标记即视为
+  截断。GUI「刷新清单」改为上传脚本执行该子命令（逻辑可单测、没有 GUI 也能手敲），
+  解析端优先校验完整性，命令没跑成/输出截断都不再被误当成"VM 凭空消失"；
+  磁盘占用改为问 libvirt（`domblklist` 累加 file 类型的硬盘，cdrom 不算），
+  不再只认默认目录的同名文件
+- `oslist` 末尾追加 `---OSIDS---` 块（每行一个常用 os-variant 短 ID）：创建虚拟机的
+  下拉候选直接读它，不再靠 GUI 猜三种工具的输出格式（旧格式仍兼容）
+
 ## kvm-setup.sh v1.13：默认云镜像按 os-variant 自动选择
 
 装什么系统由镜像决定、os-variant 只影响虚拟硬件优化——之前默认镜像写死 Ubuntu 24.04，
@@ -129,6 +217,12 @@ proxy may be needed): URL` 与文件大小，URL 不可达（404/断网）当场
 | centos-stream N（≥9） | 南大 NJU `centos-cloud/`（TUNA 无此镜像） | cloud.centos.org |
 | debian10/11/12/13/14（buster/bullseye/bookworm/trixie/forky） | 南大 NJU `debian-cdimage/`（实测 NJU 已清理 ≤9 的目录） | cloud.debian.org |
 | fedoraNN | 中科大 USTC `fedora/releases/NN/Cloud/`——文件名带点版本号（`...-43-1.6...qcow2`）无稳定名，动态解析目录取最新；EOL 版本自动落到官方重定向（仍 200 可下） | download.fedoraproject.org |
+| almalinuxN（≥8） | 阿里云 `almalinux/N/cloud/<架构>/images/`（v1.16 新增） | repo.almalinux.org（目录结构相同） |
+| rockyN（≥9） | 无国内镜像（阿里云 `rocky/9` 为 404），只有官方源，内网需代理（v1.16 新增） | download.rockylinux.org |
+
+镜像的架构跟随宿主机：x86_64 取 `amd64` / `x86_64`，aarch64 取 `arm64` / `aarch64`
+（上表各行的国内源与官方源在两种架构上均实测 200）。其他架构（ppc64le/s390x/riscv64/loongarch64）
+没有内置镜像，脚本会明确提示手填 `--cloud <URL>`，不会拿别的架构的镜像顶包。
 
 **未来版本的自适应**（泛化后无需追着版本改死值）：
 - CentOS Stream N、Fedora NN：路径里有版本号/稳定名，**全自动适配**
@@ -146,17 +240,17 @@ proxy may be needed): URL` 与文件大小，URL 不可达（404/断网）当场
 无论默认还是手填，执行日志里都会有一行来源标签，一眼可判：
 `[info] cloud image (CN mirror, direct): https://mirrors...` = 国内源直连；
 `[info] cloud image (OFFICIAL, proxy may be needed): ...` = 官方源（内网需代理）。
-登录密码：填了就用填的（经 `-p` 传入），留空才随机 16 位生成；
-创建日志里的 `login pass :` 行就是这台 VM 的真实密码（GUI 从该行捕获高亮）。
+登录密码：填了就用填的（经 stdin 传给脚本的 `--pass-stdin`，不出现在命令行上），留空才随机 16 位生成；
+创建完成后账号密码自动记入「记录凭据」。脚本把密码放在 `---RESULT-BEGIN---` 结果块里回传，
+GUI 解析后整块不进日志；日志里出现的 `login pass :` 行一律打码。
 
 ## 脚本踩坑的防护（GUI 代答/接管）
 
 | 坑 | GUI 对策 |
 |---|---|
 | `reset` 交互确认词 | PTY 模式 + 预喂确认词 "reset"（两脚本现也已支持 CLI `reset -y`） |
-| `netplan try` 60 秒确认 | GUI 倒计时对话框：接受=发回车，回滚=发 Ctrl+C |
-| 残留 netplan try 锁挡住 apply（unbridge 卡死） | netplan 类操作前预检 `pgrep`+ready 锁，一键清理三步（pkill → rm → apply）|
-| setup-ip 非交互无回滚 | PTY 模式让 `netplan try` 生效 |
+| 改 IP / 桥接把会话踢下线 | 「确认或回滚」兜底（见上文专节）：GUI 用新 SSH 连接确认，连不上等自动回滚 |
+| netplan try 残留锁挡住 apply（旧版脚本遗留） | netplan 类操作前预检 `pgrep`+ready 锁，一键清理三步（pkill → rm → apply）|
 | rhel `mirror 4` 被当主机名 | rhel 不提供官方恢复；docker 的 "4" 自动替换为 download.docker.com |
 | deb init 不认识 rhel 专属 flag | 构造命令时按家族裁剪 |
 | `-k/-a/-c` 缺值 set -u 崩溃 | 参数必填校验，永不发射空值 flag |
@@ -190,7 +284,14 @@ default = "1"
 
 ## 注意
 
-- state.json（`%APPDATA%\linux-setup-gui\`）为明文 JSON，"记住密码"才写密码
+- 密码不写入 state.json：勾选「记住密码」的机器密码、VM 登录凭据、代理密码都保存在系统钥匙串
+  （Windows 凭据管理器的 `linux-setup-gui.*` 条目），启动时取回内存。旧版明文 state.json 直接可用，
+  下次保存时自动迁入钥匙串。钥匙串不可用时退回明文并给出警告，行为与旧版一致
+- 密码不进命令行：步骤参数标了 `via_stdin` 的值（如 kvm-create 的登录密码）经 stdin 传给脚本，
+  命令行上只留 flag；自定义脚本 TOML 的参数也可以写 `via_stdin = "--pass-stdin"`，
+  脚本里读 stdin 上 `__SECRET__<key>=<值>` 那一行（见 kvm-setup.sh 的 `secret_from_stdin`）
+- 日志不落密码：作业输出进日志面板与任务历史之前过一道脱敏——`login pass :` 行打码、
+  结果块整段不进日志；trace.log 里的命令行把单引号内的值一律打码
 - 首次接入：新机器有 DHCP 时先用租约 IP 连接，改完静态 IP 会自动更新机器地址；
   完全隔离的内网用「首配命令」生成器去物理控制台粘贴
 - 主机指纹当前为接受策略（内网工具），如需严格校验可在 `ssh/real.rs` 的 `AcceptAll` 中实现

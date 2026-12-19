@@ -3,6 +3,7 @@
 use crate::history::{HistoryStore, NewJob};
 use crate::jobs::{JobEvent, JobManager};
 use crate::model::{AppState, AuthMethod, Machine, Role, StepState, StepStatus};
+use crate::netguard::{Action, NetAction};
 use crate::settings::Settings;
 use crate::ssh::{ConnPool, ExecRequest};
 use crate::steps::schema::{ScriptSource, StepDef};
@@ -285,6 +286,26 @@ pub(crate) struct NetplanDialog {
     pub seconds: u64,
 }
 
+/// 一个作业收尾时拿到的全部上下文。正常情况直接交给 finish_job；
+/// 改网络的步骤先挂起（netguard::NetGuard::held），确认或回滚后改写结果再回放
+#[derive(Clone, Debug)]
+pub(crate) struct FinishCtx {
+    pub machine_id: String,
+    pub job_id: u64,
+    pub title: String,
+    pub result: Option<crate::ssh::ExecOutcome>,
+    /// 原始输出（只用于解析）
+    pub out_text: String,
+    /// 脱敏后的完整输出（归档任务历史）
+    pub clean_out: String,
+    pub results: std::collections::BTreeMap<String, String>,
+    pub tail: String,
+    pub canceled: bool,
+    pub started: i64,
+    pub step_tag: Option<String>,
+    pub batch_id: i64,
+}
+
 /// 首配命令生成器（无 DHCP 的隔离内网，物理控制台粘贴用）
 pub(crate) struct FirstConfig {
     pub iface: String,
@@ -307,8 +328,11 @@ pub(crate) struct App {
     pub logs: BTreeMap<String, LogBuffer>,
     /// job_id -> (machine_id, step_tag)
     pub job_steps: HashMap<u64, (String, String)>,
-    /// job_id -> 累积输出（解析用）
+    /// job_id -> 累积输出（解析用；原始文本，密钥行未脱敏——所以它只用于解析，
+    /// 进日志面板和任务历史的永远是 job_filters 产出的脱敏文本）
     pub job_out: HashMap<u64, String>,
+    /// job_id -> 输出脱敏过滤器（密钥行打码、结果块不进日志）
+    pub job_filters: HashMap<u64, crate::util::SecretFilter>,
     /// job_id -> 批次 id（记录进历史；0 = 不属于任何批次）
     job_batch: HashMap<u64, i64>,
     /// machine_id -> 运行中作业数
@@ -356,6 +380,10 @@ pub(crate) struct App {
     pub log_view_machine: Option<String>,
     /// KVM 操作完成后待刷新虚拟机清单（等该机器作业清零后触发）
     pub kvm_refresh_after: bool,
+    /// 改网络的步骤的"确认或回滚"（machine_id -> 被守护的原作业）。见 netguard.rs
+    pub net_guards: BTreeMap<String, crate::netguard::NetGuard>,
+    /// 被兜底代收过尾的作业: 真实收尾迟到时不再处理（否则历史/运行计数会记两遍）
+    net_guard_force_done: std::collections::HashSet<u64>,
     /// 日志面板的本帧矩形（toast 锚在其上沿，避免遮挡）
     pub log_panel_rect: Option<egui::Rect>,
 }
@@ -363,6 +391,7 @@ pub(crate) struct App {
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_jobs();
+        self.net_guard_tick();
 
         // Windows 上 egui 首帧的 SetTheme 可能赶在标题栏非客户区稳定之前，
         // 导致标题栏仍是浅色（最小化/最大化按钮白底白字）。延迟再发一次，
@@ -481,6 +510,7 @@ impl App {
             logs: Default::default(),
             job_steps: Default::default(),
             job_out: Default::default(),
+            job_filters: Default::default(),
             job_batch: Default::default(),
             running: Default::default(),
             selected: None,
@@ -513,6 +543,8 @@ impl App {
             continue_on_fail: false,
             log_view_machine: None,
             kvm_refresh_after: false,
+            net_guards: Default::default(),
+            net_guard_force_done: Default::default(),
             log_panel_rect: None,
         };
         app.settings_draft = app.state.settings.clone();
@@ -607,6 +639,9 @@ impl App {
     }
 
     pub(crate) fn save_now(&mut self) {
+        // 先把内存里的 state 与系统钥匙串对齐（要记住的密码移入钥匙串，标记留在内存里），
+        // 再把自己的副本交去落盘——副本上已进钥匙串的密码会被抹掉
+        model::sync_keychain(&mut self.state, crate::secrets::store());
         if model::save_state(&self.state_path, self.state.clone()).is_ok() {
             self.dirty = false;
         }
@@ -625,23 +660,31 @@ impl App {
         uploads: Vec<(String, Vec<u8>)>,
     ) -> u64 {
         let machine_id = machine.id.clone();
-        // 诊断：把实际下发的命令（含长度/机器属性/关键设置）写进 trace.log
+        // 诊断：把实际下发的命令写进 trace.log。单引号里的值一律打码——用户填的密码、
+        // join token、带账号的代理 URL 都在单引号里，trace.log 不该留它们的副本；
+        // 留在外面的模板骨架足以排查"参数拼错/缺值"
         tracing::info!(
             target: "app::spawn_raw",
-            "machine={} is_root={} auth_pw={} cmd_len={} stdin_len={} pty={} cmd={}",
+            "machine={} is_root={} auth_pw={} cmd_len={} stdin_len={} pty={} step={} cmd={}",
             machine.name,
             machine.is_root,
             machine.login_password().map(|p| !p.is_empty()).unwrap_or(false),
             req.command.len(),
             req.stdin_data.len(),
             req.pty,
-            req.command
+            &step_tag,
+            crate::util::redact_command(&req.command)
         );
+        // 只记代理的地址与端口：password_plain 不进日志
+        let proxy = &self.state.settings.proxy;
         tracing::info!(
             target: "app::spawn_raw",
-            "settings: health_url={:?} proxy={:?}",
+            "settings: health_url={:?} proxy={}:{}:{} (auth={})",
             self.state.settings.health_url,
-            self.state.settings.proxy
+            proxy.host,
+            proxy.http_port,
+            proxy.socks_port,
+            if proxy.password_plain.is_empty() { "none" } else { "yes" }
         );
         let batch_id = self.batch_ctx.as_ref().map(|b| b.id).unwrap_or(0);
         // 运维台动作（ops-* 作业，指标采样除外）：登记"执行中"，
@@ -774,6 +817,12 @@ impl App {
             stdin_data.push_str(tok);
             stdin_data.push('\n');
         }
+        // 密钥参数经 stdin 喂给脚本（值不在命令行上）。排在 sudo 密码与确认词之后：
+        // 脚本只认 "__SECRET__key=值" 前缀的行，前面的行读出来就丢，
+        // 所以 sudo 凭据在缓存期、没读走第一行时也不会把 sudo 密码误当成密钥
+        for (k, v) in crate::steps::schema::stdin_secrets(&step, &params) {
+            stdin_data.push_str(&crate::steps::schema::stdin_secret_line(&k, &v));
+        }
 
         // 上传清单
         let mut uploads: Vec<(String, Vec<u8>)> = vec![];
@@ -800,7 +849,7 @@ impl App {
             stdin_data,
             pty: step.pty,
             timeout: Duration::from_secs(self.state.settings.exec_timeout_secs.max(30)),
-            no_output_watchdog: if step.caps.netplan_watch {
+            no_output_watchdog: if step.caps.netplan_watch || step.caps.net_confirm {
                 None
             } else {
                 Some(Duration::from_secs(
@@ -965,7 +1014,24 @@ impl App {
                     } else {
                         self.job_out.insert(job_id, text.clone());
                     }
-                    self.push_log(&machine_id, &text);
+                    // 改网络的步骤: 脚本登记回滚后打的标记（看到即知有一次待确认的变更）
+                    if self.job_needs_net_guard(job_id) {
+                        let line = self
+                            .job_out
+                            .get(&job_id)
+                            .and_then(|o| o.lines().find(|l| l.contains(crate::netguard::MARK)))
+                            .map(str::to_string);
+                        if let Some(line) = line {
+                            self.on_net_guard_marker(&machine_id, job_id, &line);
+                        }
+                    }
+                    // 日志面板只拿脱敏后的文本：密钥行打码、结果块整段不进日志
+                    let f = self.job_filters.entry(job_id).or_default();
+                    f.feed(&text);
+                    let shown = f.take_new();
+                    if !shown.is_empty() {
+                        self.push_log(&machine_id, &shown);
+                    }
                 }
                 JobEvent::NetplanPrompt { machine_id, job_id } => {
                     if self.netplan.as_ref().map(|d| d.job_id) != Some(job_id) {
@@ -978,8 +1044,7 @@ impl App {
                     }
                 }
                 JobEvent::Finished { machine_id, job_id, title, result } => {
-                    let out = self.job_out.remove(&job_id).unwrap_or_default();
-                    self.handle_finished(machine_id, job_id, title, result, out);
+                    self.collect_and_finish(machine_id, job_id, title, result);
                 }
                 JobEvent::ImagesTxt { machine_id: _, content } => {
                     self.backup.editor_text = content;
@@ -993,6 +1058,8 @@ impl App {
         }
     }
 
+    /// out_text: 原始输出（只用于解析）；clean_out: 脱敏后的完整输出（归档任务历史）；
+    /// results: 结果块里解析出的键值；tail: 作业结束时才冲刷出来的最后半行（脱敏后）
     #[allow(clippy::too_many_arguments)]
     fn handle_finished(
         &mut self,
@@ -1001,6 +1068,9 @@ impl App {
         title: String,
         result: anyhow::Result<crate::ssh::ExecOutcome>,
         out_text: String,
+        clean_out: String,
+        results: std::collections::BTreeMap<String, String>,
+        tail: String,
     ) {
         // 取消标记与启动时间须在 remove_handle 之前读取
         let canceled = self.jobs.was_canceled(job_id);
@@ -1015,9 +1085,60 @@ impl App {
         if self.netplan.as_ref().map(|d| d.job_id) == Some(job_id) {
             self.netplan = None;
         }
-        let step_ctx = self.job_steps.remove(&job_id);
+        let step_tag = self.job_steps.remove(&job_id).map(|(_, t)| t);
         let batch_id = self.job_batch.remove(&job_id).unwrap_or(0);
-        let outcome = result.ok();
+        self.finish_job(FinishCtx {
+            machine_id,
+            job_id,
+            title,
+            result: result.ok(),
+            out_text,
+            clean_out,
+            results,
+            tail,
+            canceled,
+            started,
+            step_tag,
+            batch_id,
+        });
+    }
+
+    /// 作业收尾的正体。拆出来是为了改网络的步骤（CapFlags::net_confirm）: 原作业的收尾
+    /// 先被挂起（见 hold_for_net_guard），等另一条连接确认或回滚之后，改写结果再调一次
+    /// 本函数回放——历史、徽标、队列推进走的还是这一条路，不另开分支
+    fn finish_job(&mut self, f: FinishCtx) {
+        if let Some(tag) = f.step_tag.as_deref() {
+            if let Some(step_id) = tag.strip_prefix("net-confirm:") {
+                self.on_net_guard_job(&f.machine_id, step_id, NetAction::Confirm, &f);
+                return;
+            }
+            if let Some(step_id) = tag.strip_prefix("net-rollback:") {
+                self.on_net_guard_job(&f.machine_id, step_id, NetAction::Rollback, &f);
+                return;
+            }
+            if self
+                .net_guards
+                .get(&f.machine_id)
+                .is_some_and(|g| g.job_id == f.job_id)
+            {
+                self.hold_for_net_guard(f);
+                return;
+            }
+        }
+        let FinishCtx {
+            machine_id,
+            job_id,
+            title,
+            result: outcome,
+            out_text,
+            clean_out,
+            results,
+            tail,
+            canceled,
+            started,
+            step_tag,
+            batch_id,
+        } = f;
         let exit_ok = outcome.as_ref().map(|o| o.ok()).unwrap_or(false);
 
         // ---- 连接层状态（侧栏状态点红/绿的依据）----
@@ -1045,9 +1166,13 @@ impl App {
             }
             Some(o) => format!("[完成] {title}: {}\n", o.summary()),
         };
+        if !tail.is_empty() {
+            self.push_log(&machine_id, &tail);
+        }
         self.push_log(&machine_id, &msg);
 
-        let Some((mid, step_tag)) = step_ctx else { return };
+        let Some(step_tag) = step_tag else { return };
+        let mid = machine_id;
 
         // 宿主机活性探测 / 系统指标采样是页面自动刷新用的后台检查：
         // 不归档、不入历史、失败不弹错（每几秒一次，入了历史就是刷屏）
@@ -1094,10 +1219,11 @@ impl App {
             .map(|m| m.name.clone())
             .unwrap_or_else(|| mid.clone());
         let is_console = step_tag.starts_with("kvm-console");
+        // 任务历史只归档脱敏后的输出：密码这类值不落盘
         let archive_text = if is_console || is_background {
             String::new()
         } else {
-            format!("{out_text}{msg}")
+            format!("{clean_out}{tail}{msg}")
         };
         let log_name = if is_background {
             String::new()
@@ -1250,19 +1376,29 @@ impl App {
         // ---- 特殊 tag：KVM 虚拟机清单 ----
         if step_tag == "kvm-inventory" {
             self.kvm.inventory_loading = false;
-            // 网桥列表与 virsh 清单相互独立（sysfs 直读），清单为空也要保存：
-            // 创建虚拟机的网络下拉据此判断 br0 是否已创建。
-            // 标记缺失（SSH 失败等半截输出）时不动缓存，避免把失败误判成"没有网桥"
-            if out_text.contains("---BRIDGES---") {
-                let bridges = crate::ui::kvm::parse_bridges(&out_text);
-                self.kvm.bridges.insert(mid.clone(), bridges);
+            // 命令没跑成 / 输出被截断都不是"没有 VM"：缓存一概不动。
+            // 把失败说成空清单，下一条提示就成了"VM 凭空消失"
+            if let Err(why) = crate::ui::kvm::inventory_complete(&out_text) {
+                self.toast(format!("{why}，保留上次数据；详见日志"));
+                self.push_log(&mid, &format!("[warn] {why}，保留上次数据\n"));
+                return;
             }
+            // 网桥列表与 virsh 清单相互独立（sysfs 直读），清单为空也要保存：
+            // 创建虚拟机的网络下拉据此判断 br0 是否已创建
+            let bridges = crate::ui::kvm::parse_bridges(&out_text);
+            self.kvm.bridges.insert(mid.clone(), bridges);
             let vms = crate::ui::kvm::parse_inventory(&out_text);
-            // 防抖：libvirtd 瞬时抖动可能返回空/残缺清单，此时不覆盖缓存（否则 VM 凭空消失）
+            // 防抖：libvirtd 瞬时抖动可能返回空/残缺清单，此时不覆盖缓存（否则 VM 凭空消失）。
+            // 脚本在 virsh 出错时会打一行 warn（在清单段标记之前），据此把原因说准
             if vms.is_empty() {
                 let kept = self.kvm.inventory.get(&mid).map(|v| v.len()).unwrap_or(0);
-                self.toast(format!("清单为空（virsh 无输出，可能 libvirtd 忙/重启中），保留上次数据 {kept} 台；稍后再刷新"));
-                self.push_log(&mid, &format!("[warn] 清单为空，保留上次数据（{kept} 台）\n"));
+                let why = if out_text.contains("'virsh list' failed") {
+                    "virsh 查询失败，libvirt 可能没在运行"
+                } else {
+                    "virsh 无输出，可能 libvirtd 忙/重启中"
+                };
+                self.toast(format!("清单为空（{why}），保留上次数据 {kept} 台；稍后再刷新"));
+                self.push_log(&mid, &format!("[warn] 清单为空（{why}），保留上次数据（{kept} 台）\n"));
                 return;
             }
             let n = vms.len();
@@ -1324,7 +1460,7 @@ impl App {
                 }
                 "static-ip" => self.apply_host_update(&mid),
                 "join-cp" => self.apply_join_capture(&mid, &out_text),
-                "kvm-create" => self.apply_vm_pass(&mid, &out_text),
+                "kvm-create" => self.apply_vm_pass(&mid, &out_text, &results),
                 // os-variant 列表按宿主机解析保存：创建虚拟机的 osvar 参数据此变下拉
                 "kvm-oslist" => {
                     let ids = crate::ui::kvm::parse_os_variants(&out_text);
@@ -1420,6 +1556,289 @@ impl App {
             cancel: None,
         };
         self.spawn_raw(m, "宿主机检测".into(), "kvm-host-probe".into(), req, vec![]);
+    }
+
+    /// 作业结束: 取出累积的输出并交去收尾。原作业的收尾迟迟不来时代收尾也走这里
+    fn collect_and_finish(
+        &mut self,
+        machine_id: String,
+        job_id: u64,
+        title: String,
+        result: anyhow::Result<crate::ssh::ExecOutcome>,
+    ) {
+        // 兜底代收过尾的原作业（那条会话冻住了），真实收尾迟到时簿记早已做完: 丢弃
+        if self.net_guard_force_done.remove(&job_id) {
+            return;
+        }
+        let out = self.job_out.remove(&job_id).unwrap_or_default();
+        // 作业收尾：冲刷过滤器里残留的半行。clean 是脱敏后的完整输出
+        // （任务历史只归档它），results 是结果块里解析出的键值
+        let mut tail = String::new();
+        let mut clean = String::new();
+        let mut results = std::collections::BTreeMap::new();
+        if let Some(mut f) = self.job_filters.remove(&job_id) {
+            f.finish();
+            tail = f.take_new();
+            results = std::mem::take(&mut f.results);
+            clean = f.clean().to_string();
+        }
+        self.handle_finished(machine_id, job_id, title, result, out, clean, results, tail);
+    }
+
+    // ---------- 改网络的步骤: 确认或回滚（状态机在 netguard.rs，这里只执行它的动作） ----------
+
+    /// 这个作业是带兜底的改网络步骤，且标记还没到
+    fn job_needs_net_guard(&self, job_id: u64) -> bool {
+        if self.net_guards.values().any(|g| g.job_id == job_id) {
+            return false;
+        }
+        self.job_steps
+            .get(&job_id)
+            .and_then(|(_, tag)| self.registry.iter().find(|s| s.id == *tag))
+            .is_some_and(|s| s.caps.net_confirm)
+    }
+
+    /// 脚本登记回滚后打的标记到了: 开始守护这个作业
+    fn on_net_guard_marker(&mut self, mid: &str, job_id: u64, line: &str) {
+        let Some((target, seconds)) = crate::netguard::parse_marker(line) else { return };
+        let Some(step) = self
+            .job_steps
+            .get(&job_id)
+            .and_then(|(_, tag)| self.registry.iter().find(|s| s.id == *tag))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(m) = self.state.machine(mid).cloned() else { return };
+        let old_host = m.host.clone();
+        // 地址会变的步骤（静态 IP）: 先按新地址登记——确认的连接要往新地址打；回滚时再还原
+        if step.caps.update_host_after && target != m.host {
+            if let Some(mm) = self.state.machine_mut(mid) {
+                mm.host = target.clone();
+            }
+            self.mark_dirty();
+        }
+        // 原作业的收尾可能永远不来（会话冻住）: 现在把它收尾要用的信息记下来
+        let meta = crate::netguard::OrigMeta {
+            title: step.title.clone(),
+            started: self
+                .jobs
+                .started_unix_of(job_id)
+                .unwrap_or_else(crate::util::now_unix_secs),
+            batch_id: self.job_batch.get(&job_id).copied().unwrap_or(0),
+        };
+        self.net_guards.insert(
+            mid.to_string(),
+            crate::netguard::NetGuard::on_marker(
+                job_id,
+                &step.id,
+                &step.title,
+                &target,
+                seconds,
+                &old_host,
+                meta,
+                Instant::now(),
+            ),
+        );
+        self.push_log(
+            mid,
+            &format!("[info] 这次网络变更带自动回滚：{seconds} 秒内未确认就还原；正在用新连接确认…\n"),
+        );
+        self.toast(format!(
+            "{}：网络变更已下发，正在确认（{seconds} 秒内未确认自动回滚）",
+            m.name
+        ));
+    }
+
+    /// 原作业结束了、兜底还没有结论: 把收尾挂起，等确认或回滚后回放
+    fn hold_for_net_guard(&mut self, f: FinishCtx) {
+        let mid = f.machine_id.clone();
+        let Some(mut g) = self.net_guards.remove(&mid) else {
+            return self.finish_job(f);
+        };
+        let acts = g.original_finished(f, Instant::now());
+        self.run_guard_actions(&mid, &mut g, acts);
+        self.net_guards.insert(mid, g);
+    }
+
+    /// 确认 / 回滚作业结束了
+    fn on_net_guard_job(&mut self, mid: &str, step_id: &str, action: NetAction, f: &FinishCtx) {
+        let Some(mut g) = self.net_guards.remove(mid) else { return };
+        if g.step_id != step_id && g.confirm_job != Some(f.job_id) {
+            self.net_guards.insert(mid.to_string(), g);
+            return;
+        }
+        let acts =
+            g.guard_job_finished(action, f.job_id, f.result.as_ref(), &f.out_text, Instant::now());
+        self.run_guard_actions(mid, &mut g, acts);
+        self.net_guards.insert(mid.to_string(), g);
+    }
+
+    fn run_guard_actions(&mut self, mid: &str, g: &mut crate::netguard::NetGuard, acts: Vec<Action>) {
+        for a in acts {
+            match a {
+                Action::DropPool => self.drop_pool(mid),
+                Action::CancelOriginal => {
+                    g.mark_self_canceled(Instant::now());
+                    self.jobs.cancel_job(g.job_id);
+                }
+                Action::ForceFinish => {
+                    // 只由 net_guard_tick 产出并在那里处理（要把守护项先从表里拿出来）
+                }
+                Action::Spawn(kind) => {
+                    let id = self.launch_net_guard_job(mid, &g.step_id, kind);
+                    g.confirm_job = Some(id);
+                }
+                Action::Log(t) => self.push_log(mid, &t),
+                Action::Toast(t) => self.toast(t),
+            }
+        }
+    }
+
+    /// 每帧推进兜底: 发车、收场、回放
+    fn net_guard_tick(&mut self) {
+        if self.net_guards.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ids: Vec<String> = self.net_guards.keys().cloned().collect();
+        for mid in ids {
+            let Some(mut g) = self.net_guards.remove(&mid) else { continue };
+            let mut force = false;
+            if !g.is_resolved() {
+                for a in g.tick(now) {
+                    if a == Action::ForceFinish {
+                        force = true;
+                    } else {
+                        self.run_guard_actions(&mid, &mut g, vec![a]);
+                    }
+                }
+            }
+            if g.is_resolved() {
+                let f = g.held.take().expect("is_resolved implies held");
+                self.replay_net_guard(&mid, g, f);
+            } else if force && g.held.is_none() {
+                self.finish_original_forcibly(&mid, g);
+            } else {
+                self.net_guards.insert(mid, g);
+            }
+        }
+    }
+
+    fn drop_pool(&self, mid: &str) {
+        let pool = self.pool.clone();
+        let mid = mid.to_string();
+        self.jobs_rt_spawn(async move { pool.drop_machine(&mid).await });
+    }
+
+    /// 确认 / 回滚作业: 上传 setup-ip.sh 并执行它的 net-confirm / net-rollback。
+    /// 与普通步骤同一套上传与 sudo 机制；连接走连接池（DropPool 之后就是全新的连接）
+    fn launch_net_guard_job(&mut self, mid: &str, step_id: &str, kind: NetAction) -> u64 {
+        let Some(m) = self.state.machine(mid).cloned() else { return 0 };
+        let (sub, title, tag) = match kind {
+            NetAction::Confirm => ("net-confirm", "确认网络变更（保持新配置）", format!("net-confirm:{step_id}")),
+            NetAction::Rollback => ("net-rollback", "回滚网络变更", format!("net-rollback:{step_id}")),
+        };
+        let inner = format!("bash {} {sub}", crate::scripts::remote_path("setup-ip.sh"));
+        let cmd = crate::steps::schema::wrap_final(&inner, !m.root_login(), false);
+        let mut stdin_data = String::new();
+        if !m.root_login() {
+            if let Some(pw) = m.login_password() {
+                if !pw.is_empty() {
+                    stdin_data.push_str(pw);
+                    stdin_data.push('\n');
+                }
+            }
+        }
+        let req = ExecRequest {
+            command: cmd,
+            stdin_data,
+            pty: false,
+            // 连不上新地址时连接阶段就要吃掉不少时间；超时按失败处理，稍后重试
+            timeout: Duration::from_secs(25),
+            no_output_watchdog: None,
+            cancel: None,
+        };
+        let uploads = crate::scripts::prepare_uploads(
+            &[crate::scripts::ScriptName::SetupIp],
+            &self.state.settings.proxy,
+        );
+        self.spawn_raw(m, title.to_string(), tag, req, uploads)
+    }
+
+    /// 结论有了: 按结论改写原作业的结果并回放它的收尾（历史、徽标、队列推进都在那一边）
+    fn replay_net_guard(&mut self, mid: &str, g: crate::netguard::NetGuard, mut f: FinishCtx) {
+        let confirmed = g.result.unwrap_or(false);
+        if let Some(j) = g.confirm_job {
+            self.jobs.cancel_job(j);
+        }
+        if !confirmed {
+            // 回滚了: 地址还原成变更前的
+            if let Some(m) = self.state.machine_mut(mid) {
+                if m.host != g.old_host {
+                    m.host = g.old_host.clone();
+                    self.mark_dirty();
+                }
+            }
+            self.drop_pool(mid);
+        }
+        let note = g.resolution_note();
+        f.out_text.push_str(&note);
+        f.clean_out.push_str(&note);
+        f.result = Some(crate::ssh::ExecOutcome {
+            exit_code: Some(if confirmed { 0 } else { 1 }),
+            timed_out: false,
+            watchdog_fired: false,
+        });
+        f.canceled = false;
+        self.push_log(mid, &note);
+        self.finish_job(f);
+        // 回滚之后新地址一直连不上: 状态点要红，提醒人去看（旧地址大概率是通的）
+        if !confirmed && g.conn_failed {
+            if let Some(m) = self.state.machine_mut(mid) {
+                m.conn_fail_at = Some(crate::util::now_string());
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// 原作业的收尾迟迟不来（取消之后会话还冻着）: 用登记时记下的信息代它收尾。
+    /// handle_finished 从来没跑过，簿记（运行计数/作业表/过滤器）在这里手工补齐；
+    /// 之后真收尾若迟到，net_guard_force_done 里留了记号，collect_and_finish 会把它丢掉
+    fn finish_original_forcibly(&mut self, mid: &str, g: crate::netguard::NetGuard) {
+        let job_id = g.job_id;
+        self.jobs.cancel_job(job_id);
+        self.jobs.remove_handle(job_id);
+        if let Some(c) = self.running.get_mut(mid) {
+            *c = c.saturating_sub(1);
+        }
+        if self.netplan.as_ref().map(|d| d.job_id) == Some(job_id) {
+            self.netplan = None;
+        }
+        self.job_steps.remove(&job_id);
+        self.job_batch.remove(&job_id);
+        self.job_filters.remove(&job_id);
+        self.job_out.remove(&job_id);
+        self.net_guard_force_done.insert(job_id);
+        self.push_log(
+            mid,
+            "[warn] 原作业一直没有收尾（会话已冻住）：按确认结果代为收尾\n",
+        );
+        let f = FinishCtx {
+            machine_id: mid.to_string(),
+            job_id,
+            title: g.meta.title.clone(),
+            result: None,
+            out_text: String::new(),
+            clean_out: String::new(),
+            results: Default::default(),
+            tail: String::new(),
+            canceled: true,
+            started: g.meta.started,
+            step_tag: Some(g.step_id.clone()),
+            batch_id: g.meta.batch_id,
+        };
+        self.replay_net_guard(mid, g, f)
     }
 
     /// 宿主机探测结果的静默应用：只更新 distro/health/probe。
@@ -1615,8 +2034,17 @@ impl App {
         }
     }
 
-    fn apply_vm_pass(&mut self, machine_id: &str, out: &str) {
-        let (vm_name, param_user, param_pass) = self
+    /// kvm-create 完成后记录 VM 登录凭据（清单「记录凭据」的默认值来源）。
+    /// 优先级：脚本输出里的结果块（vm_name / vm_user / vm_pass）> 旧版的 `login user/pass :` 行
+    /// > 步骤参数里用户填的值。密码只进 vm_created_creds——不写宿主机备注，日志里的
+    /// 密码行也已打码，避免密码随 state.json / 任务历史 / 日志导出扩散。
+    fn apply_vm_pass(
+        &mut self,
+        machine_id: &str,
+        out: &str,
+        results: &std::collections::BTreeMap<String, String>,
+    ) {
+        let (param_name, param_user, param_pass) = self
             .state
             .machine(machine_id)
             .map(|m| {
@@ -1628,16 +2056,18 @@ impl App {
                 )
             })
             .unwrap_or_default();
-        let out_user = builtin::parse_vm_login_user(out);
-        let out_pass = builtin::parse_vm_password(out);
+        let res = |k: &str| results.get(k).cloned().filter(|v| !v.trim().is_empty());
+        let filled = |v: &str| (!v.trim().is_empty()).then(|| v.to_string());
 
-        // 创建时的真实凭据：优先脚本输出（随机密码/实际注入用户），其次步骤参数。
-        let user = out_user
-            .or_else(|| if param_user.trim().is_empty() { None } else { Some(param_user) })
+        // 创建时的真实凭据：脚本实际注入的值优先，其次步骤参数
+        let vm_name = res("vm_name").or_else(|| filled(&param_name)).unwrap_or_default();
+        let user = res("vm_user")
+            .or_else(|| builtin::parse_vm_login_user(out))
+            .or_else(|| filled(&param_user))
             .unwrap_or_default();
-        let pass = out_pass
-            .clone()
-            .or_else(|| if param_pass.trim().is_empty() { None } else { Some(param_pass) })
+        let pass = res("vm_pass")
+            .or_else(|| builtin::parse_vm_password(out))
+            .or_else(|| filled(&param_pass))
             .unwrap_or_default();
         if !vm_name.is_empty() && !user.is_empty() && !pass.is_empty() {
             self.state
@@ -1647,19 +2077,12 @@ impl App {
                 host_machine_id: machine_id.to_string(),
                 vm_name: vm_name.clone(),
                 username: user.clone(),
-                password: pass.clone(),
+                password: pass,
+                password_in_keychain: false,
             });
             self.toast(format!(
-                "VM 创建完成，已记录登录凭据 {user} / {pass}（清单「记录凭据」可一键回填）"
+                "VM 创建完成，已记录登录凭据（用户 {user}）——密码在清单该 VM 的「记录凭据」里查看"
             ));
-        }
-
-        if let Some(pw) = out_pass {
-            // 兼容旧习惯：随机密码仍写入宿主机备注，便于从日志/侧栏查回。
-            let note = format!("[VM 登录密码] vm={vm_name} pass={pw}（{}）\n", crate::util::now_string());
-            if let Some(m) = self.state.machine_mut(machine_id) {
-                m.notes.push_str(&note);
-            }
         }
         self.mark_dirty();
     }

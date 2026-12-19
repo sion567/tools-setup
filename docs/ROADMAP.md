@@ -33,36 +33,38 @@
 | ④ 快照/克隆 | kvm-setup.sh v1.11 新增 snapshot(-list/-restore/-delete) / clone；GUI 封装为步骤；删除 VM 可选"先打快照、失败即停"链；克隆对话框含 machine-id 警示 |
 | ⑤ 结果矩阵 | 批量页机器×步骤着色矩阵，失败格点击跳机器日志 |
 | ⑦ 存储展示 | 清单含每 VM 磁盘占用 + 宿主镜像目录 df 行（只读） |
+| KVM 多发行版 | kvm-setup.sh v1.16：宿主机家族按能力判定（apt / dnf·yum），x86_64 与 aarch64 可装；GUI 去掉 `ubuntu_only`，宿主机判定改为「qemu 已装 + libvirt 可用」（详见 [KVM多发行版支持计划.md](KVM多发行版支持计划.md)） |
+| 密钥治理 | 原「近期项 1」。密码/VM 凭据/代理密码进系统钥匙串（Windows 凭据管理器），state.json 只留标记；密钥参数经 stdin 传给脚本（`via_stdin` + `__SECRET__<key>=`），不出现在命令行与远端 `ps`；脚本用 `---RESULT-BEGIN---` 结果块回传凭据，日志面板/任务历史/trace.log 全程脱敏 |
+| 改网络自动回滚 | setup-ip v1.2 / kvm-setup v1.17：变更前挂 N 秒自动还原的定时器（systemd-run，与后端无关），变更本体在独立于会话的子进程里跑；GUI（netguard.rs）用新 SSH 连接确认、连不上重试/等回滚，按结论回放作业收尾。脚本测试含"两份兜底原语逐字一致"的同步用例 |
+| 输出契约推广 | 原「建议 3/4」。新增 kvm-setup `inventory` 子命令（GUI 清单改跑它，`---END---` 缺失即判截断）与 oslist 的 `---OSIDS---` 块；Rust 侧不再维护内联 shell 清单命令 |
+| 时间同步 | setup-time.sh v1.0（chrony，deb/rhel 双家族，装+配+当场验证）；GUI 向导新增步骤（order 12）；探测带 `---TIME---` 段，属性面板/巡检显示「时间: 时区 · 已同步/未同步」 |
+| 台账导出 | 侧栏「台账」菜单：机器清单 + 探测现状导出 CSV（带 BOM，Excel 直开）/Markdown；密码永不导出 |
 | 其他 | 探测/体检驱动的步骤建议跳过；Join 编排（控制面抓 join → 下发 worker）；定时巡检 |
 
 ---
 
 ## 近期规划（下一步就做，都是小刀）
 
-1. **凭证进系统钥匙串**（优先级最高）
-   现状："记住密码"把明文写进 state.json，是当前唯一安全隐患。
-   方案：`keyring` crate 写 Windows Credential Manager（macOS Keychain / libsecret 同理），
-   state.json 只存"是否有凭证"标记。改动小、收益大。
-2. **步骤级自动重试**
+1. **步骤级自动重试**
    StepDef / TOML 注册表加 `retries` + `retry_backoff_secs` 字段，波动类步骤
    （下载云镜像、apt/dnf 换源、curl 体检）失败自动重试 N 次；历史里记为最后一次的结果。
-3. **脚本侧打标推广**
+2. **脚本侧打标推广**
    GUI 已能解析 `[STATUS]`，但脚本还没打。给 setup-deb/rhel（docker/k8s 已装 → skipped、
    mirror 已是目标源 → skipped）、setup-proxy（已有代理配置 → skipped）、kvm-setup
    （install 已装、start 已在运行 → skipped）的关键路径打标。打标完成前，GUI 的退出码兜底已保证行为不变。
-4. **快照浏览器**
+3. **快照浏览器**
    `snapshot-list --name` 输出定界解析进清单行（快照数徽标 + 展开列表），
    行内恢复/删除，替代现在"手敲 tag"的 kvm-snapshot-restore 卡片。
-5. **图形控制台**
+4. **图形控制台**
    串行口只看得到内核输出（需 VM 配 console=ttyS0）；补一个"图形控制台"按钮，
    调起 `virt-viewer qemu+ssh://user@host/system?vm=<name>`（remote-viewer），零新依赖。
-6. **主机指纹 TOFU**（替代 AcceptAll）
+5. **主机指纹 TOFU**（替代 AcceptAll）
    首次连接记录指纹进 state.json；之后指纹变化即弹窗确认
    （"可能重装系统 / IP 被复用 / 中间人"）。known_hosts 的标准模型，
    `ssh/real.rs` Handler 内约百行。附带价值：抓"VM 重建后 IP 复用连错机器"这类内网高频事故。
-7. **配置导出/导入**
+6. **配置导出/导入**
    打包 state.json + history 目录为 zip，换电脑/丢电脑几分钟恢复（管理平面"HA"的实际答案）；
-   导入时密码不随包（配合项 1 的钥匙串）。同期在 README 加一节
+   导出包里本就没有密码（密码在钥匙串里，换电脑需重新输入）。同期在 README 加一节
    **「无 GUI 应急路径」**：SSH + scripts/ CLI 全流程可操作——薄壳设计的天然兜底，
    保证管理员不可用时别人也能接手。
 
@@ -107,8 +109,12 @@
 
 ## 已知边界（记录在案，改动需明确理由）
 
-- **主机指纹 AcceptAll**：由近期项 6（TOFU）解决；在那之前保持内网工具定位。
-- **state.json 明文密码**：由近期项 1（钥匙串）解决。
+- **主机指纹 AcceptAll**：由近期项 5（TOFU）解决；在那之前保持内网工具定位。
+- **密码的残留暴露面**（钥匙串落地后剩下的三处，都有明确理由）：
+  ① 钥匙串不可用的机器上退回明文 state.json（与旧版一致，设置页会提示）；
+  ② 升级前已写进宿主机备注/历史日志归档的明文密码不会自动清理——历史归档按"可回放"设计，不做改写；
+  ③ 体检/换源步骤命令行里的代理 URL 在远端 `ps` 上短暂可见（本机 trace.log 已打码）——
+  要彻底消除需把代理也改成 stdin 传入，等更多脚本采用 `via_stdin` 约定后一并处理。
 - **串行控制台**：PTY 固定 200x50；VM 未配 `console=ttyS0` 时只有 cloud-init 阶段有输出；
   同一时间只支持一个会话。
 - **克隆 machine-id**：virt-clone 不改 guest machine-id，同 NAT 段可能同 IP
@@ -130,4 +136,4 @@
 | clone/snapshot-restore 强制确认或 -y | 破坏性/大 IO 操作，GUI 对话框即确认、CLI 交互再问一次、非交互必须显式 -y，三层口径一致 |
 | SSH + 定界符解析而非 libvirt 原生 API | Windows 无像样 libvirt 客户端库；契约化输出（定界符 + golden 单测 + 解析失败降级）是正确架构而非妥协 |
 | "伪多人"用脱敏清单导出兜底，不做桌面端 RBAC | 几个人各自一份 exe 管同一批机器已覆盖绝大多数诉求；RBAC 是共享审计需求的产物，属于服务端触发条件 |
-| 短板分类处理：两个近期真做（钥匙串/TOFU）、两个中期顺延（缓存/隔离）、两个故意不补（广度/多人） | 六个短板不是六件要补的活；向大产品的方向长 = 在自己弱的轴上竞争、丢掉强的轴 |
+| 短板分类处理：两个近期真做（钥匙串已落地 / TOFU 待做）、两个中期顺延（缓存/隔离）、两个故意不补（广度/多人） | 六个短板不是六件要补的活；向大产品的方向长 = 在自己弱的轴上竞争、丢掉强的轴 |

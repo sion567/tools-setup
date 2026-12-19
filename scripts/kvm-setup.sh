@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # ============================================================
-# kvm-setup.sh —— Ubuntu 宿主机的 KVM 装机与虚拟机管理工具
+# kvm-setup.sh —— Linux 宿主机的 KVM 装机与虚拟机管理工具
 #
-# 把一台新装好的 Ubuntu 机器变成 KVM 宿主机，并负责后续虚拟机的
-# 日常管理。与本内网工具链配套使用:
+# 把一台新装好的 Linux 机器变成 KVM 宿主机，并负责后续虚拟机的
+# 日常管理。与本内网工具链配套使用。
+#
+# 支持范围（v1.16 起）:
+#   宿主机 = apt 系（Ubuntu/Debian 及衍生）或 dnf/yum 系（Fedora/RHEL/Rocky/
+#   Alma/CentOS Stream 及 openEuler、麒麟 V10 等 RHEL 血统衍生版），x86_64 与
+#   aarch64。除 install/uninstall 外的子命令只依赖 virsh，与发行版无关。
+#   openSUSE/SLES(zypper)、Alpine、Arch 不在范围内：install 会明确报错并给出
+#   手动安装指引。aarch64 宿主机上的 create --cloud 尚未在真机验证（缺测试机），
+#   其余路径与 x86_64 相同。
+#
+# 用法:
 #
 #   kvm-setup.sh check                 # 硬件就绪检查（VT-x/AMD-V、嵌套虚拟化）
 #   kvm-setup.sh oslist                # 列出本机能指定的系统代号（create 的 -o 值）
@@ -29,13 +39,17 @@
 #   6. 进 VM 里再跑一遍 setup-ip.sh + setup-proxy.sh
 #
 # 注意:
-#   * bridge 会把宿主机 IP 移到 br0 上，网络会瞬断；netplan 路径用
-#     netplan try（60 秒不确认自动回滚），请备好物理控制台
+#   * bridge/unbridge 会把宿主机 IP 在网卡与网桥之间挪，SSH 会话大概率断掉。
+#     改网络带"确认或回滚"兜底（与 netplan/NetworkManager 后端无关）: 变更前登记一个
+#     N 秒后自动还原的定时器（默认 180 秒），确认了才取消。交互终端默认开启
+#     （回车确认 / Ctrl+C 立即回滚）；会话断了就从新地址另开一条 SSH 执行
+#     `sudo bash kvm-setup.sh net-confirm`。没人确认就自动回滚，不用去捞物理控制台
+#   * 兜底出现以前 netplan 路径靠 netplan try: 它只在本会话活着时才等得到确认，
+#     而会话必断，于是它收到挂断信号就自己回滚（v1.17 起不再使用）
 #   * create --cloud 通过代理环境下载云镜像（先跑 setup-proxy.sh 并重新登录）
 #   * stop 是优雅关机（保留 VM）；destroy 是永久删除 VM+磁盘，两者别混
-#   * SSH 下跑 bridge/unbridge 的已知边界情况: 网络切换瞬间旧会话可能冻住，
-#     残留的 netplan try 进程会持有 /run/netplan/netplan-try.ready 锁、
-#     挡住后续 netplan apply。清理三步:
+#   * 旧版脚本留下的 netplan try 残留仍可能挡住后续 netplan apply: 网络切换瞬间
+#     旧会话冻住时，残留的 netplan try 进程会持有 /run/netplan/netplan-try.ready 锁。清理三步:
 #       pkill -f "netplan try"
 #       rm -f /run/netplan/netplan-try.ready
 #       netplan apply
@@ -44,7 +58,18 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.15"
+VERSION="1.17"
+# v1.17 改网络带"确认或回滚"兜底: bridge/unbridge 变更前登记 N 秒后自动还原的定时器，
+#       与 netplan/NetworkManager 后端无关，新增 net-confirm/net-rollback；
+#       变更本体在独立于会话的子进程里跑，SSH 断了也做得完；nmcli 桥接的备份挪到变更之前
+# v1.17 机器可读输出契约: 新增只读子命令 inventory（GUI 清单刷新改跑它，逻辑可单测），
+#       oslist 末尾追加 ---OSIDS--- 短 ID 块；磁盘占用改为问 libvirt（domblklist），
+#       不再只认默认目录的同名文件
+# v1.16 多发行版: 按包管理器能力判定家族(detect_family)，install/uninstall 支持 deb/rhel；
+#                libvirt 判活兼容模块化 daemon(Fedora)；探测/check/云镜像适配 aarch64；
+#                新增 AlmaLinux/Rocky 云镜像；未知 os-variant 回落 generic；
+#                nmcli 桥接在 DHCP 连接上不再直接失败
+# v1.15 快照/克隆/按 os-variant 选云镜像/osinfo-db 更新
 
 # 调试模式: sudo DEBUG=1 bash kvm-setup.sh <action> ... 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -60,7 +85,8 @@ DEFAULT_OS_VARIANT="ubuntu24.04"
 # 不认识的值用 osinfo-query os 或 virt-install --osinfo list 查询
 # 云镜像默认走国内源(直连可达、速度快)，并按 os-variant 自动选择（见下方 cloud_img_pair）。
 # 国内源分工（2026-12 实测 200）: Ubuntu=清华 TUNA，CentOS/Debian=南大 NJU，
-# Fedora=中科大 USTC（文件名带点版本号，动态解析目录取最新，见 resolve_fedora_cloud）
+# Fedora=中科大 USTC（文件名带点版本号，动态解析目录取最新，见 resolve_fedora_cloud），
+# AlmaLinux=阿里云；Rocky 没有国内镜像（阿里云 rocky/9 为 404），只给官方源
 # （TUNA 没有镜像 centos-cloud/debian-cdimage，且 ubuntu-cloud-images 目录已改版为
 #  <代号>/current/，旧 releases/ 路径已 404——别再写回 releases 结构）
 # 未来版本的自适应: CentOS Stream N 与 Fedora NN 无需改代码；Ubuntu/Debian 的
@@ -70,9 +96,7 @@ DEFAULT_OS_VARIANT="ubuntu24.04"
 # 注意: 装什么系统由镜像决定，os-variant 只影响 libvirt 的虚拟硬件优化
 IMG_BASE_TUNA="https://mirrors.tuna.tsinghua.edu.cn"
 IMG_BASE_NJU="https://mirrors.nju.edu.cn"
-# 默认镜像 = os-variant 缺省值(ubuntu24.04)用的那条；官方回退 = 同版本官方直链
-DEFAULT_CLOUD_IMG="$IMG_BASE_TUNA/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
-CLOUD_IMG_OFFICIAL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+IMG_BASE_ALIYUN="https://mirrors.aliyun.com"
 
 # Fedora 云镜像没有 -latest 稳定文件名（文件名带点版本号，如
 # Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2，每次 compose 都会变），
@@ -88,33 +112,55 @@ resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> "CN_URL OFFICIAL_URL" 或单 
     rel=${rel#fedora}
     rel=${rel%%[!0-9]*}
     [ -n "$rel" ] || return 0
-    local base url cn official
+    local base url cn official rt pat
+    # 云镜像目录和文件名都带架构: x86_64 / aarch64（按宿主机架构选，KVM 不能跨架构）
+    rt=$(guest_arch_tag rpm) || return 0
+    pat="Fedora-Cloud-Base-Generic-[0-9.-]+\\.${rt}\\.qcow2"
     # 三跳: USTC(国内直连) -> 官方 releases(需代理/重定向) -> 官方 archive(EOL 版本)
-    base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/x86_64/images"
+    base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/$rt/images"
     # 国内镜像必须直连：代理常对 mirrors.* 返回 403；--noproxy '*' 只影响这条 curl
     url=$(curl -s --noproxy '*' --max-time 15 "$base/" 2>/dev/null \
-        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
+        | grep -oE "$pat" | sort -uV | tail -1 || true)
     if [ -n "$url" ]; then
         # 同时给官方候选：国内源真不可达时，create/img-url 有回退目标，不会卡在同一个 403 URL
         cn="$base/$url"
-        official="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images/$url"
+        official="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/$rt/images/$url"
         echo "$cn $official"
         return 0
     fi
     # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
-    base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/x86_64/images"
+    base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/$rt/images"
     url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
-        | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
+        | grep -oE "$pat" | sort -uV | tail -1 || true)
     if [ -z "$url" ]; then
         # EOL 版本官方 releases/ 只剩空壳 → 归档库（国内无 fedora-archive 镜像，直连官方）
-        base="https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/$rel/Cloud/x86_64/images"
+        base="https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/$rel/Cloud/$rt/images"
         url=$(curl -s --max-time 20 "$base/" 2>/dev/null \
-            | grep -oE 'Fedora-Cloud-Base-Generic-[0-9.-]+\.x86_64\.qcow2' | sort -uV | tail -1 || true)
+            | grep -oE "$pat" | sort -uV | tail -1 || true)
     fi
     if [ -n "$url" ]; then
         echo "$base/$url"
     fi
     return 0
+}
+
+# 云镜像文件名/目录里的架构标识。Debian/Ubuntu 习惯叫 amd64/arm64，rpm 系
+# （CentOS/Fedora/Alma/Rocky）叫 x86_64/aarch64。$1=deb|rpm。
+# 只内置这两种架构；其他架构（ppc64le/s390x/riscv64/loongarch64）输出空并返回 1，
+# 由调用方提示手填 --cloud URL——绝不拿别的架构的镜像顶包。
+guest_arch_tag() { # $1=deb|rpm
+    case "$(host_arch):$1" in
+        x86_64:deb)  echo amd64 ;;
+        aarch64:deb) echo arm64 ;;
+        x86_64:rpm)  echo x86_64 ;;
+        aarch64:rpm) echo aarch64 ;;
+        *) return 1 ;;
+    esac
+}
+
+warn_no_arch_image() {
+    echo "WARNING: no built-in cloud image for host arch '$(host_arch)' (only x86_64 and aarch64 are mapped)." >&2
+    echo "         Pass --cloud <URL> pointing at an image built for this arch." >&2
 }
 
 # ---------- 版本 -> 代号映射表 ----------
@@ -149,27 +195,30 @@ debian_codename() { # $1=大版本号(12 等)。收录标准: 国内源(NJU)目�
 }
 
 # 默认云镜像选择: 按 os-variant 自动适配，输出 "国内镜像 官方镜像" 两个 URL
+# （没有国内镜像的发行版只输出官方 URL 一条）。镜像按宿主机架构选。
 cloud_img_pair() { # $1=osvar
-    local rel codename v
+    local rel codename v at rt
+    at=$(guest_arch_tag deb) || { warn_no_arch_image; echo ""; return 0; }
+    rt=$(guest_arch_tag rpm) || { warn_no_arch_image; echo ""; return 0; }
     case "$1" in
         ubuntu*)
             v=${1#ubuntu}; v=${v#-}; v=${v%%-*}
             if codename=$(ubuntu_codename "$v"); then
-                echo "$IMG_BASE_TUNA/ubuntu-cloud-images/$codename/current/$codename-server-cloudimg-amd64.img \
-https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img"
+                echo "$IMG_BASE_TUNA/ubuntu-cloud-images/$codename/current/$codename-server-cloudimg-$at.img \
+https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-$at.img"
             else
                 echo "WARNING: no TUNA codename mapped for '$1' (EOL or not-yet-mirrored)." >&2
                 echo "         Trying official cloud-images.ubuntu.com (proxy needed; " >&2
                 echo "         NOTE: official purges <=16.04 too). To use TUNA, add '$v' to ubuntu_codename()." >&2
-                echo "https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img \
-https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-amd64.img"
+                echo "https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-$at.img \
+https://cloud-images.ubuntu.com/releases/$v/release/ubuntu-$v-server-cloudimg-$at.img"
             fi ;;
         centos*)
             rel=$(printf '%s' "$1" | tr -d '-')
             rel=${rel#centos}; rel=${rel#stream}; rel=${rel%%[!0-9]*}
             if [ "$rel" -ge 9 ] 2>/dev/null; then
-                echo "$IMG_BASE_NJU/centos-cloud/centos/${rel}-stream/x86_64/images/CentOS-Stream-GenericCloud-${rel}-latest.x86_64.qcow2 \
-https://cloud.centos.org/centos/${rel}-stream/x86_64/images/CentOS-Stream-GenericCloud-${rel}-latest.x86_64.qcow2"
+                echo "$IMG_BASE_NJU/centos-cloud/centos/${rel}-stream/$rt/images/CentOS-Stream-GenericCloud-${rel}-latest.$rt.qcow2 \
+https://cloud.centos.org/centos/${rel}-stream/$rt/images/CentOS-Stream-GenericCloud-${rel}-latest.$rt.qcow2"
             elif [ "$rel" -eq 7 ] || [ "$rel" -eq 6 ]; then
                 # EOL 且国内镜像站已清理; 官方 cloud.centos.org 还留着 GenericCloud 但服务不稳定(502 频发)
                 echo "WARNING: CentOS $rel is EOL: no China mirror carries it anymore." >&2
@@ -183,12 +232,33 @@ https://cloud.centos.org/centos/${rel}-stream/x86_64/images/CentOS-Stream-Generi
                 echo "         Install via --iso instead (ISOs: vault.centos.org)." >&2
                 echo ""
             fi ;;
+        almalinux*)
+            # 官方与阿里云目录结构相同（2026-12 实测 8/9/10 的 x86_64 与 aarch64 均 200）
+            rel=$(printf '%s' "$1" | tr -d '-')
+            rel=${rel#almalinux}; rel=${rel%%[!0-9]*}
+            if [ -n "$rel" ]; then
+                echo "$IMG_BASE_ALIYUN/almalinux/$rel/cloud/$rt/images/AlmaLinux-$rel-GenericCloud-latest.$rt.qcow2 \
+https://repo.almalinux.org/almalinux/$rel/cloud/$rt/images/AlmaLinux-$rel-GenericCloud-latest.$rt.qcow2"
+            else
+                echo "WARNING: cannot tell the AlmaLinux release from '$1' (use e.g. almalinux9)." >&2
+                echo ""
+            fi ;;
+        rocky*)
+            # 没有国内镜像（阿里云 rocky/9 为 404），只有官方源——内网需要代理
+            rel=$(printf '%s' "$1" | tr -d '-')
+            rel=${rel#rocky}; rel=${rel%%[!0-9]*}
+            if [ -n "$rel" ]; then
+                echo "https://download.rockylinux.org/pub/rocky/$rel/images/$rt/Rocky-$rel-GenericCloud-Base.latest.$rt.qcow2"
+            else
+                echo "WARNING: cannot tell the Rocky Linux release from '$1' (use e.g. rocky9)." >&2
+                echo ""
+            fi ;;
         debian*)
             rel=$(printf '%s' "$1" | tr -d '-')
             rel=${rel#debian}; rel=${rel%%[!0-9]*}
             if codename=$(debian_codename "$rel"); then
-                echo "$IMG_BASE_NJU/debian-cdimage/cloud/$codename/latest/debian-$rel-generic-amd64.qcow2 \
-https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-amd64.qcow2"
+                echo "$IMG_BASE_NJU/debian-cdimage/cloud/$codename/latest/debian-$rel-generic-$at.qcow2 \
+https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-$at.qcow2"
             else
                 echo "WARNING: no codename mapped for '$1' (new Debian release?)." >&2
                 echo "         Add '$rel' to debian_codename() in this script, or pass --cloud URL." >&2
@@ -267,6 +337,12 @@ on_error() {
     echo "[ERROR] kvm-setup.sh v$VERSION aborted (exit code $rc) at line $line" >&2
     echo "        failed command: $cmd" >&2
     [ -d "$BACKUP_DIR" ] && echo "Configs backed up at: $BACKUP_DIR" >&2
+    # 兜底已登记而变更做到一半失败了: 立即回滚，不等定时器——半套桥接比不桥接更糟
+    if type net_guard_pending >/dev/null 2>&1 && net_guard_pending \
+            && [ ! -f "$NET_GUARD_DIR/confirmed" ]; then
+        echo "Rolling back the half-applied network change now..." >&2
+        net_rollback_cmd >&2 || true
+    fi
     echo "        debug: sudo DEBUG=1 bash $0 <action> ...   (full trace)" >&2
     exit "$rc"
 }
@@ -278,6 +354,555 @@ need_root() {
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "'$1' not found - run: kvm-setup.sh install"
+}
+
+# ---------- 宿主机识别：架构 / 包管理家族 / libvirt 判活 ----------
+# 只在"装/卸 KVM 本体"和选云镜像时用到；其余子命令只依赖 virsh。
+# 判定一律看机器上真实存在的命令，不按 os-release 的 ID 查表: 国产衍生版
+# （麒麟/openEuler/UOS…）的 ID 大小写、ID_LIKE 的分隔符写法都不统一，查表每漏
+# 一个就要发版；能力检测天然覆盖所有衍生版。os-release 只用于日志显示和消歧。
+
+OS_RELEASE_FILE="/etc/os-release"
+
+# 宿主机 CPU 架构（x86_64 / aarch64 …）。KVM 只能跑与宿主机同架构的 guest
+host_arch() { uname -m; }
+
+# 发行版显示名（日志用），如 "Ubuntu 24.04.1 LTS (ubuntu)"；读不到时为 "unknown distro"
+distro_label() {
+    local pretty="" id=""
+    if [ -r "$OS_RELEASE_FILE" ]; then
+        # 不 source：os-release 由发行版控制，逐行取值更稳（ID 可能带大写，如 openEuler）
+        pretty=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$OS_RELEASE_FILE" | head -1)
+        id=$(sed -n 's/^ID="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$OS_RELEASE_FILE" | head -1)
+    fi
+    echo "${pretty:-unknown distro}${id:+ ($id)}"
+}
+
+# os-release 的 ID_LIKE + ID（小写、空格分隔；兼容 "rhel fedora" 与 "rhel,fedora" 两种写法）
+os_release_like() {
+    local out=""
+    [ -r "$OS_RELEASE_FILE" ] \
+        && out=$(sed -n -e 's/^ID_LIKE=//p' -e 's/^ID=//p' "$OS_RELEASE_FILE" \
+                | tr -d '"' | tr ',\t' '  ' | tr 'A-Z' 'a-z' | tr -s ' \n' '  ')
+    echo "${out% }"
+}
+
+# 包管理家族: deb | rhel | suse。按机器上实际存在的包管理器判定，
+# 输出家族并返回 0；一个都不认识时输出空、返回 1。
+# 极少见的混装机器可用 KVM_SETUP_FAMILY=deb|rhel 强制（sudo -E 会保留该变量）。
+detect_family() {
+    case "${KVM_SETUP_FAMILY:-}" in
+        '') ;;
+        deb|rhel|suse) echo "$KVM_SETUP_FAMILY"; return 0 ;;
+        *) die "KVM_SETUP_FAMILY must be deb, rhel or suse (got '$KVM_SETUP_FAMILY')" ;;
+    esac
+    local has_apt=0 has_dnf=0 has_yum=0 has_zyp=0
+    command -v apt-get >/dev/null 2>&1 && has_apt=1
+    command -v dnf     >/dev/null 2>&1 && has_dnf=1
+    command -v yum     >/dev/null 2>&1 && has_yum=1
+    command -v zypper  >/dev/null 2>&1 && has_zyp=1
+    if [ "$has_apt" = 1 ]; then
+        # apt 与 dnf/yum 同时存在（有人在 rpm 系上装了 apt 工具）: 看 os-release 的倾向
+        if [ $((has_dnf + has_yum)) -gt 0 ]; then
+            case " $(os_release_like) " in
+                *" rhel "*|*" fedora "*|*" centos "*) echo rhel ;;
+                *) echo deb ;;
+            esac
+            return 0
+        fi
+        echo deb; return 0
+    fi
+    if [ $((has_dnf + has_yum)) -gt 0 ]; then echo rhel; return 0; fi
+    if [ "$has_zyp" = 1 ]; then echo suse; return 0; fi
+    return 1
+}
+
+# install/uninstall 用: 取家族；不支持时给出可执行的手动指引后退出
+require_family() { # $1=动作名（错误信息用）
+    local family
+    family=$(detect_family) || true
+    case "$family" in
+        deb|rhel) echo "$family" ;;
+        suse) die "openSUSE/SLES hosts are not supported by '$1' yet. Install manually:
+    zypper install -t pattern kvm_server kvm_tools
+The other kvm-setup.sh subcommands only need virsh and will work afterwards." ;;
+        *) die "cannot tell the package family of this host ($(distro_label)):
+no apt-get / dnf / yum / zypper in PATH. Install qemu-kvm + libvirt + virt-install
+manually, or force a family: sudo -E KVM_SETUP_FAMILY=deb|rhel bash $0 $1" ;;
+    esac
+}
+
+# 家族对应的包管理命令（rhel 优先 dnf，老系统回落 yum）
+pkg_manager() { # $1=family
+    case $1 in
+        deb)  echo apt-get ;;
+        rhel) if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi ;;
+        suse) echo zypper ;;
+    esac
+}
+
+# KVM 本体的包名: install 与 uninstall 共用同一份清单，按家族 + 宿主机架构选。
+# $1=family(deb|rhel)  $2=是否带图形界面(0|1)  输出空格分隔的包名
+kvm_pkgs() {
+    local pkgs
+    case "$1" in
+        deb)
+            case "$(host_arch)" in
+                aarch64)
+                    # Debian/Ubuntu 把 aarch64 的 qemu 放在 qemu-system-arm 包里；
+                    # qemu-efi-aarch64 是 UEFI 固件，ARM guest 只能 UEFI 启动
+                    pkgs="qemu-system-arm qemu-efi-aarch64 libvirt-daemon-system libvirt-clients virtinst qemu-utils" ;;
+                *)
+                    # 用 qemu-system-x86 而不是 qemu-kvm：新版 Ubuntu(26.04+) 上
+                    # "qemu-kvm" 变成了虚拟包，必须显式选实现；
+                    # qemu-system-x86 在所有版本上都是具体存在的包
+                    pkgs="qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst qemu-utils" ;;
+            esac ;;
+        rhel)
+            # qemu-kvm 是具体包: 只含本架构的 qemu-system-*（RHEL 系不带跨架构的 TCG 模拟）
+            pkgs="qemu-kvm libvirt virt-install" ;;
+        *) die "unsupported package family: $1" ;;
+    esac
+    [ "$2" -eq 1 ] && pkgs="$pkgs virt-manager"
+    echo "$pkgs"
+}
+
+# libvirt 判活: 单体 libvirtd 或模块化 virtqemud.socket 任一 active 即可用。
+# Fedora 35+ / openSUSE Leap 16 默认用模块化 daemon: virtqemud.service 由 socket
+# 按需拉起，平时 inactive 是正常的，不能拿它判"libvirtd 没运行"。
+libvirt_state() {
+    local s
+    s=$(systemctl is-active libvirtd 2>/dev/null || true)
+    [ "$s" = "active" ] && { echo active; return 0; }
+    s=$(systemctl is-active virtqemud.socket 2>/dev/null || true)
+    [ "$s" = "active" ] && { echo active; return 0; }
+    echo "${s:-inactive}"
+}
+
+# 启用 libvirt，但"启用哪一套"跟随发行版的默认选择，不替发行版做决定:
+#   * 单体 libvirtd（Ubuntu/Debian、RHEL/Rocky/Alma 8/9）: 包装完就是 enabled
+#   * 模块化 virtqemud/virtnetworkd…（Fedora 35+、Leap 16）: 包的安装脚本已把各
+#     .socket 设为 enabled；两套同时启用会在同一个 socket 路径上冲突
+# 所以只看"装完后谁被设成了 enabled"；都没启用时，有 virtqemud.socket 单元就走
+# 模块化，否则兜底启用单体。
+enable_libvirt() {
+    local monolithic=1
+    if [ "$(systemctl is-enabled libvirtd 2>/dev/null || true)" != "enabled" ] \
+       && [ -n "$(systemctl list-unit-files virtqemud.socket --no-legend 2>/dev/null || true)" ]; then
+        monolithic=0
+    fi
+    if [ "$monolithic" -eq 1 ]; then
+        systemctl enable --now libvirtd
+        return 0
+    fi
+    local u
+    for u in virtqemud virtnetworkd virtstoraged virtsecretd virtnodedevd virtnwfilterd; do
+        systemctl enable --now "$u.socket" 2>/dev/null || true
+    done
+    echo "[info] libvirt runs as modular daemons here (virtqemud.socket etc., started on demand)"
+}
+
+# 本机 osinfo-db 是否认识这个 os-variant。稳定版发行版的 osinfo-db 普遍偏旧
+# （RHEL/Rocky 8/9 的库里没有 ubuntu24.04），virt-install 4.x 遇到不认识的值会
+# 直接报错退出。认识返回 0；不认识返回 1；拿不到清单（没装 osinfo 且 virt-install
+# 太旧）返回 2，调用方此时不要改动 os-variant。
+osvar_known() { # $1=osvar
+    local list=""
+    if command -v osinfo-query >/dev/null 2>&1; then
+        list=$(osinfo-query os --fields short-id 2>/dev/null || true)
+    fi
+    if [ -z "$list" ]; then
+        list=$(virt-install --osinfo list 2>/dev/null || true)
+        [ -n "$list" ] || list=$(virt-install --os-variant list 2>/dev/null || true)
+    fi
+    [ -n "$list" ] || return 2
+    # 三种输出统一取首字段: osinfo-query 表格 "  ubuntu24.04 |"、--osinfo list 的
+    # "ubuntu24.04"、旧 --os-variant list 的 "ubuntu20.04 : Ubuntu 20.04 LTS"。
+    # 不用 grep -q: 它一命中就退出，上游 awk 可能吃 SIGPIPE 被 pipefail 判成失败
+    printf '%s\n' "$list" | awk '{print $1}' | grep -x -- "$1" >/dev/null
+}
+
+# ---------- GUI ↔ 脚本约定：密钥走 stdin，结果走结果块 ----------
+# 其他脚本需要传密码或回传机器可读的结果时可以照用这两条约定。
+
+# 1) 密钥经 stdin 传入，不放在命令行上——命令行在远端 ps 和 GUI 的诊断日志里都可见。
+#    每个密钥占一行 "__SECRET__<key>=<值>"。只认带前缀的行，其余行读出来就丢：
+#    sudo -S 的密码也在 stdin 上，sudo 凭据还在缓存期时它不会读走那一行，
+#    "读第一行当密码"会把 sudo 密码误当成密钥。
+STDIN_SECRET_PREFIX="__SECRET__"
+# 2) 给机器读的结果放在 ---RESULT-BEGIN--- / ---RESULT-END--- 之间（KEY=VALUE 行），
+#    GUI 解析后整块不进日志面板与任务历史。密码这类值只走这里。
+RESULT_BEGIN="---RESULT-BEGIN---"
+RESULT_END="---RESULT-END---"
+# 3) 给机器读的"小节"用 ---名字--- 标记切段，内容不敏感、可以进日志（密码只走结果块）。
+#    解析方在 setup-gui/src/ui/kvm.rs，标记改动需两边同步:
+#      ---VMINV---    每台 VM 一行 名称|状态|IP|MAC|磁盘占用（inventory）
+#      ---STORAGE---  宿主镜像目录的 df 行（inventory）
+#      ---BRIDGES---  每行一个宿主机网桥名（inventory）
+#      ---OSIDS---    每行一个常用 os-variant 短 ID（oslist）
+#      ---END---      收尾标记: 缺了它说明输出被截断（SSH 半路断开等），解析方应丢弃整份
+INV_BEGIN="---VMINV---"
+STORAGE_BEGIN="---STORAGE---"
+BRIDGES_BEGIN="---BRIDGES---"
+OSIDS_BEGIN="---OSIDS---"
+SECTIONS_END="---END---"
+# 网桥从 sysfs 直读（/sys/class/net/<名>/bridge 存在即网桥），不依赖 virsh；
+# 测试里会把它指到临时目录
+SYSFS_NET="${SYSFS_NET:-/sys/class/net}"
+
+# 从 stdin 取一个密钥: $1=key，密钥写到 stdout。
+# 交互终端下提示输入；否则逐行找 "__SECRET__<key>=" 行，
+# 遇到 EOF 或 30 秒没有新输入仍未找到则返回 1（不会无限等）。
+secret_from_stdin() { # $1=key
+    local key=$1 line secret=""
+    if [[ -t 0 ]]; then
+        read -r -s -p "$key: " secret
+        echo >&2
+        printf '%s\n' "$secret"
+        return 0
+    fi
+    while IFS= read -r -t 30 line; do
+        case "$line" in
+            "${STDIN_SECRET_PREFIX}${key}="*)
+                printf '%s\n' "${line#"${STDIN_SECRET_PREFIX}${key}="}"
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 输出机器可读的结果块: 各参数为 KEY=VALUE（值里不能有换行）
+emit_result() {
+    echo "$RESULT_BEGIN"
+    printf '%s\n' "$@"
+    echo "$RESULT_END"
+}
+
+# ---------- 改网络的"确认或回滚"兜底（dead man's switch） ----------
+# bridge / unbridge 会把宿主机 IP 在网卡与网桥之间挪，当前 SSH 会话大概率断掉。
+# 这一套兜底与网络后端无关:
+#   1) 变更前 net_guard_arm: 把一份自包含的还原脚本写到 /run（tmpfs，重启即清），
+#      登记 N 秒后执行它的 systemd 临时定时器——不依赖会话，SSH 断了照样跑
+#   2) 变更全部落地后 net_guard_finish: 这之后才接受确认（做到一半时的"确认"
+#      等于把半成品配置留下），然后原地等
+#   3) 确认来自哪里都行: 交互终端按回车，或另一条 SSH 连接执行
+#      `kvm-setup.sh net-confirm`（GUI 会话断了就走这条）
+#   4) 到点没人确认 -> 还原脚本把变更前的配置原样写回并重载 -> 自动回滚
+# 同一块代码在 setup-ip.sh 里也有一份（脚本按单文件分发，不引共享库），改动请两边同步。
+# 以前 netplan 路径靠 netplan try: 它只在本会话活着时才等得到确认，而会话必断，
+# 于是它收到挂断信号就自己回滚——且 nmcli 路径完全没有回滚。
+NET_GUARD_UNIT="linux-setup-net-rollback"
+NET_GUARD_DIR="/run/linux-setup-net-rollback"
+# 兜底开关: 1=开 0=关 -1=未指定（交互终端默认开，见 net_guard_resolve_default）
+NET_GUARD=-1
+NET_GUARD_SECS=180
+# 变更本体在子进程里跑（见 net_guard_apply）: 这些函数与变量要原样带过去
+# （bridge/unbridge 的变更函数参数全部显式传入，所以只需要备份目录）
+NET_GUARD_EXPORT_FNS=""
+NET_GUARD_EXPORT_VARS="BACKUP_DIR"
+
+# 兜底是否开着。只认 1: 未指定时 NET_GUARD 是 -1，(( NET_GUARD )) 会把它当成真
+net_guard_on() { [ "$NET_GUARD" -eq 1 ]; }
+
+# 登记一次延时回滚: $1=秒数，stdin=还原脚本正文（bash 片段；自包含，不能引用本脚本的
+# 函数与变量）。还原脚本的输出追加到 $NET_GUARD_DIR/last.log，跑完留 done 标记。
+# 返回 1 只有一种情况: 还原脚本没写成——此时调用方必须中止变更，不能裸奔
+net_guard_schedule() {
+    local secs=$1
+    mkdir -p "$NET_GUARD_DIR" 2>/dev/null || true
+    chmod 700 "$NET_GUARD_DIR" 2>/dev/null || true
+    rm -f "$NET_GUARD_DIR/confirmed" "$NET_GUARD_DIR/done" "$NET_GUARD_DIR/pid" \
+        "$NET_GUARD_DIR/mode" "$NET_GUARD_DIR/last.log"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "# written by $(basename "$0") v$VERSION at $(date '+%F %T')"
+        echo "# An unconfirmed network change is being reverted."
+        echo "set -u"
+        echo "exec >>'$NET_GUARD_DIR/last.log' 2>&1"
+        echo "echo \"== \$(date '+%F %T') rolling back an unconfirmed network change\""
+        cat
+        echo "touch '$NET_GUARD_DIR/done'"
+        echo "echo \"== rollback finished\""
+    } > "$NET_GUARD_DIR/restore.sh" || return 1
+    chmod 700 "$NET_GUARD_DIR/restore.sh" 2>/dev/null || true
+    echo scheduled > "$NET_GUARD_DIR/state" || true
+    # 上一次的单元若还挂着，先清掉，否则 systemd-run 会报 "unit already exists"
+    systemctl stop "$NET_GUARD_UNIT.timer" "$NET_GUARD_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NET_GUARD_UNIT.service" >/dev/null 2>&1 || true
+    if systemd-run --unit="$NET_GUARD_UNIT" --on-active="$secs" \
+            bash "$NET_GUARD_DIR/restore.sh" >/dev/null 2>&1; then
+        echo systemd > "$NET_GUARD_DIR/mode"
+    else
+        # 没有 systemd（容器等）: 退到脱离会话的后台进程。不如定时器可靠（随系统关机消失），
+        # 但对"SSH 会话断了没人确认"这个主要场景足够了
+        setsid bash -c "sleep $secs; exec bash '$NET_GUARD_DIR/restore.sh'" \
+            </dev/null >/dev/null 2>&1 &
+        echo $! > "$NET_GUARD_DIR/pid"
+        echo pid > "$NET_GUARD_DIR/mode"
+        sleep 1
+        net_guard_pending || return 1
+    fi
+    echo "[info] rollback armed: unless confirmed within ${secs}s the previous network config is restored"
+}
+
+# 是否还有待执行的回滚: 0=有 1=没有
+net_guard_pending() {
+    local mode=""
+    [ -f "$NET_GUARD_DIR/mode" ] && mode=$(cat "$NET_GUARD_DIR/mode" 2>/dev/null)
+    case "$mode" in
+        systemd) [ "$(systemctl is-active "$NET_GUARD_UNIT.timer" 2>/dev/null || true)" = active ] ;;
+        pid)
+            [ -f "$NET_GUARD_DIR/pid" ] || return 1
+            kill -0 "$(cat "$NET_GUARD_DIR/pid")" 2>/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+
+# 取消待执行的回滚
+net_guard_cancel() {
+    local mode=""
+    [ -f "$NET_GUARD_DIR/mode" ] && mode=$(cat "$NET_GUARD_DIR/mode" 2>/dev/null)
+    case "$mode" in
+        systemd) systemctl stop "$NET_GUARD_UNIT.timer" >/dev/null 2>&1 || true ;;
+        pid) [ -f "$NET_GUARD_DIR/pid" ] && kill "$(cat "$NET_GUARD_DIR/pid")" 2>/dev/null || true ;;
+    esac
+    rm -f "$NET_GUARD_DIR/pid" "$NET_GUARD_DIR/mode"
+}
+
+# 登记回滚并打一行标记给 GUI: 看到 ---NET-GUARD--- 就知道有一次待确认的网络变更，
+# target = 变更之后用来连这台机器的地址（$1），iface = 被改的网卡（$2，仅显示）。
+# stdin=还原脚本正文。兜底开着却登记不上时直接 die: 要了安全网就不能裸奔
+net_guard_arm() { # $1=target 地址 $2=网卡
+    local target=$1 iface=$2
+    printf '%s\n' "$(cat)" | net_guard_schedule "$NET_GUARD_SECS" \
+        || die "cannot arm the automatic rollback ($NET_GUARD_DIR not writable?) - nothing was changed"
+    echo "---NET-GUARD--- target=$target iface=$iface seconds=$NET_GUARD_SECS"
+}
+
+# 变更已全部落地: 此后才接受确认
+net_guard_applied() { echo applied > "$NET_GUARD_DIR/state" 2>/dev/null || true; }
+
+# 把"变更本体"放进不受会话影响的子进程里执行（$1=函数名，其余参数原样传给它）。
+# 桥接把 IP 从网卡挪到网桥的那一刻 SSH 会话就废了，sshd 随后挂断终端，挂断信号会打断
+# 还在跑的变更命令和脚本本身: 变更做到一半被打断，或者做完了却来不及记下"已落地"——
+# 后者会让兜底把一次成功的变更回滚掉（netplan try 的病根就在这）。所以变更本体由一个
+# 独立于会话的子进程跑: 成功它自己记下"已落地"，无论如何都留下退出码。
+# 父进程等它结束，原样返回它的退出码。
+net_guard_apply() {
+    local fn=$1; shift
+    local f="$NET_GUARD_DIR/apply.sh" rc="$NET_GUARD_DIR/apply.rc" log="$NET_GUARD_DIR/apply.log" waited=0
+    rm -f "$rc" "$log"
+    {
+        echo '#!/usr/bin/env bash'
+        echo 'set -Eeuo pipefail'
+        echo "trap 'x=\$?; [ \"\$x\" -eq 0 ] && echo applied > \"$NET_GUARD_DIR/state\"; echo \"\$x\" > \"$rc\"' EXIT"
+        # shellcheck disable=SC2086  -- 名单按词拆开
+        declare -f $NET_GUARD_EXPORT_FNS "$fn" 2>/dev/null
+        declare -p $NET_GUARD_EXPORT_VARS 2>/dev/null
+        printf '%q ' "$fn" "$@"
+        echo
+    } > "$f" || die "cannot write $f - nothing was changed"
+    systemctl stop "$NET_GUARD_UNIT-apply.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NET_GUARD_UNIT-apply.service" >/dev/null 2>&1 || true
+    # 优先 systemd 临时服务（完全独立于会话）；没有 systemd 时用脱离会话的后台进程
+    if ! systemd-run --unit="$NET_GUARD_UNIT-apply" bash "$f" >"$log" 2>&1; then
+        setsid bash "$f" </dev/null >>"$log" 2>&1 &
+    fi
+    while [ ! -s "$rc" ]; do
+        sleep 1
+        waited=$((waited + 1))
+        [ "$waited" -lt 900 ] || die "the network change did not finish within 15 minutes (log: $log)"
+    done
+    cat "$log" 2>/dev/null || true
+    return "$(cat "$rc")"
+}
+
+# 确认保留新配置: 取消回滚。给 GUI/另一条 SSH 会话用（`kvm-setup.sh net-confirm`）。
+# 第一行 guard=... 给机器读: confirmed / not-ready / rolled-back / none
+net_confirm_cmd() {
+    need_root "$@"
+    local state=""
+    [ -f "$NET_GUARD_DIR/state" ] && state=$(cat "$NET_GUARD_DIR/state" 2>/dev/null)
+    if [ -f "$NET_GUARD_DIR/done" ]; then
+        echo "guard=rolled-back"
+        echo "[ERROR] too late: the change was already rolled back (log: $NET_GUARD_DIR/last.log)" >&2
+        return 1
+    fi
+    if ! net_guard_pending; then
+        echo "guard=none"
+        echo "[ok] no rollback is pending on this host"
+        return 0
+    fi
+    if [ "$state" != applied ]; then
+        echo "guard=not-ready"
+        echo "[info] the change is still being applied (state: ${state:-unknown}) - try again shortly"
+        return 3
+    fi
+    net_guard_cancel
+    touch "$NET_GUARD_DIR/confirmed"
+    echo "guard=confirmed"
+    echo "[ok] network change confirmed - rollback cancelled"
+}
+
+# 立即回滚，不等定时器: 变更明确失败了、而会话还在的时候用
+net_rollback_cmd() {
+    need_root "$@"
+    if [ -f "$NET_GUARD_DIR/done" ]; then
+        echo "guard=rolled-back"
+        return 0
+    fi
+    if [ ! -f "$NET_GUARD_DIR/restore.sh" ]; then
+        echo "guard=none"
+        echo "[warn] no rollback is armed on this host"
+        return 0
+    fi
+    net_guard_cancel
+    echo "[info] rolling back the unconfirmed network change now"
+    bash "$NET_GUARD_DIR/restore.sh" || true
+    echo "guard=rolled-back"
+    cat "$NET_GUARD_DIR/last.log" 2>/dev/null || true
+}
+
+# Ctrl+C = 立即回滚（兜底等待期间的 INT 处理）
+_net_guard_int() {
+    trap - INT
+    echo "" >&2
+    echo "Rolling back now..." >&2
+    net_rollback_cmd >&2 || true
+    exit 130
+}
+
+# 变更落地后原地等待确认。交互终端: 回车确认，Ctrl+C 立即回滚；也可以来自
+# 另一条连接的 net-confirm。返回 0=已确认，1=已回滚或到点没人确认
+net_guard_wait() { # $1=最多等几秒
+    local secs=$1 waited=0 key
+    trap '_net_guard_int' INT
+    if [[ -t 0 ]]; then
+        echo ">>> Press ENTER to keep the new config (Ctrl+C rolls back now)."
+    fi
+    while [ "$waited" -lt "$secs" ]; do
+        [ -f "$NET_GUARD_DIR/confirmed" ] && { trap - INT; echo "[ok] confirmed"; return 0; }
+        if [ -f "$NET_GUARD_DIR/done" ] || ! net_guard_pending; then
+            trap - INT
+            return 1
+        fi
+        if [[ -t 0 ]]; then
+            if IFS= read -r -t 1 -n 1 key 2>/dev/null; then
+                # 只认回车；其他按键忽略（key 非空即忽略）
+                if [ -z "$key" ]; then
+                    net_guard_cancel
+                    touch "$NET_GUARD_DIR/confirmed"
+                    trap - INT
+                    echo "[ok] confirmed"
+                    return 0
+                fi
+            fi
+        else
+            sleep 1
+        fi
+        waited=$((waited + 1))
+        if [ $((waited % 15)) -eq 0 ] && [ "$waited" -lt "$secs" ]; then
+            echo "[info] waiting for confirmation: $((secs - waited))s left before automatic rollback"
+        fi
+    done
+    trap - INT
+    return 1
+}
+
+# 没显式指定 --rollback/--no-rollback 时: 交互终端开着（有人在，确认得了），非交互关着
+net_guard_resolve_default() {
+    if [ "$NET_GUARD" -lt 0 ]; then
+        if [[ -t 0 ]]; then NET_GUARD=1; else NET_GUARD=0; fi
+    fi
+    if [ "$NET_GUARD" -eq 1 ] && [ "$NET_GUARD_SECS" -lt 10 ]; then
+        die "--rollback: give at least 10 seconds (got $NET_GUARD_SECS)"
+    fi
+}
+
+# 变更全部落地后的收尾: 此后才接受确认，然后原地等确认；回滚了就以失败退出。
+# $1=这次变更的名字（错误信息用）
+net_guard_finish() {
+    net_guard_applied
+    if net_guard_wait "$NET_GUARD_SECS"; then
+        echo "[ok] network change confirmed - rollback cancelled"
+        return 0
+    fi
+    echo "[STATUS] failed"
+    die "not confirmed within ${NET_GUARD_SECS}s: '$1' was rolled back to the previous config (log: $NET_GUARD_DIR/last.log)"
+}
+
+# 字节数 -> 人类可读（20G / 1.2G / 348M），口径同 ls -lh: 1024 进制，满 10 不带小数
+human_size() { # $1=字节数
+    awk -v b="$1" 'BEGIN {
+        n = split("B K M G T P", u, " ")
+        i = 1
+        while (b >= 1024 && i < n) { b /= 1024; i++ }
+        if (i == 1 || b >= 10) printf "%.0f%s", b, u[i]
+        else printf "%.1f%s", b, u[i]
+    }'
+}
+
+# 宿主机上的网桥名，一行一个（sysfs 直读；目录读不到时输出空）。总是返回 0
+host_bridges() {
+    local d
+    [ -d "$SYSFS_NET" ] || return 0
+    for d in "$SYSFS_NET"/*; do
+        [ -d "$d/bridge" ] && echo "${d##*/}"
+    done
+    return 0
+}
+
+# 一台 VM 的磁盘占用（人类可读）。问 libvirt 这台 VM 的盘在哪（domblklist），
+# 累加 file 类型的硬盘——不含 cdrom（cloud-init 的种子盘是 cdrom，不算占用）；
+# libvirt 答不上来时退回默认目录的同名文件（本脚本 create 出来的盘都在那）；
+# 一个都找不到则输出空（调用方显示 N/A）。总是返回 0
+vm_disk_usage() { # $1=VM 名
+    local paths p total=0 sz
+    paths=$(virsh domblklist "$1" --details 2>/dev/null \
+        | awk '$1 == "file" && $2 == "disk" && $4 != "-" {print $4}' || true)
+    [ -n "$paths" ] || paths="$VM_DIR/$1.qcow2"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        sz=$(stat -c %s -- "$p" 2>/dev/null || true)
+        case "$sz" in ''|*[!0-9]*) continue ;; esac
+        total=$((total + sz))
+    done <<< "$paths"
+    [ "$total" -gt 0 ] || return 0
+    human_size "$total"
+}
+
+# ---------- inventory：机器可读的虚拟机清单 ----------
+# GUI「刷新清单」与外部脚本用；人读请用 list。
+# 契约见文件前部对 ---VMINV--- 等标记的说明。只读、不改任何东西。
+# 任何一项取不到都降级成空值，不让整份清单失败——"没有 VM"和"清单命令失败"
+# 对 GUI 是两回事: 前者可以覆盖缓存，后者不能。所以 virsh 出错时也以 0 退出，
+# 只在标记之前打一行 warn（解析方不看标记之前的内容）。
+do_inventory() {
+    need_root "$@"
+    local names="" rc=0 vm state mac ip disk
+    if ! command -v virsh >/dev/null 2>&1; then
+        echo "[warn] virsh not found - no KVM stack on this host (kvm-setup.sh install)" >&2
+    else
+        names=$(virsh list --all --name 2>/dev/null) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            echo "[warn] 'virsh list' failed (exit $rc, libvirt: $(libvirt_state)) - list left empty" >&2
+            names=""
+        fi
+    fi
+    echo "$INV_BEGIN"
+    while IFS= read -r vm; do
+        [ -n "$vm" ] || continue
+        state=$(virsh domstate "$vm" 2>/dev/null || echo unknown)
+        # domifaddr 每行: 名称  MAC  协议  地址/掩码；取第一条 ipv4 行的 MAC 与地址
+        read -r mac ip <<< "$(virsh domifaddr "$vm" 2>/dev/null | awk '/ipv4/ {print $2, $4; exit}' || true)"
+        disk=$(vm_disk_usage "$vm")
+        printf '%s|%s|%s|%s|%s\n' "$vm" "$state" "$ip" "$mac" "${disk:-N/A}"
+    done <<< "$names"
+    echo "$STORAGE_BEGIN"
+    df -h "$VM_DIR" 2>/dev/null | tail -1 || true
+    echo "$BRIDGES_BEGIN"
+    host_bridges
+    echo "$SECTIONS_END"
 }
 
 # IPv4 <-> 32 位整数互转（natrange 的网段计算用；bash 64 位整型足够）
@@ -304,14 +929,24 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   img-url [-o XX] [--cloud URL]   preview/verify the default cloud image URL
   install [--gui]      install qemu + libvirt stack (+virt-manager GUI)
   bridge -i <nic>      bridge host NIC -> br0 (VMs join the LAN)
+      options: [-b br0] [--rollback [SECS] | --no-rollback]
+               network changes arm an automatic rollback unless confirmed in time;
+               interactive terminals get it by default
   natrange <CIDR>      rewrite the default NAT network range, e.g. 192.168.100.0/24
                        options: [--dhcp-start IP] [--dhcp-end IP] [-y]
                        (must NOT overlap the host LAN - use bridge for that)
   unbridge [-b br0]    undo the bridge (NIC back to direct IP)
+      options: [--rollback [SECS] | --no-rollback]  (same as bridge)
+  net-confirm          keep the unconfirmed network change: cancels the rollback.
+                       Run it from any session (e.g. a new SSH connection after the
+                       IP moved) within the rollback window.
+  net-rollback         restore the previous network config right now
   create -n vm1 --cloud [URL] | --iso FILE
       options: [-m MB] [-c CPU] [-s GB] [-u user] [-p pass]
                [-o os-variant] [--bridge br0 | --nat] [--autostart]
   list                 list all VMs
+  inventory            machine-readable VM inventory (name|state|ip|mac|disk per line,
+                       plus storage and bridge sections; read-only)
   start <name>         power on a VM
   stop <name> [-f]     graceful shutdown (-f = force power off)
   console <name>       attach serial console (exit with Ctrl+])
@@ -326,6 +961,11 @@ Usage: sudo bash kvm-setup.sh <action> [options]
 
 Typical flow: setup-ip.sh -> setup-proxy.sh -> install -> [bridge] -> create
   (bridge is OPTIONAL: skip it and VMs run behind NAT, host-only access)
+
+Hosts: apt family (Ubuntu/Debian and derivatives) or dnf/yum family (Fedora/RHEL/Rocky/
+  Alma/CentOS Stream and RHEL-blooded derivatives such as openEuler or Kylin V10),
+  on x86_64 or aarch64. Only install/uninstall depend on the distro; every other
+  action just needs virsh. openSUSE (zypper) is not supported by install/uninstall.
 
   help create          detailed explanation of every "create" option
 
@@ -361,6 +1001,14 @@ Optional:
   -p <pass>        login password (recommended: always set it explicitly
                    and record it; if omitted, a random 16-char password is
                    generated and printed once after creation)
+  --pass-stdin     read the password from stdin instead of -p, so it never
+                   shows up in the command line (`ps` sees command lines).
+                   Interactive terminal: you are prompted. Non-interactive:
+                   the first line of the form "__SECRET__vmpass=<password>"
+                   is used and every other line is ignored (the GUI sends it
+                   after the sudo password line).
+                   The password is reported in a ---RESULT-BEGIN--- block;
+                   on a terminal an extra "login pass :" line is printed.
   -o <variant>     os-variant: NOT which OS gets installed (the image
                    decides that); it only tunes virtual hardware for the
                    guest. Valid values: "oslist"; a near match is fine.
@@ -381,15 +1029,26 @@ EOF
 
 # ---------- check：硬件就绪检查 ----------
 do_check() {
-    local ok=1 n virt
+    local ok=1 n virt family
     echo "== 1. CPU virtualization extensions"
-    n=$(grep -Ec 'vmx|svm' /proc/cpuinfo || true)
-    if [ "$n" -gt 0 ]; then
-        echo "   [ok] VT-x/AMD-V present"
-    else
-        echo "   [FAIL] no vmx/svm flags - enable virtualization in BIOS or use another machine"
-        ok=0
-    fi
+    case "$(host_arch)" in
+        x86_64)
+            n=$(grep -Ec 'vmx|svm' /proc/cpuinfo || true)
+            if [ "$n" -gt 0 ]; then
+                echo "   [ok] VT-x/AMD-V present"
+            else
+                echo "   [FAIL] no vmx/svm flags - enable virtualization in BIOS or use another machine"
+                ok=0
+            fi ;;
+        *)
+            # ARM 等架构的 cpuinfo 没有 vmx/svm 这类标志位，虚拟化能力只能看内核是否暴露了 /dev/kvm
+            if [ -e /dev/kvm ]; then
+                echo "   [ok] /dev/kvm present ($(host_arch))"
+            else
+                echo "   [FAIL] /dev/kvm missing on $(host_arch): no KVM (virtualization disabled in firmware/kernel?)"
+                ok=0
+            fi ;;
+    esac
     virt=$(systemd-detect-virt 2>/dev/null || true)
     # systemd-detect-virt 在物理机上会打印 "none" 并退出码 1；
     # 归一化处理，避免误入嵌套虚拟化分支
@@ -405,12 +1064,11 @@ do_check() {
     fi
 
     echo "== 2. Distro & resources"
-    if [ -r /etc/os-release ]; then
-        . /etc/os-release
-        echo "   $PRETTY_NAME"
-        if [ "${ID:-}" != "ubuntu" ]; then
-            echo "   [warn] written for Ubuntu; other distros need their own packages"
-        fi
+    echo "   $(distro_label) · $(host_arch)"
+    if family=$(detect_family); then
+        echo "   [ok] package family: $family"
+    else
+        echo "   [warn] no apt-get/dnf/yum/zypper found - 'install' will not work here (install qemu-kvm + libvirt manually)"
     fi
     # 中文 locale 下 free 的表头是"内存："，强制 C locale 保证 awk 能匹配
     echo "   mem : $(LC_ALL=C free -h | awk '/^Mem:/{print $2" total, "$7" available"}')"
@@ -424,7 +1082,11 @@ do_check() {
     else
         echo "   [info] kvm module not loaded yet (normal before install)"
     fi
-    command -v virsh >/dev/null 2>&1 && echo "   [ok] libvirt installed" || echo "   [info] libvirt not installed (run: kvm-setup.sh install)"
+    if command -v virsh >/dev/null 2>&1; then
+        echo "   [ok] libvirt installed (service: $(libvirt_state))"
+    else
+        echo "   [info] libvirt not installed (run: kvm-setup.sh install)"
+    fi
 
     echo ""
     if [ "$ok" -eq 1 ]; then
@@ -488,39 +1150,59 @@ do_img_url() {
 }
 
 # ---------- oslist：列出本机可用的 os-variant（create 的 -o 值） ----------
-# 来源是宿主机的 osinfo-db；列不出来的系统照样能装，用最接近的代号即可
+# 来源是宿主机的 osinfo-db；列不出来的系统照样能装，用最接近的代号即可。
+# 人读列表之外，末尾追加一个 ---OSIDS--- 块（每行一个短 ID）给 GUI 读:
+# 创建虚拟机的 os-variant 下拉候选来自这里，GUI 不必再去猜三种工具的输出格式
+OSLIST_FILTER='ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd'
+
+# 把筛选后的清单行变成给机器读的短 ID 块: 每行取第一个字段（表格取 | 之前）
+emit_osids() { # $1=筛选后的清单行（可空）
+    echo "$OSIDS_BEGIN"
+    printf '%s\n' "$1" | awk 'NF {sub(/:$/, "", $1); print $1}'
+    echo "$SECTIONS_END"
+}
+
 do_oslist() {
     need_cmd virt-install
     echo "== OS variants (-o) known to this host, common families =="
     echo "   (full power: any OS can be installed; the id only tunes virtual hardware)"
     echo ""
 
+    local rows="" matched rich=0
     if command -v osinfo-query >/dev/null 2>&1; then
         # osinfo-tools 提供: 带名称和版本号的详细信息
-        osinfo-query os --fields short-id,name,version 2>/dev/null \
-            | grep -iE 'ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd' \
-            || echo "   (none matched; update the data: sudo apt install osinfo-db)"
+        rich=1
+        rows=$(osinfo-query os --fields short-id,name,version 2>/dev/null || true)
+    else
+        # 只装了 virt-install 时的兜底: --osinfo list(4.x) / --os-variant list(2.x)
+        rows=$(virt-install --osinfo list 2>/dev/null || true)
+        [ -n "$rows" ] || rows=$(virt-install --os-variant list 2>/dev/null || true)
+    fi
+    # 常用系统筛选: 人读列表与末尾的短 ID 块用同一份正则、同一批行，两边不会各列各的
+    matched=$(printf '%s\n' "$rows" | grep -iE "$OSLIST_FILTER" || true)
+    if [ "$rich" = 1 ]; then
+        if [ -n "$matched" ]; then
+            printf '%s\n' "$matched"
+        else
+            echo "   (none matched; update osinfo-db with your package manager, or run: kvm-setup.sh osdb-update)"
+        fi
         echo ""
         echo "Full list: osinfo-query os"
     else
-        # 只装了 virt-install 时的兜底: --osinfo list(4.x) / --os-variant list(2.x)
-        local out
-        out=$(virt-install --osinfo list 2>/dev/null) || true
-        if [ -z "$out" ]; then
-            out=$(virt-install --os-variant list 2>/dev/null) || true
-        fi
-        if [ -z "$out" ]; then
-            echo "   (virt-install could not list variants; try: sudo apt install osinfo-tools)"
+        if [ -z "$rows" ]; then
+            echo "   (virt-install could not list variants; install osinfo-tools with your package manager)"
+        elif [ -n "$matched" ]; then
+            printf '%s\n' "$matched"
         else
-            echo "$out" | grep -iE 'ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd' \
-                || echo "   (none matched in: $out)"
+            echo "   (none matched in: $rows)"
         fi
         echo ""
-        echo "Richer list: sudo apt install osinfo-tools && osinfo-query os"
+        echo "Richer list: install osinfo-tools with your package manager, then: osinfo-query os"
     fi
 
     echo ""
     echo "Example: sudo bash $0 create -n vm1 --cloud -o ubuntu24.04 -p 'YourPass123'"
+    emit_osids "$matched"
 }
 
 # ---------- osdb-update：更新宿主机的 osinfo-db（oslist 的数据源） ----------
@@ -666,20 +1348,14 @@ do_install() {
         shift
     done
 
-    . /etc/os-release
-    [ "${ID:-}" = "ubuntu" ] || die "Ubuntu hosts only (detected ${ID:-unknown})"
+    local family pkgs pm
+    family=$(require_family install)
+    pkgs=$(kvm_pkgs "$family" "$gui")
+    pm=$(pkg_manager "$family")
+    echo "Installing on $(distro_label) ($family): $pkgs"
+    "$pm" install -y $pkgs
 
-    # 用 qemu-system-x86 而不是 qemu-kvm：新版 Ubuntu(26.04+) 上
-    # "qemu-kvm" 变成了虚拟包，必须显式选实现；
-    # qemu-system-x86 在所有版本上都是具体存在的包
-    local pkgs="qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst qemu-utils"
-    if [ "$gui" -eq 1 ]; then
-        pkgs="$pkgs virt-manager"
-    fi
-    echo "Installing: $pkgs"
-    apt-get install -y $pkgs
-
-    systemctl enable --now libvirtd
+    enable_libvirt
     virsh net-autostart default >/dev/null 2>&1 || true
     virsh net-start default >/dev/null 2>&1 || true
 
@@ -697,7 +1373,9 @@ do_install() {
 }
 
 # ---------- bridge：桥接 ----------
-# 把宿主机 IP 从 <网卡> 移到网桥 <br> 上，VM 通过网桥进入内网
+# 把宿主机 IP 从 <网卡> 移到网桥 <br> 上，VM 通过网桥进入内网。
+# --rollback [秒] / --no-rollback: 改网络的"确认或回滚"兜底（见文件前部 NET_GUARD 一段）；
+# 交互终端默认开启
 do_bridge() {
     need_root "$@"
     local iface="" br="br0"
@@ -705,9 +1383,15 @@ do_bridge() {
         case $1 in
             -i) iface=$2; shift 2 ;;
             -b) br=$2; shift 2 ;;
-            *) die "bridge: unknown option $1 (usage: bridge -i <nic> [-b br0])" ;;
+            --rollback)
+                NET_GUARD=1
+                # 可带秒数: --rollback 300。后面跟的必须是纯数字才当秒数
+                if [[ "${2:-}" =~ ^[0-9]+$ ]]; then NET_GUARD_SECS=$2; shift 2; else shift; fi ;;
+            --no-rollback) NET_GUARD=0; shift ;;
+            *) die "bridge: unknown option $1 (usage: bridge -i <nic> [-b br0] [--rollback [SECS]|--no-rollback])" ;;
         esac
     done
+    net_guard_resolve_default
     [ -n "$iface" ] || die "bridge: missing -i <nic> (see: ip -br link)"
     ip link show "$iface" >/dev/null 2>&1 || die "interface $iface does not exist"
     if ip link show "$br" >/dev/null 2>&1; then
@@ -732,7 +1416,10 @@ do_bridge() {
     elif command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
         _bridge_nmcli "$iface" "$br"
     else
-        die "No supported network backend found (NetworkManager or netplan)"
+        die "no supported network backend for $iface: this script bridges via netplan (Ubuntu) or
+NetworkManager (RHEL/Fedora/Rocky/Alma…), but neither manages $iface here.
+If the host uses ifupdown (Debian server default) or wicked (openSUSE Leap 15), install and
+enable NetworkManager first, or create the bridge by hand: ip link add br0 type bridge"
     fi
 
     echo ""
@@ -740,7 +1427,7 @@ do_bridge() {
 }
 
 _bridge_nmcli() {
-    local iface=$1 br=$2 old addr gw dns
+    local iface=$1 br=$2 old addr gw dns method
     # 各管线兜底 || true: nmcli 异常退出时不能静默中止，必须给出明确 die 提示
     old=$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null \
         | awk -F: -v d="$iface" '$2==d{print $1; exit}' || true)
@@ -748,26 +1435,84 @@ _bridge_nmcli() {
     addr=$(nmcli -g ipv4.addresses con show "$old" 2>/dev/null | head -n1 || true)
     gw=$(nmcli -g ipv4.gateway con show "$old" 2>/dev/null | head -n1 || true)
     dns=$(nmcli -g ipv4.dns con show "$old" 2>/dev/null | head -n1 || true)
-    [ -n "$addr" ] || die "could not read IP address of $iface via nmcli"
+    method=$(nmcli -g ipv4.method con show "$old" 2>/dev/null | head -n1 || true)
+    if [ -z "$addr" ]; then
+        case "$method" in
+            auto|dhcp)
+                # Fedora/Rocky/Alma 装完默认就是 DHCP 连接，没有可平移的静态地址。
+                # 让网桥沿用 DHCP（网桥默认沿用端口网卡的 MAC，通常拿回同一个 IP）；
+                # 想要固定 IP 应先跑 setup-ip.sh 再来桥接
+                echo "WARNING: $iface uses DHCP (ipv4.method=auto). The bridge will keep using DHCP;"
+                echo "         the host IP may change after the switch. For a fixed IP run setup-ip.sh first."
+                addr="dhcp" ;;
+            *) die "could not read IP address of $iface via nmcli (ipv4.method='$method')" ;;
+        esac
+    fi
 
     echo "WARNING: moving $iface ($addr) onto bridge $br - brief network drop possible."
-    echo "         Make sure you have console access if you are connected via SSH."
+    if net_guard_on; then
+        echo "         A rollback is armed: confirm within ${NET_GUARD_SECS}s or the old config is restored."
+    else
+        echo "         Make sure you have console access if you are connected via SSH."
+    fi
     local reply
     [[ -t 0 ]] || die "Non-interactive; pass -y? (not supported for bridge, use a console)"
     read -r -p "Proceed? [y/N]: " reply
     case $reply in y|Y) ;; *) die "Cancelled" ;; esac
 
+    # 备份在变更之前做（v1.17 以前是改完才拷，备份到的是新配置，想回滚时根本用不上）
+    cp -a /etc/NetworkManager/system-connections "$BACKUP_DIR/" 2>/dev/null || true
+    echo "     backup: $BACKUP_DIR"
+
+    if net_guard_on; then
+        # 还原 = 逆向上面的每一步。按连接操作而不碰配置文件: NM 的配置可能是 keyfile 也可能是 ifcfg
+        local old_uuid target
+        old_uuid=$(nmcli -g connection.uuid con show "$old" 2>/dev/null | head -n1 || true)
+        [ -n "$old_uuid" ] || die "could not read the UUID of connection '$old' via nmcli - refusing to bridge without a rollback"
+        target=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2; exit}' || true)
+        _bridge_nmcli_restore_body "$iface" "$br" "$old_uuid" | net_guard_arm "${target%%/*}" "$iface"
+        net_guard_apply _bridge_nmcli_apply "$iface" "$br" "$old" "$addr" "$gw" "$dns"
+        net_guard_finish "bridge $br"
+    else
+        _bridge_nmcli_apply "$iface" "$br" "$old" "$addr" "$gw" "$dns"
+    fi
+
+    if [ "$addr" = "dhcp" ]; then
+        echo "[ok] bridge $br is up (DHCP); $iface is now a bridge port"
+    else
+        echo "[ok] bridge $br owns $addr (gw $gw); $iface is now a bridge port"
+    fi
+}
+
+# nmcli 桥接的还原脚本: 逆向 _bridge_nmcli_apply 的每一步。
+# $1=iface $2=br $3=原连接的 uuid
+_bridge_nmcli_restore_body() {
+    cat <<EOF
+nmcli connection down "$2" 2>/dev/null
+nmcli connection delete "$2" 2>/dev/null || echo "WARN: could not delete bridge connection $2"
+nmcli connection delete "$2-port-$1" 2>/dev/null || echo "WARN: could not delete port connection $2-port-$1"
+nmcli connection modify uuid "$3" connection.autoconnect yes || echo "WARN: could not restore autoconnect of the original connection"
+nmcli connection up uuid "$3" ifname "$1" || echo "WARN: could not re-activate the original connection"
+EOF
+}
+
+# nmcli 桥接的变更本体。参数全部显式传入: 它在独立于会话的子进程里跑（net_guard_apply），
+# 拿不到调用方的局部变量
+_bridge_nmcli_apply() { # $1=iface $2=br $3=原连接名 $4=addr|dhcp $5=gw $6=dns
+    local iface=$1 br=$2 old=$3 addr=$4 gw=$5 dns=$6
     # 新建网桥连接并把原网卡 IP/网关/DNS 平移上去，原网卡降级为网桥端口
-    nmcli con add type bridge con-name "$br" ifname "$br" \
-        ipv4.method manual ipv4.addresses "$addr" ipv4.gateway "$gw" \
-        ipv4.dns "$dns" connection.autoconnect yes
+    if [ "$addr" = "dhcp" ]; then
+        nmcli con add type bridge con-name "$br" ifname "$br" \
+            ipv4.method auto ipv4.dns "$dns" connection.autoconnect yes
+    else
+        nmcli con add type bridge con-name "$br" ifname "$br" \
+            ipv4.method manual ipv4.addresses "$addr" ipv4.gateway "$gw" \
+            ipv4.dns "$dns" connection.autoconnect yes
+    fi
     nmcli con add type bridge-slave con-name "$br-port-$iface" ifname "$iface" master "$br"
     nmcli con down "$old" || true
     nmcli con mod "$old" connection.autoconnect no
     nmcli con up "$br"
-    echo "[ok] bridge $br owns $addr (gw $gw); $iface is now a bridge port"
-    echo "     backup: $BACKUP_DIR"
-    cp -a /etc/NetworkManager/system-connections "$BACKUP_DIR/" 2>/dev/null || true
 }
 
 _bridge_netplan() {
@@ -803,12 +1548,46 @@ _bridge_netplan() {
     echo "Current $iface state: addr=$addr gw=$gw dns=[$dns_list]"
 
     echo "WARNING: moving $iface ($addr) onto bridge $br - network will blip."
-    echo "         netplan try will be used: auto-reverts in 60s unless confirmed."
+    if net_guard_on; then
+        echo "         A rollback is armed: confirm within ${NET_GUARD_SECS}s or the old config is restored."
+    else
+        echo "         No rollback is armed (--no-rollback): make sure you have console access."
+    fi
     if [[ -t 0 ]]; then
         read -r -p "Proceed? [y/N]: " reply
         case $reply in y|Y) ;; *) die "Cancelled" ;; esac
     fi
 
+    if net_guard_on; then
+        _bridge_netplan_restore_body | net_guard_arm "${addr%%/*}" "$iface"
+        net_guard_apply _bridge_netplan_apply "$iface" "$br" "$addr" "$gw" "$dns_list"
+        net_guard_finish "bridge $br"
+    else
+        _bridge_netplan_apply "$iface" "$br" "$addr" "$gw" "$dns_list"
+    fi
+
+    # 校验真实状态再报成功: apply 没把网桥拉起来时（配置被拒、网卡名不对）配置文件还在，
+    # 必须报错重跑而不是假装成功
+    # （不能引用未定义变量：本脚本 set -u，未定义变量会触发 ERR trap 误报失败）
+    if ! ip link show "$br" >/dev/null 2>&1; then
+        die "bridge $br is NOT active - the netplan config did not bring it up (check: netplan generate; ip -br link)"
+    fi
+    echo "[ok] bridge $br owns $addr (gw $gw); $iface is now a bridge port"
+}
+
+# netplan 桥接的还原脚本: 把 mv 进备份目录的原 netplan 文件放回去再 apply
+_bridge_netplan_restore_body() {
+    cat <<EOF
+rm -f /etc/netplan/*.yaml
+cp -a "$BACKUP_DIR"/*.yaml /etc/netplan/ 2>/dev/null || echo "WARN: no netplan backup in $BACKUP_DIR"
+netplan apply || echo "WARN: netplan apply failed during rollback"
+EOF
+}
+
+# netplan 桥接的变更本体。参数全部显式传入: 它在独立于会话的子进程里跑（net_guard_apply），
+# 拿不到调用方的局部变量
+_bridge_netplan_apply() { # $1=iface $2=br $3=addr $4=gw $5=dns
+    local iface=$1 br=$2 addr=$3 gw=$4 dns_list=$5 f
     # 旧 netplan 文件全部移入备份，网桥配置文件成为唯一来源
     for f in /etc/netplan/*.yaml; do
         if [ -e "$f" ]; then mv "$f" "$BACKUP_DIR/"; fi
@@ -838,31 +1617,27 @@ EOF
     echo "Backed up old netplan files -> $BACKUP_DIR"
 
     netplan generate   # 只做语法校验
-    if [[ -t 0 ]]; then
-        netplan try --timeout 60
-    else
-        netplan apply
-    fi
-
-    # 校验真实状态再报成功：try 超时回滚时 br0 不会存在，
-    # 此时配置文件也被回滚，必须重跑而不是假装成功
-    # （不能引用未定义变量：本脚本 set -u，未定义变量会触发 ERR trap 误报失败）
-    if ! ip link show "$br" >/dev/null 2>&1; then
-        die "netplan try reverted (no confirmation in time): bridge $br is NOT active."
-    fi
-    echo "[ok] bridge $br owns $addr (gw $gw); $iface is now a bridge port"
+    # 不再用 netplan try（见文件前部 NET_GUARD 一段的说明）: 回滚统一由兜底负责
+    netplan apply
 }
 
 # ---------- unbridge：撤销桥接 ----------
+# --rollback [秒] / --no-rollback: 改网络的"确认或回滚"兜底；交互终端默认开启
 do_unbridge() {
     need_root "$@"
     local br="br0"
     while [ $# -gt 0 ]; do
         case $1 in
             -b) br=$2; shift 2 ;;
-            *) die "unbridge: unknown option $1 (usage: unbridge [-b br0])" ;;
+            --rollback)
+                NET_GUARD=1
+                # 可带秒数: --rollback 300。后面跟的必须是纯数字才当秒数
+                if [[ "${2:-}" =~ ^[0-9]+$ ]]; then NET_GUARD_SECS=$2; shift 2; else shift; fi ;;
+            --no-rollback) NET_GUARD=0; shift ;;
+            *) die "unbridge: unknown option $1 (usage: unbridge [-b br0] [--rollback [SECS]|--no-rollback])" ;;
         esac
     done
+    net_guard_resolve_default
     mkdir -p "$BACKUP_DIR"
 
     local vms
@@ -888,10 +1663,32 @@ do_unbridge() {
         [ -n "$old_con" ] || die "no ethernet connection for $iface found - configure it manually"
 
         echo "Moving IP back from $br onto $iface - brief network drop possible."
-        nmcli con del "$br"
-        nmcli con del "$port_con"
-        nmcli con mod "$old_con" connection.autoconnect yes
-        nmcli con up "$old_con" ifname "$iface" || true
+        if net_guard_on; then
+            echo "         A rollback is armed: confirm within ${NET_GUARD_SECS}s or the old config is restored."
+            # 还原: 把马上要删掉的网桥与端口连接按原样建回来、原连接退回网桥端口。
+            # 所以先把网桥的 IPv4 设置读出来（静态与 DHCP 两种建法都要能还原）
+            local br_uuid old_uuid br_method br_addr br_gw br_dns target ipv4opt
+            br_uuid=$(nmcli -g connection.uuid con show "$br" 2>/dev/null | head -n1 || true)
+            old_uuid=$(nmcli -g connection.uuid con show "$old_con" 2>/dev/null | head -n1 || true)
+            [ -n "$br_uuid" ] && [ -n "$old_uuid" ] \
+                || die "could not read the connection UUIDs via nmcli - refusing to unbridge without a rollback"
+            br_method=$(nmcli -g ipv4.method    con show "$br" 2>/dev/null | head -n1 || true)
+            br_addr=$(nmcli -g ipv4.addresses   con show "$br" 2>/dev/null | head -n1 || true)
+            br_gw=$(nmcli -g ipv4.gateway       con show "$br" 2>/dev/null | head -n1 || true)
+            br_dns=$(nmcli -g ipv4.dns          con show "$br" 2>/dev/null | head -n1 || true)
+            if [ "$br_method" = auto ]; then
+                ipv4opt="ipv4.method auto ipv4.dns \"$br_dns\""
+            else
+                ipv4opt="ipv4.method manual ipv4.addresses \"$br_addr\" ipv4.gateway \"$br_gw\" ipv4.dns \"$br_dns\""
+            fi
+            target=$(ip -4 addr show "$br" 2>/dev/null | awk '/inet /{print $2; exit}' || true)
+            _unbridge_nmcli_restore_body "$br" "$port_con" "$iface" "$old_uuid" "$ipv4opt" \
+                | net_guard_arm "${target%%/*}" "$iface"
+            net_guard_apply _unbridge_nmcli_apply "$br" "$port_con" "$old_con" "$iface"
+            net_guard_finish "unbridge $br"
+        else
+            _unbridge_nmcli_apply "$br" "$port_con" "$old_con" "$iface"
+        fi
         echo "[ok] bridge removed, $iface back online"
 
     # netplan 路径：从 99-kvm-bridge.yaml 反解析出 IP，还原成静态配置
@@ -903,9 +1700,57 @@ do_unbridge() {
         dns_list=$(awk '/nameservers:/{f=1;next} f && /addresses:/{sub(/^.*addresses:[[:space:]]*\[? ?/,""); sub(/\]?[[:space:]]*$/,""); print; exit}' "$src")
         [ -n "$iface" ] && [ -n "$addr" ] || die "cannot parse $src; restore manually from $BACKUP_DIR"
 
-        echo "Moving IP $addr back from $br onto $iface (netplan try will guard it)."
-        mv "$src" "$BACKUP_DIR/"
-        cat > /etc/netplan/99-static-ip.yaml <<EOF
+        echo "Moving IP $addr back from $br onto $iface."
+        if net_guard_on; then
+            echo "         A rollback is armed: confirm within ${NET_GUARD_SECS}s or the old config is restored."
+            _unbridge_netplan_restore_body | net_guard_arm "${addr%%/*}" "$iface"
+            net_guard_apply _unbridge_netplan_apply "$src" "$iface" "$addr" "$gw" "$dns_list"
+            net_guard_finish "unbridge $br"
+        else
+            _unbridge_netplan_apply "$src" "$iface" "$addr" "$gw" "$dns_list"
+        fi
+        echo "[ok] bridge removed, $iface owns $addr again"
+    else
+        die "no bridge found (nmcli connection '$br' or /etc/netplan/99-kvm-bridge.yaml)"
+    fi
+}
+
+# nmcli 撤销桥接的变更本体（参数显式传入，见 _bridge_nmcli_apply 的说明）
+_unbridge_nmcli_apply() { # $1=br $2=port_con $3=old_con $4=iface
+    local br=$1 port_con=$2 old_con=$3 iface=$4
+    nmcli con del "$br"
+    nmcli con del "$port_con"
+    nmcli con mod "$old_con" connection.autoconnect yes
+    nmcli con up "$old_con" ifname "$iface" || true
+}
+
+# nmcli 撤销桥接的还原脚本: 把被删掉的网桥与端口连接按原样建回来、原连接退回网桥端口。
+# $1=br $2=port_con $3=iface $4=原连接 uuid $5=网桥的 ipv4 选项（调用方按静态/DHCP 拼好）
+_unbridge_nmcli_restore_body() {
+    cat <<EOF
+nmcli connection add type bridge con-name "$1" ifname "$1" \\
+    $5 connection.autoconnect yes || echo "WARN: could not re-create bridge connection $1"
+nmcli connection add type bridge-slave con-name "$2" ifname "$3" master "$1" \\
+    || echo "WARN: could not re-create port connection $2"
+nmcli connection modify uuid "$4" connection.autoconnect no
+nmcli connection up "$1" || echo "WARN: could not bring bridge $1 back up"
+EOF
+}
+
+# netplan 撤销桥接的还原脚本: 放回桥接配置、删掉这次写的静态配置
+_unbridge_netplan_restore_body() {
+    cat <<EOF
+rm -f /etc/netplan/99-static-ip.yaml
+cp -a "$BACKUP_DIR/99-kvm-bridge.yaml" /etc/netplan/ 2>/dev/null || echo "WARN: no bridge config in $BACKUP_DIR"
+netplan apply || echo "WARN: netplan apply failed during rollback"
+EOF
+}
+
+# netplan 撤销桥接的变更本体（参数显式传入，见 _bridge_nmcli_apply 的说明）
+_unbridge_netplan_apply() { # $1=src $2=iface $3=addr $4=gw $5=dns
+    local src=$1 iface=$2 addr=$3 gw=$4 dns_list=$5
+    mv "$src" "$BACKUP_DIR/"
+    cat > /etc/netplan/99-static-ip.yaml <<EOF
 network:
   version: 2
   ethernets:
@@ -921,17 +1766,10 @@ network:
       nameservers:
         addresses: [ $dns_list ]
 EOF
-        chmod 600 /etc/netplan/99-static-ip.yaml
-        netplan generate
-        if [[ -t 0 ]]; then
-            netplan try --timeout 60
-        else
-            netplan apply
-        fi
-        echo "[ok] bridge removed, $iface owns $addr again"
-    else
-        die "no bridge found (nmcli connection '$br' or /etc/netplan/99-kvm-bridge.yaml)"
-    fi
+    chmod 600 /etc/netplan/99-static-ip.yaml
+    netplan generate
+    # 不再用 netplan try（见文件前部 NET_GUARD 一段的说明）: 回滚统一由兜底负责
+    netplan apply
 }
 
 # ---------- natrange：重写 default NAT 网段 ----------
@@ -1047,7 +1885,7 @@ do_natrange() {
 # ---------- uninstall：卸载 KVM 本体 ----------
 do_uninstall() {
     need_root "$@"
-    local assume=0 purge_disks=0
+    local assume=0 purge_disks=0 family pkgs pm
     while [ $# -gt 0 ]; do
         case $1 in
             -y) assume=1 ;;
@@ -1057,7 +1895,11 @@ do_uninstall() {
         shift
     done
 
-    echo "About to REMOVE the KVM stack: qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst qemu-utils"
+    # 包清单与 install 共用（kvm_pkgs），按宿主机的包管理家族卸载
+    family=$(require_family uninstall)
+    pkgs=$(kvm_pkgs "$family" 0)
+    pm=$(pkg_manager "$family")
+    echo "About to REMOVE the KVM stack: $pkgs"
     local vms
     vms=$(virsh list --all --name 2>/dev/null | grep -c . || true)
     if [ "$vms" -gt 0 ]; then
@@ -1076,8 +1918,10 @@ do_uninstall() {
     fi
 
     systemctl stop libvirtd 2>/dev/null || true
-    apt-get purge -y qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst qemu-utils
-    apt-get autoremove -y
+    case "$family" in
+        deb)  "$pm" purge -y $pkgs; "$pm" autoremove -y ;;
+        rhel) "$pm" remove -y $pkgs ;;
+    esac
 
     if [ "$purge_disks" -eq 1 ]; then
         echo "Deleting ALL VM disk images under $VM_DIR ..."
@@ -1096,6 +1940,7 @@ do_create() {
     local name="" mem=2048 vcpu=2 disk=20 iso="" cloud="" cloud_url="" cloud_user=0
     local cloud_official="" cloud_from_cache=0
     local netmode="" br="br0" vmuser="${SUDO_USER:-ubuntu}" vmpass="" osvar="$DEFAULT_OS_VARIANT" autostart=0
+    local pass_stdin=0
 
     while [ $# -gt 0 ]; do
         case $1 in
@@ -1105,6 +1950,7 @@ do_create() {
             -s) disk=$2; shift 2 ;;
             -u) vmuser=$2; shift 2 ;;
             -p) vmpass=$2; shift 2 ;;
+            --pass-stdin) pass_stdin=1; shift ;;
             -o) osvar=$2; shift 2 ;;
             --iso) iso=$2; shift 2 ;;
             # --cloud 后跟可选的镜像 URL; 若下一个 token 是任何 - 开头的选项
@@ -1117,6 +1963,11 @@ do_create() {
         esac
     done
     [ -n "$name" ] || die "create: missing -n <name>"
+    # --pass-stdin: 密码从 stdin 来（见 secret_from_stdin），不出现在命令行上
+    if [ "$pass_stdin" = 1 ]; then
+        vmpass=$(secret_from_stdin vmpass) \
+            || die "create: --pass-stdin given, but no '${STDIN_SECRET_PREFIX}vmpass=' line arrived on stdin"
+    fi
     if [ "$netmode" = "" ]; then
         # 未指定网络时: 有 br0 就桥接，没有就 NAT
         if ip link show "$br" >/dev/null 2>&1; then netmode=bridge; else netmode=nat; fi
@@ -1175,13 +2026,30 @@ do_create() {
         fi
     fi
 
+    # 稳定版发行版的 osinfo-db 偏旧（RHEL/Rocky 8/9 的库里没有 ubuntu24.04），virt-install
+    # 4.x 遇到不认识的 os-variant 直接报错。os-variant 只调优虚拟硬件、不决定装什么系统，
+    # 所以回落 generic 比整次创建失败强；查不到清单时不动（rc=2）
+    local osvar_rc=0
+    osvar_known "$osvar" || osvar_rc=$?
+    if [ "$osvar_rc" -eq 1 ]; then
+        echo "WARNING: os-variant '$osvar' is unknown to this host's osinfo-db (it is probably old)."
+        echo "         Falling back to 'generic' (it only tunes virtual hardware; the OS comes from the image)."
+        echo "         To teach this host the real value: kvm-setup.sh osdb-update"
+        osvar="generic"
+    fi
+    # ARM 没有 BIOS，guest 只能 UEFI 启动（固件包由 install 装好: qemu-efi-aarch64 / AAVMF）
+    local bootopt=""
+    if [ "$(host_arch)" = "aarch64" ]; then
+        bootopt="--boot uefi"
+    fi
+
     if [ -n "$iso" ]; then
         [ -f "$iso" ] || die "ISO not found: $iso"
         echo "Creating $name (mem=${mem}MB cpu=$vcpu disk=${disk}G $netmode) from ISO"
         virt-install --name "$name" --memory "$mem" --vcpus "$vcpu" \
             --disk path="$diskimg",size="$disk",format=qcow2 \
             --cdrom "$iso" \
-            $netopt \
+            $netopt $bootopt \
             --os-variant "$osvar" \
             --noautoconsole
         echo "[ok] VM created. Finish the interactive OS install with:"
@@ -1233,7 +2101,7 @@ EOF
         virt-install --name "$name" --memory "$mem" --vcpus "$vcpu" \
             --disk path="$diskimg",format=qcow2 \
             --import --cloud-init user-data="$ud" \
-            $netopt \
+            $netopt $bootopt \
             --os-variant "$osvar" \
             --noautoconsole
         rm -f "$ud"
@@ -1241,7 +2109,12 @@ EOF
         echo ""
         echo "[ok] VM $name created and booting (cloud-init takes 1-2 min)"
         echo "     login user : $vmuser"
-        echo "     login pass : $vmpass"
+        # 密码只走结果块（GUI 解析后不落日志）；输出是终端时再打一行给人看。
+        # 管道/重定向时（含 GUI）日志里不会出现明文密码
+        emit_result "vm_name=$name" "vm_user=$vmuser" "vm_pass=$vmpass"
+        if [[ -t 1 ]]; then
+            echo "     login pass : $vmpass"
+        fi
         echo "     find its IP: sudo virsh domifaddr $name   (then: ssh $vmuser@<ip>)"
         echo "     inside it, run the toolkit again: setup-ip.sh + setup-proxy.sh"
     fi
@@ -1476,8 +2349,12 @@ main() {
         natrange) do_natrange "$@" ;;
         create)   do_create "$@" ;;
         unbridge) do_unbridge "$@" ;;
+        # 兜底的确认/回滚入口（另一条 SSH 会话或 GUI 调用）: 退出码原样传出，不走 ERR 处理
+        net-confirm)  net_confirm_cmd "$@" || exit $? ;;
+        net-rollback) net_rollback_cmd "$@" || exit $? ;;
         uninstall) do_uninstall "$@" ;;
         list)     do_list "$@" ;;
+        inventory) do_inventory "$@" ;;
         console)  do_console "$@" ;;
         start)    do_start "$@" ;;
         stop)     do_stop "$@" ;;
@@ -1498,4 +2375,8 @@ main() {
     esac
 }
 
-main "$@"
+# 直接执行才跑 main；被 source（scripts/__tests__/ 的脚本测试）时只加载函数。
+# 注意脚本顶部的 set -Eeuo pipefail 与 ERR trap 在 source 时同样生效，测试侧自行接手。
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

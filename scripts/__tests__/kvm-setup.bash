@@ -1,0 +1,791 @@
+#!/usr/bin/env bash
+# kvm-setup.sh 的单元测试：纯逻辑 + 命令拼装，全部走桩，不碰系统、不联网。
+# 运行: bash scripts/__tests__/run.sh kvm
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+load_script kvm-setup.sh
+
+# 宿主机架构来自 uname -m: 全局放一个桩，各测试用 FAKE_ARCH 控制（默认 x86_64）
+stub uname <<'EOF'
+#!/usr/bin/env bash
+echo "${FAKE_ARCH:-x86_64}"
+EOF
+
+# 写一份假的 os-release 给被测函数读
+osr() { # 各参数=文件的一行
+    printf '%s\n' "$@" > "$TMP_DIR/os-release"
+    OS_RELEASE_FILE="$TMP_DIR/os-release"
+}
+
+# inventory 相关的桩: 镜像目录指到临时目录（退回默认目录找磁盘的分支会用到）
+VM_DIR="$TMP_DIR/images"
+# need_root 看 id -u
+stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+# 假的 virsh: 两台 VM（vm1 运行中、vm2 已关机），行为由环境变量开关控制
+stub virsh <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "list --all")
+    [ -z "${VIRSH_LIST_FAIL:-}" ] || exit 1
+    printf '%s\n' vm1 vm2 ;;
+  "domstate vm1")    echo running ;;
+  "domstate vm2")    echo "shut off" ;;
+  "domifaddr vm1")   printf ' Name    MAC address        Protocol   Address\n vm1     52:54:00:aa:bb:01   ipv4       192.168.122.10/24\n' ;;
+  "domifaddr vm2")   echo " (none)" ;;
+  "domblklist vm1")
+    [ -z "${VIRSH_NO_BLKLIST:-}" ] || exit 1
+    printf ' Type    Device   Target   Source\n ---------------------------------------------\n file    disk     vda      /pool/vm1.qcow2\n file    disk     vdb      /pool/vm1-data.qcow2\n file    cdrom    sda      /pool/vm1-cloud-init.iso\n block   disk     vdc      -\n' ;;
+  "domblklist vm2")  exit 1 ;;
+  "domblklist vm3")  exit 1 ;;
+  *) echo "virsh stub: unexpected $*" >&2; exit 2 ;;
+esac
+EOF
+# 假的 stat: 只认 "-c %s -- <路径>"，大小查 STAT_SIZES（"路径=字节" 以空格分隔）
+stub stat <<'EOF'
+#!/usr/bin/env bash
+p="${!#}"
+for s in ${STAT_SIZES:-}; do
+    [ "${s%%=*}" = "$p" ] && { echo "${s##*=}"; exit 0; }
+done
+exit 1
+EOF
+stub df <<'EOF'
+#!/usr/bin/env bash
+echo "Filesystem      Size  Used Avail Use% Mounted on"
+echo "/dev/sda1       100G   40G   60G  40% /"
+EOF
+
+# ---------- 家族判定 ----------
+
+# 仅靠机器上存在的包管理器判家族
+t_detect_family_by_tools() {
+    local f
+    FAKE_ONLY=1
+    for f in "apt-get deb" "dnf rhel" "yum rhel" "zypper suse"; do
+        FAKE_CMDS=${f%% *}
+        run_fn detect_family
+        assert_eq "${f##* }" "$OUT" "only ${f%% *} -> ${f##* }"
+        assert_eq 0 "$RC" "only ${f%% *}: exit code"
+    done
+    FAKE_CMDS=""
+    run_fn detect_family
+    assert_eq "" "$OUT" "no package manager: empty output"
+    assert_eq 1 "$RC" "no package manager: exit code"
+    FAKE_ONLY=""
+}
+
+# apt 与 dnf 并存时按 os-release 的倾向消歧；两种分隔符写法、大写 ID 都要认
+t_detect_family_disambiguates_by_os_release() {
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get dnf"
+    osr 'ID="rocky"' 'ID_LIKE="rhel fedora centos"'
+    run_fn detect_family
+    assert_eq rhel "$OUT" "apt+dnf on a RHEL-blooded distro -> rhel"
+
+    osr 'ID="Kylin"' 'ID_LIKE="rhel,fedora,centos"'
+    run_fn detect_family
+    assert_eq rhel "$OUT" "comma-separated ID_LIKE and upper-case ID -> rhel"
+
+    osr 'ID="uos"' 'ID_LIKE="debian"'
+    run_fn detect_family
+    assert_eq deb "$OUT" "apt+dnf on a debian-blooded distro -> deb"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+t_detect_family_env_override() {
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get"
+    KVM_SETUP_FAMILY=rhel
+    run_fn detect_family
+    assert_eq rhel "$OUT" "KVM_SETUP_FAMILY forces the family"
+    KVM_SETUP_FAMILY=rhelos
+    run_fn detect_family
+    assert_eq 1 "$RC" "invalid KVM_SETUP_FAMILY is rejected"
+    assert_contains "must be deb, rhel or suse" "$ERR" "invalid override explains itself"
+    unset KVM_SETUP_FAMILY
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# 不支持的家族不是默默失败，而是给出可以照着做的手动指引
+t_require_family_gives_guidance_when_unsupported() {
+    FAKE_ONLY=1
+    osr 'ID="opensuse-leap"' 'PRETTY_NAME="openSUSE Leap 15.5"'
+    FAKE_CMDS="zypper"
+    run_fn require_family install
+    assert_eq 1 "$RC" "suse: install refuses"
+    assert_contains "zypper install" "$ERR" "suse: tells how to install by hand"
+
+    FAKE_CMDS=""
+    run_fn require_family uninstall
+    assert_eq 1 "$RC" "unknown family: uninstall refuses"
+    assert_contains "openSUSE Leap 15.5" "$ERR" "unknown family: names the distro"
+    assert_contains "KVM_SETUP_FAMILY" "$ERR" "unknown family: mentions the override"
+
+    FAKE_CMDS="apt-get"
+    run_fn require_family install
+    assert_eq deb "$OUT" "deb: passes through"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# 显示名逐行解析，不 source os-release（发行版控制的内容不该进当前 shell）
+t_distro_label_reads_os_release_without_sourcing() {
+    osr 'NAME="Ubuntu"' 'VERSION="24.04.1 LTS (Noble Numbat)"' 'ID="ubuntu"' \
+        'VERSION_ID="24.04"' 'PRETTY_NAME="Ubuntu 24.04.1 LTS"'
+    run_fn distro_label
+    assert_eq "Ubuntu 24.04.1 LTS (ubuntu)" "$OUT" "ubuntu"
+
+    osr 'NAME="Kylin Linux Advanced Server"' 'ID=kylin' 'PRETTY_NAME="Kylin Linux Advanced Server V10 (Sword)"'
+    run_fn distro_label
+    assert_eq "Kylin Linux Advanced Server V10 (Sword) (kylin)" "$OUT" "kylin, unquoted ID"
+
+    osr 'NAME="openEuler"' 'ID="openEuler"' 'PRETTY_NAME="openEuler 24.03 LTS"'
+    run_fn distro_label
+    assert_eq "openEuler 24.03 LTS (openEuler)" "$OUT" "mixed-case ID kept as is"
+
+    OS_RELEASE_FILE="$TMP_DIR/does-not-exist"
+    run_fn distro_label
+    assert_eq "unknown distro" "$OUT" "missing os-release"
+}
+
+t_pkg_manager() {
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get"; run_fn pkg_manager deb;  assert_eq apt-get "$OUT" "deb -> apt-get"
+    FAKE_CMDS="dnf";     run_fn pkg_manager rhel; assert_eq dnf     "$OUT" "rhel with dnf -> dnf"
+    FAKE_CMDS="yum";     run_fn pkg_manager rhel; assert_eq yum     "$OUT" "rhel with only yum -> yum"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# install 与 uninstall 共用的包名清单：按家族 + 宿主机架构
+t_kvm_pkgs_per_family_and_arch() {
+    export FAKE_ARCH=x86_64
+    run_fn kvm_pkgs deb 0
+    assert_eq "qemu-system-x86 libvirt-daemon-system libvirt-clients virtinst qemu-utils" "$OUT" "deb x86_64"
+    export FAKE_ARCH=aarch64
+    run_fn kvm_pkgs deb 0
+    assert_eq "qemu-system-arm qemu-efi-aarch64 libvirt-daemon-system libvirt-clients virtinst qemu-utils" \
+        "$OUT" "deb aarch64 (qemu-system-arm carries the aarch64 binary)"
+    run_fn kvm_pkgs rhel 0
+    assert_eq "qemu-kvm libvirt virt-install" "$OUT" "rhel (arch-independent package names)"
+    run_fn kvm_pkgs rhel 1
+    assert_eq "qemu-kvm libvirt virt-install virt-manager" "$OUT" "rhel + gui"
+    run_fn kvm_pkgs suse 0
+    assert_eq 1 "$RC" "unsupported family refused"
+    unset FAKE_ARCH
+}
+
+# install/uninstall 不再写死 Ubuntu 与 apt（v1.15 及以前的行为），统一走 require_family
+t_install_is_not_ubuntu_only() {
+    local body
+    body=$(declare -f do_install do_uninstall)
+    assert_eq "" "$(echo "$body" | grep -E 'Ubuntu hosts only|apt-get (install|purge)')" \
+        "no Ubuntu guard and no hard-coded apt in install/uninstall"
+    assert_contains "require_family install" "$body" "install goes through require_family"
+    assert_contains "require_family uninstall" "$body" "uninstall goes through require_family"
+    assert_contains "enable_libvirt" "$body" "install enables libvirt through enable_libvirt"
+}
+
+# ---------- libvirt 判活 / 启用 ----------
+
+# 单体 libvirtd 或模块化 virtqemud.socket 任一 active 即可用
+t_libvirt_state_any_daemon_active() {
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "is-active libvirtd")         echo "${ST_LIBVIRTD:-inactive}";         [ "${ST_LIBVIRTD:-inactive}" = active ] ;;
+  "is-active virtqemud.socket") echo "${ST_VQ_SOCKET:-inactive}";        [ "${ST_VQ_SOCKET:-inactive}" = active ] ;;
+  *) exit 0 ;;
+esac
+EOF
+    run_fn libvirt_state
+    assert_eq inactive "$OUT" "nothing running"
+    export ST_LIBVIRTD=active
+    run_fn libvirt_state
+    assert_eq active "$OUT" "monolithic libvirtd"
+    export ST_LIBVIRTD=inactive ST_VQ_SOCKET=active
+    run_fn libvirt_state
+    assert_eq active "$OUT" "modular: socket listening while libvirtd is inactive"
+    export ST_VQ_SOCKET=inactive
+    run_fn libvirt_state
+    assert_eq inactive "$OUT" "both down"
+    unset ST_LIBVIRTD ST_VQ_SOCKET
+}
+
+# 启用哪一套跟随发行版默认：libvirtd 被包启用 -> 单体；只有模块化 socket 单元 -> 模块化
+t_enable_libvirt_follows_distro_default() {
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/systemctl.log"
+case "$1 $2" in
+  "is-enabled libvirtd")              echo "${ST_LIBVIRTD_ENABLED:-disabled}" ;;
+  "list-unit-files virtqemud.socket") [ "${ST_VQ_UNIT:-no}" = yes ] && echo "virtqemud.socket enabled enabled" ;;
+esac
+exit 0
+EOF
+    local log
+    # Ubuntu / RHEL 8-9: 包装完 libvirtd 就是 enabled -> 单体，不碰模块化 socket
+    : > "$TMP_DIR/systemctl.log"
+    export ST_LIBVIRTD_ENABLED=enabled ST_VQ_UNIT=yes
+    run_fn enable_libvirt
+    log=$(cat "$TMP_DIR/systemctl.log")
+    assert_contains "enable --now libvirtd" "$log" "libvirtd enabled by the package: monolithic"
+    assert_eq "" "$(echo "$log" | grep virtqemud | grep -v list-unit-files)" \
+        "monolithic host: no modular sockets touched"
+
+    # Fedora: libvirtd 没启用、有模块化单元 -> 模块化，绝不同时启用两套
+    : > "$TMP_DIR/systemctl.log"
+    export ST_LIBVIRTD_ENABLED=disabled ST_VQ_UNIT=yes
+    run_fn enable_libvirt
+    log=$(cat "$TMP_DIR/systemctl.log")
+    assert_contains "enable --now virtqemud.socket" "$log" "modular host: starts virtqemud.socket"
+    assert_contains "enable --now virtnetworkd.socket" "$log" "modular host: starts virtnetworkd.socket"
+    assert_eq "" "$(echo "$log" | grep -v is-enabled | grep libvirtd)" \
+        "modular host: never enables monolithic libvirtd"
+
+    # 精简安装: 都没启用也没有模块化单元 -> 兜底单体
+    : > "$TMP_DIR/systemctl.log"
+    export ST_LIBVIRTD_ENABLED=disabled ST_VQ_UNIT=no
+    run_fn enable_libvirt
+    log=$(cat "$TMP_DIR/systemctl.log")
+    assert_contains "enable --now libvirtd" "$log" "nothing enabled anywhere: falls back to libvirtd"
+    unset ST_LIBVIRTD_ENABLED ST_VQ_UNIT
+}
+
+# ---------- 架构 ----------
+
+t_guest_arch_tag() {
+    export FAKE_ARCH=x86_64
+    run_fn host_arch
+    assert_eq x86_64 "$OUT" "host_arch"
+    run_fn guest_arch_tag deb; assert_eq amd64  "$OUT" "x86_64 deb"
+    run_fn guest_arch_tag rpm; assert_eq x86_64 "$OUT" "x86_64 rpm"
+    export FAKE_ARCH=aarch64
+    run_fn guest_arch_tag deb; assert_eq arm64   "$OUT" "aarch64 deb"
+    run_fn guest_arch_tag rpm; assert_eq aarch64 "$OUT" "aarch64 rpm"
+    export FAKE_ARCH=ppc64le
+    run_fn guest_arch_tag deb
+    assert_eq "" "$OUT" "ppc64le: no mapping"
+    assert_eq 1 "$RC" "ppc64le: rc 1"
+    unset FAKE_ARCH
+}
+
+# ---------- 云镜像 ----------
+
+t_cloud_img_pair_x86_64() {
+    export FAKE_ARCH=x86_64
+    run_fn cloud_img_pair ubuntu24.04
+    assert_eq "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img" \
+        "$OUT" "ubuntu24.04: TUNA + official"
+    run_fn cloud_img_pair debian12
+    assert_eq "https://mirrors.nju.edu.cn/debian-cdimage/cloud/bookworm/latest/debian-12-generic-amd64.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2" \
+        "$OUT" "debian12: NJU + official"
+    run_fn cloud_img_pair centos9
+    assert_eq "https://mirrors.nju.edu.cn/centos-cloud/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2 https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2" \
+        "$OUT" "centos9: NJU + official"
+    run_fn cloud_img_pair almalinux9
+    assert_eq "https://mirrors.aliyun.com/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2" \
+        "$OUT" "almalinux9: aliyun + official"
+    run_fn cloud_img_pair rocky9
+    assert_eq "https://download.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2" \
+        "$OUT" "rocky9: official only (no CN mirror)"
+    unset FAKE_ARCH
+}
+
+t_cloud_img_pair_aarch64() {
+    export FAKE_ARCH=aarch64
+    run_fn cloud_img_pair ubuntu24.04
+    assert_eq "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-arm64.img https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img" \
+        "$OUT" "ubuntu24.04 on aarch64"
+    run_fn cloud_img_pair debian12
+    assert_eq "https://mirrors.nju.edu.cn/debian-cdimage/cloud/bookworm/latest/debian-12-generic-arm64.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-arm64.qcow2" \
+        "$OUT" "debian12 on aarch64"
+    run_fn cloud_img_pair centos9
+    assert_eq "https://mirrors.nju.edu.cn/centos-cloud/centos/9-stream/aarch64/images/CentOS-Stream-GenericCloud-9-latest.aarch64.qcow2 https://cloud.centos.org/centos/9-stream/aarch64/images/CentOS-Stream-GenericCloud-9-latest.aarch64.qcow2" \
+        "$OUT" "centos9 on aarch64 (directory and file name both follow the arch)"
+    run_fn cloud_img_pair almalinux9
+    assert_eq "https://mirrors.aliyun.com/almalinux/9/cloud/aarch64/images/AlmaLinux-9-GenericCloud-latest.aarch64.qcow2 https://repo.almalinux.org/almalinux/9/cloud/aarch64/images/AlmaLinux-9-GenericCloud-latest.aarch64.qcow2" \
+        "$OUT" "almalinux9 on aarch64"
+    unset FAKE_ARCH
+}
+
+# 没有内置镜像的架构明确拒绝，绝不拿别的架构的镜像顶包
+t_cloud_img_unsupported_arch_refuses() {
+    export FAKE_ARCH=ppc64le
+    run_fn cloud_img_pair ubuntu24.04
+    assert_eq "" "$OUT" "ppc64le: no image"
+    assert_contains "no built-in cloud image" "$ERR" "ppc64le: explains why"
+    run_fn resolve_fedora_cloud fedora43
+    assert_eq "" "$OUT" "ppc64le: fedora refused before any network call"
+    unset FAKE_ARCH
+}
+
+# Fedora 的文件名带点版本号，要解析目录；目录段随宿主机架构变
+t_fedora_cloud_image_follows_arch() {
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >> "$TMP_DIR/curl.log"
+case "$*" in
+  *"aarch64/images/"*) echo '<a href="Fedora-Cloud-Base-Generic-43-1.6.aarch64.qcow2">' ;;
+  *)                   echo '<a href="Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2">' ;;
+esac
+EOF
+    export FAKE_ARCH=aarch64
+    run_fn resolve_fedora_cloud fedora43
+    assert_eq "https://mirrors.ustc.edu.cn/fedora/releases/43/Cloud/aarch64/images/Fedora-Cloud-Base-Generic-43-1.6.aarch64.qcow2 https://download.fedoraproject.org/pub/fedora/linux/releases/43/Cloud/aarch64/images/Fedora-Cloud-Base-Generic-43-1.6.aarch64.qcow2" \
+        "$OUT" "fedora43 on aarch64: USTC + official"
+    grep -q "releases/43/Cloud/aarch64/images/" "$TMP_DIR/curl.log"
+    assert_eq 0 $? "fedora: the directory listing was requested for the host arch"
+    unset FAKE_ARCH
+}
+
+# 代号表里没有的 Ubuntu 版本落官方直链；EOL 的 CentOS 明确拒绝
+t_cloud_img_unmapped_versions() {
+    export FAKE_ARCH=x86_64
+    run_fn cloud_img_pair ubuntu99.04
+    assert_eq "https://cloud-images.ubuntu.com/releases/99.04/release/ubuntu-99.04-server-cloudimg-amd64.img https://cloud-images.ubuntu.com/releases/99.04/release/ubuntu-99.04-server-cloudimg-amd64.img" \
+        "$OUT" "unmapped ubuntu: official only (cn == official)"
+    run_fn cloud_img_pair centos7
+    assert_eq "" "$OUT" "centos7: no default image"
+    assert_contains "EOL" "$ERR" "centos7: says it is EOL"
+    unset FAKE_ARCH
+}
+
+# ---------- os-variant ----------
+
+# oslist 末尾的机器可读块: 人读列表筛出哪些行，块里就是哪些短 ID（表格取 | 之前，旧格式去掉冒号）
+t_emit_osids_block() {
+    run_fn emit_osids $'  almalinux9           | AlmaLinux 9 | 9\n  ubuntu24.04          | Ubuntu 24.04 LTS | 24.04\n  sles15               | SUSE Linux Enterprise Server 15 | 15'
+    assert_eq "---OSIDS---
+almalinux9
+ubuntu24.04
+sles15
+---END---" "$OUT" "one short id per line between the markers"
+
+    run_fn emit_osids ""
+    assert_eq "---OSIDS---
+---END---" "$OUT" "nothing matched: an empty block, still with both markers"
+    assert_eq 0 "$RC" "empty block is not an error"
+}
+
+# oslist 的人读列表与末尾的短 ID 块出自同一批行; 三种工具输出都要认
+t_oslist_lists_ids_for_machine_and_human() {
+    stub osinfo-query <<'EOF'
+#!/usr/bin/env bash
+cat <<'TBL'
+ ---------------------+-----------------------+--------+
+  Short ID             | Name                  | Version |
+ ---------------------+-----------------------+--------+
+  almalinux9           | AlmaLinux 9           | 9      |
+  fedora44             | Fedora 44             | 44     |
+  msdos6.22            | Microsoft MS-DOS 6.22 | 6.22   |
+TBL
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="virt-install osinfo-query"
+    run_fn do_oslist
+    assert_contains "  almalinux9           | AlmaLinux 9           | 9      |" "$OUT" \
+        "osinfo-query: human list keeps the table rows"
+    assert_contains "---OSIDS---
+almalinux9
+fedora44
+---END---" "$OUT" "osinfo-query: ids come from the same filtered rows"
+    assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c msdos)" \
+        "a row outside the common families is in neither list"
+    assert_eq 0 "$RC" "exit code"
+
+    # 没有 osinfo-tools: virt-install 4.x 的 --osinfo list，一行一个 id
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "--osinfo list")  printf '%s\n' debian12 fedora44 ;;
+  *) exit 2 ;;
+esac
+EOF
+    FAKE_CMDS="virt-install"
+    run_fn do_oslist
+    assert_contains "---OSIDS---
+debian12
+fedora44
+---END---" "$OUT" "virt-install --osinfo list: one id per line"
+
+    # virt-install 2.x 的 --os-variant list: "id : Name"
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "--osinfo list")   exit 2 ;;
+  "--os-variant list") printf '%s\n' "ubuntu20.04 : Ubuntu 20.04 LTS" "win10 : Microsoft Windows 10" ;;
+  *) exit 2 ;;
+esac
+EOF
+    run_fn do_oslist
+    assert_contains "---OSIDS---
+ubuntu20.04
+win10
+---END---" "$OUT" "old --os-variant list: id before the colon"
+
+    # 什么都列不出来: 空块 + 提示，不报错
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+exit 2
+EOF
+    FAKE_CMDS="virt-install"
+    run_fn do_oslist
+    assert_contains "could not list variants" "$OUT" "explains why the list is empty"
+    assert_contains "---OSIDS---
+---END---" "$OUT" "no list: empty block"
+    assert_eq 0 "$RC" "exit code"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# ---------- inventory：机器可读的虚拟机清单 ----------
+
+# 人读的字节数: 1024 进制，满 10 不带小数
+t_human_size() {
+    local c
+    for c in "0 0B" "1023 1023B" "1024 1.0K" "365076220 348M" "2147483648 2.0G" "10737418240 10G" "1099511627776 1.0T"; do
+        run_fn human_size "${c%% *}"
+        assert_eq "${c##* }" "$OUT" "human_size ${c%% *}"
+    done
+}
+
+# 网桥靠 sysfs 直读: 有 bridge 子目录的才是网桥; 目录不存在时输出空且不报错
+t_host_bridges() {
+    local net="$TMP_DIR/net"
+    mkdir -p "$net/br0/bridge" "$net/ens18" "$net/virbr0/bridge"
+    SYSFS_NET="$net" run_fn host_bridges
+    assert_eq "br0
+virbr0" "$OUT" "only interfaces with a bridge subdir"
+    assert_eq 0 "$RC" "exit code"
+
+    SYSFS_NET="$TMP_DIR/no-such-dir" run_fn host_bridges
+    assert_eq "" "$OUT" "sysfs unreadable: empty"
+    assert_eq 0 "$RC" "sysfs unreadable: still exit 0"
+}
+
+# 磁盘占用问 libvirt: file 类型的硬盘都算，cdrom 不算; domblklist 答不上来时退回默认目录的同名文件
+t_vm_disk_usage() {
+    export STAT_SIZES="/pool/vm1.qcow2=2147483648 /pool/vm1-data.qcow2=524288000 $VM_DIR/vm2.qcow2=365076220"
+    run_fn vm_disk_usage vm1
+    assert_eq "2.5G" "$OUT" "two data disks are summed"
+
+    # vm2 的 domblklist 失败: 退回默认目录的同名文件
+    run_fn vm_disk_usage vm2
+    assert_eq "348M" "$OUT" "domblklist failed: falls back to <VM_DIR>/<name>.qcow2"
+
+    run_fn vm_disk_usage vm3
+    assert_eq "" "$OUT" "no disk anywhere: empty (caller shows N/A)"
+    assert_eq 0 "$RC" "missing disk is not an error"
+
+    export VIRSH_NO_BLKLIST=1
+    run_fn vm_disk_usage vm1
+    assert_eq "" "$OUT" "libvirt busy and no file in the default dir: empty"
+    run_fn vm_disk_usage vm2
+    assert_eq "348M" "$OUT" "libvirt busy: default-dir file still works"
+    unset VIRSH_NO_BLKLIST STAT_SIZES
+}
+
+# 整份清单的契约: 三段标记 + 收尾标记; 取不到的东西降级成空值而不是让整份清单失败
+t_inventory_contract() {
+    # 单独一个 sysfs 目录: host_bridges 的用例在同名目录里留了 virbr0
+    local net="$TMP_DIR/net-inventory"
+    mkdir -p "$net/br0/bridge" "$net/ens18"
+    export STAT_SIZES="/pool/vm1.qcow2=2147483648 /pool/vm1-data.qcow2=524288000"
+    SYSFS_NET="$net" run_fn do_inventory
+    assert_eq "---VMINV---
+vm1|running|192.168.122.10/24|52:54:00:aa:bb:01|2.5G
+vm2|shut off|||N/A
+---STORAGE---
+/dev/sda1       100G   40G   60G  40% /
+---BRIDGES---
+br0
+---END---" "$OUT" "name|state|ip|mac|disk per VM, then storage, bridges and the end marker"
+    assert_eq "" "$ERR" "healthy host: no warnings"
+    assert_eq 0 "$RC" "exit code"
+
+    # libvirt 没起来: 清单为空但三段标记齐全——GUI 据此"保留上次数据"而不是把 VM 清空
+    export VIRSH_LIST_FAIL=1
+    SYSFS_NET="$net" run_fn do_inventory
+    assert_eq "---VMINV---
+---STORAGE---
+/dev/sda1       100G   40G   60G  40% /
+---BRIDGES---
+br0
+---END---" "$OUT" "virsh failing: empty VM section, other sections intact"
+    assert_contains "'virsh list' failed" "$ERR" "the warning goes to stderr, outside the sections"
+    assert_eq 0 "$RC" "virsh failing is still not a script failure"
+    unset VIRSH_LIST_FAIL
+
+    # 这台机器根本没装 KVM: 同样是空清单 + 一句说明
+    FAKE_ONLY=1
+    FAKE_CMDS=""
+    SYSFS_NET="$net" run_fn do_inventory
+    assert_eq "" "$(printf '%s\n' "$OUT" | sed -n "/^---VMINV---$/,/^---STORAGE---$/{/^---/!p}")" \
+        "no virsh: VM section is empty"
+    assert_contains "virsh not found" "$ERR" "no virsh: says so"
+    assert_eq 0 "$RC" "no virsh: exit code"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+    unset STAT_SIZES
+}
+
+t_osvar_known() {
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "--osinfo list") printf '%s\n' ubuntu24.04 debian12 generic ;;
+  *) echo "unknown flag" >&2; exit 2 ;;
+esac
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="virt-install"
+    run_fn osvar_known ubuntu24.04; assert_eq 0 "$RC" "listed variant: known"
+    run_fn osvar_known ubuntu99.04; assert_eq 1 "$RC" "unlisted variant: unknown"
+
+    # 什么都查不到（没装 osinfo-tools，virt-install 又老到不认 --osinfo/--os-variant）:
+    # 必须回答"说不准"而不是"不认识"，否则会把合法的 os-variant 误改成 generic
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+exit 2
+EOF
+    FAKE_CMDS=""
+    run_fn osvar_known ubuntu24.04
+    assert_eq 2 "$RC" "no way to list variants: cannot tell (caller must not touch os-variant)"
+    FAKE_ONLY=""
+}
+
+# osinfo-query 的表格、--osinfo list、旧的 --os-variant list 三种输出都要解析
+t_osvar_known_parses_three_formats() {
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+echo "ubuntu20.04 : Ubuntu 20.04 LTS"
+echo "generic     : Generic OS"
+EOF
+    stub osinfo-query <<'EOF'
+#!/usr/bin/env bash
+echo " ---------------------+ "
+echo "  Short ID             | "
+echo " ---------------------+ "
+echo "  almalinux9           | "
+echo "  generic              | "
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="virt-install"
+    run_fn osvar_known ubuntu20.04;    assert_eq 0 "$RC" "--os-variant list format"
+    run_fn osvar_known generic;        assert_eq 0 "$RC" "generic is always a valid fallback"
+    FAKE_CMDS="osinfo-query"
+    run_fn osvar_known almalinux9;     assert_eq 0 "$RC" "osinfo-query table format"
+    run_fn osvar_known almalinux;      assert_eq 1 "$RC" "must match the whole short-id"
+    run_fn osvar_known "almalinux9 |"; assert_eq 1 "$RC" "table decoration is not part of the id"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# ---------- 桥接 ----------
+
+# Fedora/Rocky/Alma 默认是 DHCP 连接: 没有可平移的静态地址时沿用 DHCP，不再直接失败。
+# 测试里 stdin 不是终端，函数会停在交互确认那一步——这里只验证走到那一步之前的分支选择。
+t_bridge_nmcli_accepts_dhcp_connection() {
+    stub nmcli <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "-t -f NAME,DEVICE con show --active") echo "ens3:ens3" ;;
+  "-g ipv4.addresses con show ens3")     echo "" ;;
+  "-g ipv4.gateway con show ens3")       echo "" ;;
+  "-g ipv4.dns con show ens3")           echo "" ;;
+  "-g ipv4.method con show ens3")        echo "${NM_METHOD:-auto}" ;;
+esac
+EOF
+    run_fn _bridge_nmcli ens3 br0
+    assert_contains "WARNING: ens3 uses DHCP (ipv4.method=auto)" "$OUT" \
+        "DHCP connection: keeps going and says so"
+    assert_contains "Non-interactive" "$ERR" "stops at the interactive confirmation"
+
+    export NM_METHOD=manual
+    run_fn _bridge_nmcli ens3 br0
+    assert_contains "could not read IP address of ens3 via nmcli (ipv4.method='manual')" "$ERR" \
+        "no address and not DHCP: still refuses, naming the method"
+    unset NM_METHOD
+}
+
+# ---------- 密钥走 stdin、结果走结果块 ----------
+
+# 非交互: 只认带前缀的那一行。前面的 sudo 密码行读出来就丢——sudo 凭据在缓存期时
+# 它不会被读走，"读第一行当密码"会把 sudo 密码误当成 VM 密码
+t_secret_from_stdin_only_takes_prefixed_line() {
+    local out rc
+    out=$(printf '%s\n' 'SudoPass123' '__SECRET__vmpass=VmPass456' | secret_from_stdin vmpass); rc=$?
+    assert_eq 0 "$rc" "prefixed line after a sudo password line: exit code"
+    assert_eq "VmPass456" "$out" "takes the prefixed line, never the sudo password line"
+
+    out=$(printf '%s\n' '__SECRET__vmpass=pa=ss' | secret_from_stdin vmpass); rc=$?
+    assert_eq "pa=ss" "$out" "value may contain '='"
+
+    out=$(printf '%s\n' '__SECRET__other=x' | secret_from_stdin vmpass); rc=$?
+    assert_eq 1 "$rc" "another key's line does not match"
+
+    out=$(printf '%s\n' 'just-a-line' | secret_from_stdin vmpass); rc=$?
+    assert_eq 1 "$rc" "no prefixed line before EOF: exit code"
+    assert_eq "" "$out" "no prefixed line before EOF: nothing is taken"
+
+    out=$(secret_from_stdin vmpass </dev/null); rc=$?
+    assert_eq 1 "$rc" "empty stdin: exit code"
+}
+
+t_emit_result_block() {
+    run_fn emit_result "vm_name=vm1" "vm_user=dev" "vm_pass=p@ss"
+    assert_eq "---RESULT-BEGIN---
+vm_name=vm1
+vm_user=dev
+vm_pass=p@ss
+---RESULT-END---" "$OUT" "key=value lines between the two markers"
+}
+
+# ---------- 改网络的"确认或回滚"兜底 ----------
+
+# 文本里某个片段第一次出现的位置（找不到返回 -1）
+index_of() { # $1=文本 $2=片段
+    local before="${1%%"$2"*}"
+    [ "$before" = "$1" ] && { echo -1; return; }
+    echo "${#before}"
+}
+
+# 兜底开关只认 1: 未指定时 NET_GUARD 是 -1，(( NET_GUARD )) 会把它当成真
+t_net_guard_on_only_when_enabled() {
+    NET_GUARD=-1
+    run_fn net_guard_on
+    assert_eq 1 "$RC" "unspecified (-1): off"
+    NET_GUARD=0
+    run_fn net_guard_on
+    assert_eq 1 "$RC" "disabled (0): off"
+    NET_GUARD=1
+    run_fn net_guard_on
+    assert_eq 0 "$RC" "enabled (1): on"
+    NET_GUARD=-1
+}
+
+# 窗口有下限；非交互且未指定时兜底关着（交互终端的默认开启只能上真机验）
+t_net_guard_resolve_default() {
+    NET_GUARD=-1 NET_GUARD_SECS=180
+    run_fn net_guard_resolve_default </dev/null
+    assert_eq 0 "$RC" "unspecified, non-interactive: accepted"
+    NET_GUARD=1 NET_GUARD_SECS=5
+    run_fn net_guard_resolve_default
+    assert_eq 1 "$RC" "--rollback 5: rejected"
+    assert_contains "at least 10 seconds" "$ERR" "says what the minimum is"
+    NET_GUARD=-1 NET_GUARD_SECS=180
+}
+
+# nmcli 桥接的还原脚本: 逆着变更的每一步；按连接操作，不碰配置文件
+t_bridge_nmcli_restore_body_reverses_the_change() {
+    run_fn _bridge_nmcli_restore_body ens3 br0 UUID-OLD
+    assert_contains 'nmcli connection down "br0"' "$OUT" "takes the bridge down first"
+    assert_contains 'nmcli connection delete "br0"' "$OUT" "deletes the bridge connection"
+    assert_contains 'nmcli connection delete "br0-port-ens3"' "$OUT" "deletes the port connection"
+    assert_contains 'nmcli connection modify uuid "UUID-OLD" connection.autoconnect yes' "$OUT" \
+        "the original connection auto-connects again"
+    assert_contains 'nmcli connection up uuid "UUID-OLD" ifname "ens3"' "$OUT" "the original connection is re-activated"
+    assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c '/etc/NetworkManager')" \
+        "does not touch NM's config files (they may be keyfile or ifcfg)"
+}
+
+t_bridge_netplan_restore_body() {
+    BACKUP_DIR=/var/backups/kvm-config/T
+    run_fn _bridge_netplan_restore_body
+    assert_contains "rm -f /etc/netplan/*.yaml" "$OUT" "drops what the change wrote"
+    assert_contains 'cp -a "/var/backups/kvm-config/T"/*.yaml /etc/netplan/' "$OUT" "puts the moved files back"
+    assert_contains "netplan apply" "$OUT" "reloads"
+}
+
+# 撤销桥接的还原脚本: 网桥连接马上要被删，按原样重建（静态与 DHCP 两种建法都要能还原）
+t_unbridge_nmcli_restore_body_rebuilds_the_bridge() {
+    run_fn _unbridge_nmcli_restore_body br0 br0-port-ens3 ens3 UUID-OLD \
+        'ipv4.method manual ipv4.addresses "192.168.1.10/24" ipv4.gateway "192.168.1.1" ipv4.dns "223.5.5.5"'
+    assert_contains 'nmcli connection add type bridge con-name "br0" ifname "br0" \' "$OUT" "re-creates the bridge"
+    assert_contains 'ipv4.method manual ipv4.addresses "192.168.1.10/24" ipv4.gateway "192.168.1.1" ipv4.dns "223.5.5.5" connection.autoconnect yes' \
+        "$OUT" "with the bridge's static IPv4 settings"
+    assert_contains 'nmcli connection add type bridge-slave con-name "br0-port-ens3" ifname "ens3" master "br0" \' \
+        "$OUT" "re-creates the port"
+    assert_contains 'nmcli connection modify uuid "UUID-OLD" connection.autoconnect no' "$OUT" "the NIC connection steps back"
+    assert_contains 'nmcli connection up "br0"' "$OUT" "brings the bridge up"
+
+    run_fn _unbridge_nmcli_restore_body br0 br0-port-ens3 ens3 UUID-OLD 'ipv4.method auto ipv4.dns ""'
+    assert_contains 'ipv4.method auto ipv4.dns "" connection.autoconnect yes' "$OUT" "a DHCP bridge is rebuilt as DHCP"
+}
+
+t_unbridge_netplan_restore_body() {
+    BACKUP_DIR=/var/backups/kvm-config/T
+    run_fn _unbridge_netplan_restore_body
+    assert_contains "rm -f /etc/netplan/99-static-ip.yaml" "$OUT" "drops what the change wrote"
+    assert_contains 'cp -a "/var/backups/kvm-config/T/99-kvm-bridge.yaml" /etc/netplan/' "$OUT" "puts the bridge config back"
+    assert_contains "netplan apply" "$OUT" "reloads"
+}
+
+# 接入顺序: 备份 → 登记回滚 → 变更（独立子进程）→ 等确认；兜底关着时直接变更
+t_bridge_and_unbridge_wire_the_guard_in_order() {
+    local b ib ia
+    b=$(declare -f _bridge_nmcli)
+    assert_contains "net_guard_arm" "$b" "nmcli bridge: arms the rollback"
+    assert_eq 1 "$(printf '%s\n' "$b" | grep -c 'net_guard_apply _bridge_nmcli_apply')" \
+        "nmcli bridge: the change runs detached, once"
+    assert_contains "net_guard_finish" "$b" "nmcli bridge: waits for the confirmation"
+    # 备份必须在变更之前（v1.17 以前是改完才拷，备份到的是新配置，回滚时用不上）
+    ib=$(index_of "$b" "system-connections")
+    ia=$(index_of "$b" "net_guard_apply")
+    [ "$ib" -ge 0 ] && [ "$ia" -ge 0 ] && [ "$ib" -lt "$ia" ]
+    assert_eq 0 $? "nmcli bridge: the backup is taken before the change"
+    assert_eq 0 "$(declare -f _bridge_nmcli_apply | grep -c system-connections)" \
+        "nmcli bridge: nothing is backed up after the change"
+    assert_contains "_bridge_nmcli_apply \"\$iface\"" "${b#*net_guard_apply _bridge_nmcli_apply}" \
+        "nmcli bridge: without the guard the change runs directly"
+
+    b=$(declare -f _bridge_netplan)
+    assert_eq 1 "$(printf '%s\n' "$b" | grep -c 'net_guard_apply _bridge_netplan_apply')" \
+        "netplan bridge: the change runs detached, once"
+    assert_contains "net_guard_finish" "$b" "netplan bridge: waits for the confirmation"
+
+    b=$(declare -f do_unbridge)
+    assert_eq 2 "$(printf '%s\n' "$b" | grep -c 'net_guard_apply _unbridge_')" \
+        "unbridge: both backends (nmcli, netplan) run their change detached"
+    assert_eq 2 "$(printf '%s\n' "$b" | grep -c 'net_guard_finish')" "unbridge: both backends wait for the confirmation"
+
+    local fn
+    for fn in _bridge_netplan_apply _unbridge_netplan_apply; do
+        b=$(declare -f "$fn")
+        assert_contains "netplan apply" "$b" "$fn: applies"
+        assert_eq 0 "$(printf '%s\n' "$b" | grep -c 'netplan try')" "$fn: no more netplan try"
+    done
+    for fn in do_bridge do_unbridge; do
+        b=$(declare -f "$fn")
+        assert_contains "--rollback)" "$b" "$fn: accepts --rollback"
+        assert_contains "--no-rollback)" "$b" "$fn: accepts --no-rollback"
+        assert_contains "net_guard_resolve_default" "$b" "$fn: resolves the default"
+    done
+    # 变更做到一半失败: ERR 处理里立即回滚
+    assert_contains "net_rollback_cmd" "$(declare -f on_error)" "a half-applied change is rolled back at once"
+}
+
+# ---------- 杂项 ----------
+
+# 版本号抽不出来的 os-variant 不拼畸形 URL
+t_cloud_img_versionless_variant_refuses() {
+    export FAKE_ARCH=x86_64
+    run_fn cloud_img_pair almalinux
+    assert_eq "" "$OUT" "almalinux without a release: no URL"
+    assert_contains "cannot tell the AlmaLinux release" "$ERR" "almalinux: explains"
+    run_fn cloud_img_pair rocky
+    assert_eq "" "$OUT" "rocky without a release: no URL"
+    unset FAKE_ARCH
+}
+
+t_ip_helpers_roundtrip() {
+    run_fn int2ip "$(ip2int 10.1.2.3)"
+    assert_eq "10.1.2.3" "$OUT" "ip2int/int2ip roundtrip"
+}
+
+finish

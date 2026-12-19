@@ -77,7 +77,12 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
 
         ui.heading("存储");
         ui.label(format!("状态文件: {}", app.state_path.display()));
-        ui.label(egui::RichText::new("state.json 为明文 JSON：密码仅在机器条目勾选「记住密码」时写入。").weak());
+        ui.label(egui::RichText::new(if crate::secrets::store().available() {
+            "密码不写入 state.json：勾选「记住密码」的机器密码、VM 登录凭据与代理密码都保存在系统钥匙串里\
+             （Windows 凭据管理器），启动时取回。"
+        } else {
+            "系统钥匙串不可用：state.json 为明文 JSON，密码仅在勾选「记住密码」时写入。"
+        }).weak());
         ui.separator();
 
         let dirty_now = dirty;

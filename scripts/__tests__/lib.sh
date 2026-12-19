@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# ============================================================
+# 脚本单元测试的公共部分——被 scripts/__tests__/*.bash 逐个 source。
+#
+# 测的是"不碰系统、不联网"的纯逻辑与命令拼装：家族判定、包名、架构映射、
+# 镜像 URL、libvirt 判活……系统命令一律用桩替代：
+#   * command -v 走假的查询表（FAKE_CMDS / FAKE_ONLY），不受开发机装了什么影响
+#   * uname / systemctl / curl 等走 PATH 里最前面的桩目录
+# 这些脚本都以 root 跑、会改网络和删虚拟机，bash -n 查不出逻辑错误；
+# 每个函数的踩坑修复都应该在这里留下一条用例。
+#
+# 约定：每个测试是一个 t_<name> 函数；测试文件末尾调用 finish 汇总退出码。
+# ============================================================
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_DIR="$(mktemp -d)"
+# 桩命令是独立进程，要通过环境变量才能拿到桩目录与日志位置
+export TMP_DIR
+STUB_DIR="$TMP_DIR/stubs"
+mkdir -p "$STUB_DIR"
+export PATH="$STUB_DIR:$PATH"
+
+PASS=0
+FAIL=0
+CURRENT=""
+# run_fn 的结果：标准输出 / 标准错误 / 退出码
+OUT=""
+ERR=""
+RC=0
+
+# 假的 command -v：FAKE_CMDS 里列出的命令视为存在；FAKE_ONLY 非空时，
+# 没列出的命令一律视为不存在（模拟"这台机器只装了 apt-get"）。
+# 用函数覆盖内置 command，被测脚本里的 command -v 会经过这里。
+FAKE_CMDS=""
+FAKE_ONLY=""
+command() {
+    if [ "$1" = "-v" ] && { [ -n "$FAKE_CMDS" ] || [ -n "$FAKE_ONLY" ]; }; then
+        case " $FAKE_CMDS " in
+            *" $2 "*) echo "$STUB_DIR/$2"; return 0 ;;
+        esac
+        [ -n "$FAKE_ONLY" ] && return 1
+    fi
+    builtin command "$@"
+}
+
+# 在 PATH 最前面的桩目录里放一个假命令；stdin 为脚本正文
+stub() { # $1=命令名
+    cat > "$STUB_DIR/$1"
+    chmod +x "$STUB_DIR/$1"
+}
+
+# 加载被测脚本：只取函数，不执行 main（脚本末尾有执行守卫）。
+# 脚本顶部的 set -e 与 ERR trap 会一并生效——这里关掉 -e、摘掉 trap，
+# 保留 -u 与 pipefail：被测函数就是在这两个选项下写的，测试也要在同一环境下跑。
+load_script() { # $1=scripts/ 下的文件名
+    unset DEBUG
+    # shellcheck disable=SC1090
+    source "$SCRIPTS_DIR/$1"
+    trap - ERR
+    set +e
+    set -u
+    set -o pipefail
+}
+
+# 在子进程里调用被测函数并收集结果：函数里的 die/exit 只会结束子进程
+run_fn() { # 其余参数=函数名与参数；结果写入 OUT / ERR / RC
+    OUT=$( ("$@") 2>"$TMP_DIR/stderr" )
+    RC=$?
+    ERR=$(cat "$TMP_DIR/stderr")
+}
+
+assert_eq() { # $1=期望值 $2=实际值 $3=说明
+    if [ "$1" = "$2" ]; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        echo "  FAIL [$CURRENT] $3" >&2
+        echo "       expected: [$1]" >&2
+        echo "       actual  : [$2]" >&2
+    fi
+}
+
+# 断言 $2（文本）包含 $1（子串）
+assert_contains() { # $1=子串 $2=文本 $3=说明
+    case "$2" in
+        *"$1"*) PASS=$((PASS + 1)) ;;
+        *)
+            FAIL=$((FAIL + 1))
+            echo "  FAIL [$CURRENT] $3" >&2
+            echo "       missing  : [$1]" >&2
+            echo "       in       : [$2]" >&2 ;;
+    esac
+}
+
+# 逐个运行本文件里定义的 t_* 函数并汇总；失败时退出码非 0
+finish() {
+    local name
+    for name in $(declare -F | awk '{print $3}' | grep '^t_' | sort); do
+        CURRENT="$name"
+        "$name"
+    done
+    CURRENT=""
+    rm -rf "$TMP_DIR"
+    if [ "$FAIL" -gt 0 ]; then
+        echo "FAILED: $FAIL assertion(s) failed, $PASS passed ($(basename "$0"))" >&2
+        exit 1
+    fi
+    echo "ok: $(basename "$0") - $PASS assertion(s) passed"
+}

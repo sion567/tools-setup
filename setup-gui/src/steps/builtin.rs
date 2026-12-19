@@ -48,14 +48,21 @@ pub const DETECT_CMD: &str = concat!(
     "END{if(buf!=\"\"&&!dis)printf \"%s\",buf}' /etc/apt/sources.list.d/*.sources 2>/dev/null ) | head -20; ",
     "echo ---DOCKER---; docker -v 2>/dev/null; ",
     "cat /etc/docker/daemon.json 2>/dev/null; ",
-    "echo ---KVM---; command -v qemu-system-x86_64 >/dev/null 2>&1 && echo HAS_QEMU; ",
+    // ---KVM--- qemu 的二进制名与宿主机架构同名（x86_64 / aarch64），按架构探测；
+    // libvirt 可能是单体 libvirtd，也可能是模块化 daemon（Fedora 35+：virtqemud.socket
+    // 监听、服务按需拉起，libvirtd 平时 inactive）——任一 active 即视为可用，只输出一行
+    "echo ---KVM---; command -v \"qemu-system-$(uname -m)\" >/dev/null 2>&1 && echo HAS_QEMU; ",
     "[ -e /dev/kvm ] && echo HAS_DEVKVM; ",
-    "systemctl is-active libvirtd 2>/dev/null; ",
+    "lv=$(systemctl is-active libvirtd 2>/dev/null); [ \"$lv\" = active ] || lv=$(systemctl is-active virtqemud.socket 2>/dev/null); echo \"${lv:-inactive}\"; ",
     "virsh -c qemu:///system list --all 2>/dev/null | grep -c '^ *[0-9]' || true; ",
     "echo ---CPU---; awk -F: '/model name/{print substr($2,2); exit}' /proc/cpuinfo 2>/dev/null; nproc 2>/dev/null; ",
     "echo ---MEM---; awk '/MemTotal/{print $2*1024}' /proc/meminfo 2>/dev/null; ",
     "echo ---DISK---; lsblk -dn -o NAME,SIZE,TYPE,MODEL 2>/dev/null | awk '$3==\"disk\"'; ",
-    "echo ---HOST---; uname -n 2>/dev/null; uname -r 2>/dev/null"
+    "echo ---HOST---; uname -n 2>/dev/null; uname -r 2>/dev/null; ",
+    // ---TIME--- 时间同步现状（K8s/etcd 对时钟敏感，巡检项）:
+    // timedatectl 两行值（时区 / 是否已同步）+ chronyc 的 Stratum/Leap；全部只读、无需 root
+    "echo ---TIME---; timedatectl show -p Timezone -p NTPSynchronized -value 2>/dev/null; ",
+    "chronyc tracking 2>/dev/null | awk -F': *' '/^(Stratum|Leap)/{printf \"%s=%s \", $1, $2}' 2>/dev/null; echo"
 );
 
 /// 连通性体检：真直连（强制绕过机器自身的代理环境变量）+ 代理 TCP/HTTP + 机器代理配置探测。
@@ -306,7 +313,15 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         .next()
         .unwrap_or("");
     let host_raw = section("---HOST---");
-    let host_raw = host_raw.split("---HEALTH---").next().unwrap_or("");
+    let host_raw = host_raw
+        .split("---TIME---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    let time_raw = section("---TIME---");
+    let time_raw = time_raw.split("---HEALTH---").next().unwrap_or("");
     let route_line = section("---ROUTE---")
         .split("---NET---")
         .next()
@@ -398,13 +413,17 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         }
     }
 
-    // KVM 现状：HAS_QEMU / HAS_DEVKVM 标记行、libvirtd 状态行、VM 计数行
+    // KVM 现状：HAS_QEMU / HAS_DEVKVM 标记行、libvirt 状态行、VM 计数行。
+    // libvirt 可能以单体 libvirtd 或模块化 virtqemud.socket 运行，状态行可能出现多个：
+    // 任一 active 即视为可用，否则保留最后看到的状态
+    let mut libvirt_active = false;
     let mut kvm_lines = kvm_raw.lines().map(str::trim).filter(|l| !l.is_empty());
     while let Some(l) = kvm_lines.next() {
         match l {
             "HAS_QEMU" => report.kvm_installed = true,
             "HAS_DEVKVM" => report.kvm_dev = true,
             "active" | "inactive" | "unknown" | "failed" => {
+                libvirt_active |= l == "active";
                 report.libvirtd = l.to_string();
             }
             _ => {
@@ -413,6 +432,9 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
                 }
             }
         }
+    }
+    if libvirt_active {
+        report.libvirtd = "active".into();
     }
 
     // 硬件/系统属性
@@ -441,6 +463,14 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
     let mut host_lines = host_raw.lines().map(str::trim).filter(|l| !l.is_empty());
     report.hostname = host_lines.next().unwrap_or("").to_string();
     report.kernel = host_lines.next().unwrap_or("").to_string();
+
+    // 时间同步现状: 前两行是 timedatectl 的值（时区 / 是否已同步），后面是 chronyc 的
+    // Stratum/Leap（"Stratum=3 Leap=Normal" 这样的键值对串）。段缺失（旧版输出 /
+    // timedatectl 不可用）时全部保持默认，不影响其余字段
+    let mut time_lines = time_raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    report.timezone = time_lines.next().unwrap_or("").to_string();
+    report.ntp_synced = time_lines.next() == Some("yes");
+    report.ntp_detail = time_lines.collect::<Vec<_>>().join(" · ");
     report
 }
 
@@ -582,8 +612,10 @@ pub fn img_url_params(
 
 // ---------- 步骤声明 ----------
 
-fn caps(netplan: bool) -> CapFlags {
-    CapFlags { netplan_watch: netplan, ..Default::default() }
+/// 改网络的步骤: 脚本带自动回滚（--rollback），GUI 看到标记后另开连接确认或回滚。
+/// 仍带 netplan_watch: 它的前置预检会清掉旧版 netplan try 留下的残留锁
+fn caps_net() -> CapFlags {
+    CapFlags { netplan_watch: true, net_confirm: true, ..Default::default() }
 }
 
 pub fn builtin_steps() -> Vec<StepDef> {
@@ -597,9 +629,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "探测 + 连通性体检".into(),
             order: 0,
             families: vec![],
-            roles: vec![],
-            ubuntu_only: false,
-            script: None,
+            roles: vec![],            script: None,
             template: String::new(),
             params: vec![],
             needs_root: false,
@@ -617,10 +647,8 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "静态 IP".into(),
             order: 10,
             families: vec![],
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(ScriptSource::Embedded(ScriptName::SetupIp)),
-            template: "bash {script} {dry_run} -y {iface} {ip} {gateway} {dns}".into(),
+            roles: vec![],            script: Some(ScriptSource::Embedded(ScriptName::SetupIp)),
+            template: "bash {script} --rollback {dry_run} -y {iface} {ip} {gateway} {dns}".into(),
             params: vec![
                 ParamDef::text("iface", "网卡", "", Some("-i"), false)
                     .with_help("留空=自动探测默认路由网卡"),
@@ -636,11 +664,38 @@ pub fn builtin_steps() -> Vec<StepDef> {
             pty: true,
             confirm_token: None,
             danger: Danger::Warn,
-            caps: caps(true) | CapFlags { update_host_after: true, ..CapFlags::default() },
+            caps: caps_net() | CapFlags { update_host_after: true, ..CapFlags::default() },
             suggest_skip_if_direct: false,
             description: "跨发行版静态 IP（netplan/nmcli/ifupdown/networkd 自动适配）。\
-改到当前会话网卡时走 netplan try（60 秒不确认自动回滚），GUI 弹倒计时对话框"
-                .into(),
+改网络带自动回滚：GUI 另开连接到新地址确认，连不上或没确认就自动还原——改 IP 把自己\
+踢下线也不会失联，四种后端一视同仁".into(),
+            native: false,
+        },
+        // ---- 时间同步（chrony；K8s/etcd 前置项，也是巡检展示项）----
+        StepDef {
+            id: "time-sync".into(),
+            title: "时间同步 (chrony)".into(),
+            order: 12,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupTime)),
+            // tz/servers 都带各自的 flag（ParamDef 的 flag 字段），模板里不要重复写
+            template: "bash {script} apply {tz} {servers} -y".into(),
+            params: vec![
+                ParamDef::text("tz", "时区", "Asia/Shanghai", Some("-z"), true)
+                    .with_help("timedatectl 的时区名；保持上海时区直接用默认值"),
+                ParamDef::text("servers", "NTP 服务器(可选)", "", Some("-S"), false)
+                    .with_help("逗号分隔；留空 = ntp.aliyun.com + ntp.tencent.com；内网有自建 NTP 就填内网的"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "装 chrony（缺才装）、配 NTP 服务器与时区，等服务真正同步并当场验证。\
+K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集群前建议先跑本步；\
+探测里「时间: 未同步」的机器就是它要修的".into(),
             native: false,
         },
         // ---- 代理 ----
@@ -649,9 +704,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "代理接入".into(),
             order: 20,
             families: vec![],
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
+            roles: vec![],            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
             template: "bash {script} {action}".into(),
             params: vec![ParamDef::select(
                 "action",
@@ -678,9 +731,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "换国内镜像源".into(),
             order: 30,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} mirror {mirror}".into(),
             params: vec![
                 ParamDef::select(
@@ -708,9 +759,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "安装 Docker CE".into(),
             order: 40,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} docker {mirror} {test}".into(),
             params: vec![
                 ParamDef::select(
@@ -737,9 +786,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "安装 kubelet/kubeadm/kubectl".into(),
             order: 50,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} k8s -k {series}".into(),
             params: vec![ParamDef::select(
                 "series",
@@ -763,9 +810,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "配置 containerd".into(),
             order: 60,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} runtime".into(),
             params: vec![],
             needs_root: true,
@@ -783,9 +828,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "初始化控制面".into(),
             order: 70,
             families: both.clone(),
-            roles: vec![Role::ControlPlane],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![Role::ControlPlane],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} init {advertise} {cidr} {disable_swap} {disable_firewall} {selinux_permissive}".into(),
             params: vec![
                 ParamDef::text("advertise", "advertise IP", "", Some("-a"), false)
@@ -812,9 +855,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "安装 flannel (CNI)".into(),
             order: 80,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} cni".into(),
             params: vec![],
             needs_root: true,
@@ -832,9 +873,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "生成 worker join 命令".into(),
             order: 90,
             families: both.clone(),
-            roles: vec![Role::ControlPlane],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![Role::ControlPlane],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} join".into(),
             params: vec![],
             needs_root: true,
@@ -852,9 +891,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "加入集群 (join)".into(),
             order: 95,
             families: vec![],
-            roles: vec![Role::Worker],
-            ubuntu_only: false,
-            script: None,
+            roles: vec![Role::Worker],            script: None,
             template: String::new(),
             params: vec![],
             needs_root: true,
@@ -872,9 +909,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "查看集群状态".into(),
             order: 100,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} status".into(),
             params: vec![],
             needs_root: false,
@@ -892,9 +927,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: "销毁集群 (reset)".into(),
             order: 110,
             families: both.clone(),
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} reset".into(),
             params: vec![],
             needs_root: true,
@@ -914,9 +947,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         title: "刷新软件源索引".into(),
         order: 190,
         families: both.clone(),
-        roles: vec![],
-        ubuntu_only: false,
-        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} index-update".into(),
         params: vec![],
         needs_root: true,
@@ -935,9 +966,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         title: "更新系统软件包".into(),
         order: 200,
         families: both.clone(),
-        roles: vec![],
-        ubuntu_only: false,
-        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} update".into(),
         params: vec![],
         needs_root: true,
@@ -957,9 +986,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         title: "更新系统内核".into(),
         order: 230,
         families: both.clone(),
-        roles: vec![],
-        ubuntu_only: false,
-        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} kernel-update".into(),
         params: vec![],
         needs_root: true,
@@ -979,9 +1006,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         title: "更新 Docker CE".into(),
         order: 210,
         families: both.clone(),
-        roles: vec![],
-        ubuntu_only: false,
-        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} docker-update".into(),
         params: vec![],
         needs_root: true,
@@ -1000,9 +1025,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         title: "更新 K8s 组件".into(),
         order: 220,
         families: both.clone(),
-        roles: vec![],
-        ubuntu_only: false,
-        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} k8s-update -k {series}".into(),
         params: vec![ParamDef::select(
             "series",
@@ -1034,9 +1057,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: title.into(),
             order,
             families: both.clone(),
-            roles: vec![Role::ControlPlane],
-            ubuntu_only: false,
-            script: Some(ScriptSource::Embedded(ScriptName::K8sOps)),
+            roles: vec![Role::ControlPlane],            script: Some(ScriptSource::Embedded(ScriptName::K8sOps)),
             template: String::new(),
             params: vec![],
             needs_root: true,
@@ -1145,9 +1166,12 @@ pub fn builtin_steps() -> Vec<StepDef> {
     v.extend([kops_status, kops_backup, kops_restore, kops_certs_check, kops_certs_renew,
               kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node]);
 
-    // ---- KVM 系列（Ubuntu 宿主机）----
+    // ---- KVM 系列（apt 系与 dnf/yum 系宿主机，x86_64 / aarch64）----
     // 基础四步（check/oslist/osdb-update/install）在装机向导展示；其余由 KVM 管理页使用。
-    // order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再 apt 装 KVM。
+    // order 排在 mirror(30) 之后、docker(40) 之前：连跑时先换国内源再装 KVM
+    // （deb 走 apt、RHEL 系走 dnf——选哪个由脚本按机器上真实存在的包管理器决定）。
+    // families 留空 = 任何 Linux 都适用：装不了的系统（zypper/无包管理器）由脚本明确报错，
+    // 其余子命令只依赖 virsh。
     let kvm_base = |id: &str, title: &str, order: u32| -> StepDef {
         StepDef {
             id: id.into(),
@@ -1155,7 +1179,6 @@ pub fn builtin_steps() -> Vec<StepDef> {
             order,
             families: vec![],
             roles: vec![],
-            ubuntu_only: true,
             script: Some(ScriptSource::Embedded(ScriptName::KvmSetup)),
             template: String::new(),
             params: vec![],
@@ -1173,7 +1196,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
     let mut check = kvm_base("kvm-check", "KVM 硬件就绪检查", 35);
     check.template = "bash {script} check".into();
     check.needs_root = false;
-    check.description = "VT-x/AMD-V、嵌套虚拟化检查（不就绪时退出码 1）".into();
+    check.description = "CPU 虚拟化能力检查（x86 看 VT-x/AMD-V，ARM 看 /dev/kvm）与嵌套虚拟化；不就绪时退出码 1".into();
 
     let mut oslist = kvm_base("kvm-oslist", "列出可用 os-variant", 36);
     oslist.template = "bash {script} oslist".into();
@@ -1190,11 +1213,12 @@ pub fn builtin_steps() -> Vec<StepDef> {
     let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 38);
     install.template = "bash {script} install {gui}".into();
     install.params = vec![ParamDef::checkbox("gui", "安装图形管理界面 virt-manager", false, "--gui")];
-    install.description = "qemu-kvm + libvirt + virtinst，加入 libvirt/kvm 组；\
+    install.description = "qemu + libvirt + virt-install：按宿主机的包管理器自动选 apt 或 dnf/yum\
+        （Ubuntu/Debian 与 Fedora/RHEL/Rocky/Alma 及其衍生版，x86_64/aarch64），加入 libvirt/kvm 组；\
         装完自动重探测，成功后在「KVM 管理」页的宿主机下拉里可选".into();
 
     let mut bridge = kvm_base("kvm-bridge", "桥接网卡 → br0", 30);
-    bridge.template = "bash {script} bridge -i {iface} -b {br}".into();
+    bridge.template = "bash {script} bridge --rollback -i {iface} -b {br}".into();
     bridge.params = vec![
         ParamDef::text("iface", "宿主机网卡", "", None, true)
             .with_help("探测后自动带入默认路由网卡；多网卡时是下拉框"),
@@ -1202,8 +1226,9 @@ pub fn builtin_steps() -> Vec<StepDef> {
     ];
     bridge.pty = true;
     bridge.danger = Danger::Warn;
-    bridge.caps = caps(true);
-    bridge.description = "宿主机 IP 移到 br0，网络瞬断；netplan 路径有 60 秒回滚，nmcli 路径 GUI 代答 y".into();
+    bridge.caps = caps_net();
+    bridge.description = "宿主机 IP 移到 br0，网络瞬断。改网络带自动回滚：GUI 另开连接确认，\
+netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 代答 y".into();
 
     let mut natrange = kvm_base("kvm-natrange", "修改 NAT 网段", 32);
     natrange.template = "bash {script} natrange {cidr} {dstart} {dend} -y".into();
@@ -1229,29 +1254,36 @@ pub fn builtin_steps() -> Vec<StepDef> {
         ParamDef::text("disk", "磁盘 GB", "20", None, true),
         ParamDef::text("vmuser", "登录用户", "", None, true)
             .with_help("留空 = 自动带入宿主机的登录账号（打开卡片即填入）"),
-        ParamDef::text("vmpass", "登录密码", "", Some("-p"), false)
-            .with_help("留空=自动生成（完成后从输出捕获并显示）"),
+        // 密码经 stdin 传给脚本（--pass-stdin）：命令行在远端 ps 和本机 trace.log 里都可见
+        ParamDef::text("vmpass", "登录密码", "", None, false)
+            .via_stdin("--pass-stdin")
+            .with_help("留空=自动生成。密码不经过命令行、也不写进日志；\
+                创建完成后在清单该 VM 的「记录凭据」里查看"),
         ParamDef::text("osvar", "os-variant", "ubuntu24.04", Some("-o"), true)
             .with_help("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）；\
-                CentOS/Debian 的 os-variant 会让默认云镜像自动跟着切，不用手填 URL"),
+                CentOS/Debian/AlmaLinux/Rocky 的 os-variant 会让默认云镜像自动跟着切，不用手填 URL。\
+                本机 osinfo-db 不认识该值时脚本自动回落 generic（可先跑「更新 osinfo 系统库」）"),
         ParamDef::select("net", "网络", &[("--bridge br0", "桥接 br0"), ("--nat", "NAT")], 0)
             .with_help("点「刷新」虚拟机清单后自动探测本机网桥：br0 不存在时桥接项置灰并默认选 NAT"),
         ParamDef::checkbox("autostart", "宿主机开机自启", false, "--autostart"),
         ParamDef::text("cloud_url", "云镜像 URL(可选)", "", None, false)
             .with_help("留空=按 os-variant 自动选国内源（Ubuntu=清华；CentOS/Debian=南大；\
-                Fedora=中科大动态解析），未来版本自动适配。只在装未内置的系统（Alma/Rocky/\
-                FreeBSD 等）、镜像站路径变动救急时才需要手填"),
+                Fedora=中科大动态解析；AlmaLinux=阿里云；Rocky 仅有官方源、内网需代理），\
+                镜像的架构跟随宿主机（x86_64 / aarch64）。只在装未内置的系统（FreeBSD、\
+                openEuler 等）、镜像站路径变动救急时才需要手填"),
         ParamDef::text("iso", "ISO 路径(可选)", "", None, false)
             .with_help("与云镜像二选一；ISO 方式需进 console 手动安装"),
     ];
     create.caps = CapFlags { capture_vm_pass: true, ..CapFlags::default() };
     create.danger = Danger::Warn;
     create.description = "cloud-init 注入账号+密码（免密 sudo）；登录密码填了就用填的，\
-        留空才随机生成——完成后高亮显示的「login pass」就是这台 VM 的真实密码".into();
+        留空才随机生成——创建完成后账号密码自动记入「记录凭据」，密码不再出现在日志里".into();
 
     let mut list = kvm_base("kvm-list", "虚拟机列表", 50);
     list.template = "bash {script} list".into();
-    list.needs_root = false;
+    // 脚本的 do_list 要求 root，这里必须跟着要——否则非 root 登录用户下这一步必然
+    // 以 "Must run as root" 失败（与其余 VM 管理步骤保持同一口径）
+    list.description = "virsh list --all（与其余 VM 管理步骤一样需要 root）".into();
 
     let mut start = kvm_base("kvm-start", "启动 VM", 60);
     start.template = "bash {script} start {name}".into();
@@ -1278,12 +1310,13 @@ pub fn builtin_steps() -> Vec<StepDef> {
     ];
 
     let mut unbridge = kvm_base("kvm-unbridge", "撤销桥接", 70);
-    unbridge.template = "bash {script} unbridge -b {br}".into();
+    unbridge.template = "bash {script} unbridge --rollback -b {br}".into();
     unbridge.params = vec![ParamDef::text("br", "桥名", "br0", None, true)];
     unbridge.pty = true;
     unbridge.danger = Danger::Warn;
-    unbridge.caps = caps(true);
-    unbridge.description = "网卡恢复直连 IP；netplan try 60 秒回滚由 GUI 倒计时接管".into();
+    unbridge.caps = caps_net();
+    unbridge.description = "网卡恢复直连 IP。改网络带自动回滚：GUI 另开连接确认，\
+netplan 与 NetworkManager 两条路径都有".into();
 
     let mut uninstall = kvm_base("kvm-uninstall", "卸载 KVM", 72);
     uninstall.template = "bash {script} uninstall -y {purge}".into();
@@ -1362,9 +1395,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             title: title.into(),
             order,
             families: vec![],
-            roles: vec![],
-            ubuntu_only: false,
-            script: Some(script),
+            roles: vec![],            script: Some(script),
             template: String::new(),
             params: vec![],
             needs_root: false,
@@ -1594,6 +1625,107 @@ mod tests {
         assert_eq!(parse_vm_password(out).unwrap(), "AbCdEf123456");
         assert_eq!(parse_vm_login_user(out).unwrap(), "ubuntu");
         assert!(parse_vm_login_user("no login line").is_none());
+    }
+
+    // 时间同步步骤: 命令拼装（空 servers 不出 -S）、与 setup-time.sh 的契约对得上
+    #[test]
+    fn time_sync_params_build_cleanly() {
+        use std::collections::BTreeMap;
+        let step = builtin_steps().into_iter().find(|s| s.id == "time-sync").expect("time-sync registered");
+        assert_eq!(step.order, 12, "right after static-ip, before proxy");
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        for param in &step.params {
+            p.insert(param.key.clone(), param.default_value());
+        }
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.contains("apply -z Asia/Shanghai"), "tz goes through -z: {cmd}");
+        assert!(cmd.contains("-y"), "non-interactive: -y always passed: {cmd}");
+        assert!(!cmd.contains("-S"), "empty servers: no -S flag: {cmd}");
+
+        p.insert("servers".into(), "ntp1.lan,10.0.0.1".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.contains("-S ntp1.lan,10.0.0.1"), "servers go through -S: {cmd}");
+
+        // 内嵌的脚本确实支持这套参数（exe 与脚本一起发布，两边不能各走各的）
+        assert!(crate::scripts::SETUP_TIME.contains("do_apply") && crate::scripts::SETUP_TIME.contains("do_status"));
+        assert!(crate::scripts::SETUP_TIME.contains("getopts \":z:S:yh\""));
+        assert!(crate::scripts::SETUP_TIME.contains("DEFAULT_SERVERS=\"ntp.aliyun.com,ntp.tencent.com\""));
+    }
+
+    // 探测的 ---TIME--- 段: 时区/是否同步/chronyc 摘要；旧版输出没有该段时保持默认
+    #[test]
+    fn parse_probe_reads_time_section() {
+        let out = "---HOST---\nh1\n5.15.0\n---TIME---\nAsia/Shanghai\nyes\nStratum=3 Leap=Normal\n";
+        let p = parse_probe(out);
+        assert_eq!(p.timezone, "Asia/Shanghai");
+        assert!(p.ntp_synced);
+        assert_eq!(p.ntp_detail, "Stratum=3 Leap=Normal");
+        assert!(p.time_summary().contains("已同步"));
+
+        let p = parse_probe("---TIME---\nAsia/Shanghai\nno\n");
+        assert!(!p.ntp_synced);
+        assert!(p.ntp_detail.is_empty());
+        assert!(p.time_summary().contains("未同步"));
+
+        // 旧版输出（无 ---TIME--- 段）: 默认值，不影响其他字段
+        let p = parse_probe("---HOST---\nh\n5.4.0\n");
+        assert!(p.timezone.is_empty());
+        assert!(!p.ntp_synced);
+        assert_eq!(p.kernel, "5.4.0", "the host section must not swallow the time section");
+        assert!(p.time_summary().contains("未采集"));
+    }
+
+    // VM 密码不进命令行: 命令里只出现 --pass-stdin，值由 stdin_secrets() 经 stdin 给出
+    #[test]
+    fn kvm_create_password_never_on_command_line() {
+        use std::collections::BTreeMap;
+        let create = builtin_steps().into_iter().find(|s| s.id == "kvm-create").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in [
+            ("name", "vm1"),
+            ("mem", "2048"),
+            ("vcpu", "2"),
+            ("disk", "20"),
+            ("vmuser", "dev"),
+            ("osvar", "ubuntu24.04"),
+        ] {
+            p.insert(k.into(), v.into());
+        }
+        p.insert("vmpass".into(), "Se cret'Pass".into());
+        let cmd = command_for(&create, &p, None).unwrap();
+        assert!(cmd.contains("--pass-stdin"), "filled password -> --pass-stdin: {cmd}");
+        assert!(!cmd.contains("Se cret"), "password value must not be on the command line: {cmd}");
+
+        let secrets = crate::steps::schema::stdin_secrets(&create, &p);
+        assert_eq!(secrets, vec![("vmpass".to_string(), "Se cret'Pass".to_string())]);
+        assert_eq!(
+            crate::steps::schema::stdin_secret_line(&secrets[0].0, &secrets[0].1),
+            "__SECRET__vmpass=Se cret'Pass\n"
+        );
+
+        // 留空（随机生成）: 既没有 --pass-stdin，也没有要喂的密钥
+        p.insert("vmpass".into(), String::new());
+        let cmd = command_for(&create, &p, None).unwrap();
+        assert!(!cmd.contains("--pass-stdin"), "empty password -> no flag: {cmd}");
+        assert!(crate::steps::schema::stdin_secrets(&create, &p).is_empty());
+    }
+
+    // libvirt 判活：探测命令现在只输出一行归一状态；解析端对多状态行按"任一 active"处理，
+    // 兼容旧版探测输出以及单体 / 模块化 daemon 并存的情况
+    #[test]
+    fn parse_probe_libvirt_any_daemon_active() {
+        let kvm = |state: &str| format!("---KVM---\nHAS_QEMU\nHAS_DEVKVM\n{state}\n0\n");
+        assert_eq!(parse_probe(&kvm("active")).libvirtd, "active");
+        assert_eq!(
+            parse_probe(&kvm("inactive\nactive")).libvirtd,
+            "active",
+            "modular: libvirtd down but virtqemud.socket up"
+        );
+        assert_eq!(parse_probe(&kvm("active\ninactive")).libvirtd, "active");
+        assert_eq!(parse_probe(&kvm("inactive\ninactive")).libvirtd, "inactive");
+        assert_eq!(parse_probe(&kvm("failed")).libvirtd, "failed");
+        // 没有 qemu 二进制（按宿主机架构探测）→ 不算装了 KVM，哪怕 libvirt 在跑
+        assert!(!parse_probe("---KVM---\nactive\n").kvm_installed);
     }
 
     #[test]

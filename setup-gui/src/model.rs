@@ -131,6 +131,12 @@ pub struct ProbeReport {
     pub libvirtd: String,
     /// 已定义的虚拟机数（virsh list --all）；None = 未能查询（无权限/未装 libvirt）
     pub vm_count: Option<u32>,
+    /// 时区（timedatectl，如 Asia/Shanghai）；空 = 未采集
+    pub timezone: String,
+    /// NTP 已同步（NTPSynchronized=yes）
+    pub ntp_synced: bool,
+    /// chronyc tracking 摘要（如 "Stratum=3 Leap=Normal"）；空 = chrony 未装/不可用
+    pub ntp_detail: String,
     pub checked_at: String,
 }
 
@@ -152,6 +158,19 @@ impl ProbeReport {
                 }
             }
         }
+    }
+
+    /// 摘要："时间: Asia/Shanghai · 已同步" / "时间: 未同步" / "时间: 未采集"
+    pub fn time_summary(&self) -> String {
+        if self.timezone.is_empty() && self.ntp_detail.is_empty() && !self.ntp_synced {
+            return "时间: 未采集".into();
+        }
+        let tz = if self.timezone.is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", self.timezone)
+        };
+        format!("时间: {tz}{}", if self.ntp_synced { "已同步" } else { "未同步" })
     }
 
     /// 摘要："Docker: 未安装" / "Docker 27.5.1 · 加速器: 已配/未配"
@@ -284,6 +303,10 @@ pub struct Machine {
     pub jump_via: Option<String>,
     /// 记住密码（默认不落盘）
     pub remember_password: bool,
+    /// 密码已存入系统钥匙串：state.json 里不留明文，启动时取回内存。
+    /// 旧 state.json 没有这个字段 → false（密码仍是明文，下次保存时自动迁入钥匙串）
+    #[serde(default)]
+    pub password_in_keychain: bool,
     pub notes: String,
     pub created_at: String,
 }
@@ -309,6 +332,7 @@ impl Machine {
             params: Default::default(),
             jump_via: None,
             remember_password: false,
+            password_in_keychain: false,
             notes: String::new(),
             created_at: crate::util::now_string(),
         }
@@ -355,7 +379,8 @@ impl Default for PatrolConfig {
 }
 
 /// kvm-create 完成时记下的 VM 登录凭据；用于清单“记录凭据”默认值回填。
-/// 与 Machine.auth 一样明文存 state.json（旧字段缺失时 serde 自动补空）。
+/// 密码落在系统钥匙串里（`password_in_keychain`），state.json 不留明文；
+/// 钥匙串不可用时才退回明文，与 Machine.auth 的口径一致。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct VmCreatedCred {
@@ -363,6 +388,7 @@ pub struct VmCreatedCred {
     pub vm_name: String,
     pub username: String,
     pub password: String,
+    pub password_in_keychain: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -389,8 +415,83 @@ impl AppState {
     }
 }
 
-/// 落盘前剔除未授权保存的密码
-fn sanitize(state: &mut AppState) {
+/// 把内存里的 state 与系统钥匙串对齐（启动时和每次落盘前各做一次）。三类密钥口径一致：
+/// 机器登录密码、VM 登录凭据、代理密码。
+/// * 要记住的密码写进钥匙串，并把 `*_in_keychain` 标记留在内存里——
+///   标记必须在内存里，用户取消「记住密码」时才知道该去删哪条；
+/// * 标记为真而内存里没有密码的（刚启动、或钥匙串曾不可用），从钥匙串取回；
+///   条目确实不在了才把标记落回 false，并给出警告；
+/// * 不再记住的机器，删掉钥匙串里的旧条目；
+/// * 钥匙串不可用时什么都不做：标记原样保留，密码以明文落盘（见 strip_secrets），
+///   等钥匙串恢复后下次启动仍能取回。
+pub(crate) fn sync_keychain(state: &mut AppState, store: &crate::secrets::Store) {
+    if !store.available() {
+        return;
+    }
+    let mut keep = std::collections::HashSet::new();
+    for m in &mut state.machines {
+        let key = crate::secrets::machine_key(&m.id);
+        if !m.remember_password {
+            if m.password_in_keychain {
+                store.delete(&key);
+                m.password_in_keychain = false;
+            }
+            continue;
+        }
+        if let AuthMethod::Password { password } = &mut m.auth {
+            if !password.is_empty() {
+                // 写失败时标记落回 false：新密码以明文落盘，绝不清掉一份没存进去的密码
+                m.password_in_keychain = store.set(&key, password);
+            } else if m.password_in_keychain {
+                match store.get(&key) {
+                    Some(pw) => *password = pw,
+                    None => {
+                        m.password_in_keychain = false;
+                        tracing::warn!("机器「{}」的密码在系统钥匙串里找不到，需要重新输入", m.name);
+                    }
+                }
+            }
+        } else {
+            m.password_in_keychain = false;
+        }
+        keep.insert(key);
+    }
+    for c in &mut state.vm_created_creds {
+        let key = crate::secrets::vm_key(&c.host_machine_id, &c.vm_name);
+        if !c.password.is_empty() {
+            c.password_in_keychain = store.set(&key, &c.password);
+        } else if c.password_in_keychain {
+            match store.get(&key) {
+                Some(pw) => c.password = pw,
+                None => {
+                    tracing::warn!("VM「{}」的登录密码在系统钥匙串里找不到", c.vm_name);
+                    c.password_in_keychain = false;
+                }
+            }
+        }
+        keep.insert(key);
+    }
+    let proxy = &mut state.settings.proxy;
+    if !proxy.password_plain.is_empty() {
+        proxy.password_in_keychain = store.set(crate::secrets::PROXY_KEY, &proxy.password_plain);
+    } else if proxy.password_in_keychain {
+        match store.get(crate::secrets::PROXY_KEY) {
+            Some(pw) => proxy.password_plain = pw,
+            None => {
+                tracing::warn!("代理密码在系统钥匙串里找不到，请到设置里重新填写");
+                proxy.password_in_keychain = false;
+            }
+        }
+    }
+    keep.insert(crate::secrets::PROXY_KEY.to_string());
+    // 本次会话写过、现在没人引用的条目（机器被删、VM 凭据被替换）顺手清掉
+    store.prune(&keep);
+}
+
+/// 落盘前作用在副本上：没勾「记住密码」的机器，密码一律剔除；已存进钥匙串的密码清空，
+/// JSON 里只留标记。钥匙串不可用时已记住的密码保持明文，与旧版行为一致。
+fn strip_secrets(state: &mut AppState, store: &crate::secrets::Store) {
+    let keychain = store.available();
     for m in &mut state.machines {
         if !m.remember_password {
             if let AuthMethod::Password { password } = &mut m.auth {
@@ -399,7 +500,25 @@ fn sanitize(state: &mut AppState) {
             if let AuthMethod::KeyFile { passphrase, .. } = &mut m.auth {
                 *passphrase = None;
             }
+            continue;
         }
+        if keychain && m.password_in_keychain {
+            if let AuthMethod::Password { password } = &mut m.auth {
+                password.clear();
+            }
+        }
+    }
+    if !keychain {
+        return;
+    }
+    for c in &mut state.vm_created_creds {
+        if c.password_in_keychain {
+            c.password.clear();
+        }
+    }
+    let proxy = &mut state.settings.proxy;
+    if proxy.password_in_keychain {
+        proxy.password_plain.clear();
     }
 }
 
@@ -412,19 +531,211 @@ pub fn state_file_path() -> std::path::PathBuf {
 }
 
 pub fn load_state(path: &Path) -> AppState {
-    match std::fs::read_to_string(path) {
+    let mut state = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
             eprintln!("[warn] state.json 解析失败({e})，使用全新状态");
             AppState::default()
         }),
         Err(_) => AppState::default(),
-    }
+    };
+    // 旧版的明文 state.json 在这里就能用；密码会在下次保存时迁入钥匙串
+    sync_keychain(&mut state, crate::secrets::store());
+    state
 }
 
+/// 落盘。调用方先用 sync_keychain 把内存里的 state 与钥匙串对齐，再把自己的副本交进来；
+/// 这里只负责把不该落盘的密码从副本上抹掉。
 pub fn save_state(path: &Path, mut state: AppState) -> std::io::Result<()> {
-    sanitize(&mut state);
+    strip_secrets(&mut state, crate::secrets::store());
     let tmp = path.with_extension("json.tmp");
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     std::fs::write(&tmp, serde_json::to_string_pretty(&state).unwrap_or_default())?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(id: &str, pw: &str, remember: bool) -> Machine {
+        let mut m = Machine::new("t", "127.0.0.1");
+        m.id = id.into();
+        m.auth = AuthMethod::Password { password: pw.into() };
+        m.remember_password = remember;
+        m
+    }
+
+    fn sample_state() -> AppState {
+        let mut st = AppState::default();
+        st.machines = vec![machine("m1", "pw-one", true), machine("m2", "pw-two", false)];
+        st.vm_created_creds.push(VmCreatedCred {
+            host_machine_id: "m1".into(),
+            vm_name: "vm1".into(),
+            username: "dev".into(),
+            password: "vm-pass".into(),
+            password_in_keychain: false,
+        });
+        st.settings.proxy.password_plain = "proxy-pass".into();
+        st
+    }
+
+    /// 模拟 App 的保存流程：先与钥匙串对齐（作用在内存里的 state 上），再落盘副本
+    fn save_json(st: &mut AppState, store: &crate::secrets::Store) -> String {
+        sync_keychain(st, store);
+        let mut copy = st.clone();
+        strip_secrets(&mut copy, store);
+        serde_json::to_string(&copy).unwrap()
+    }
+
+    /// 模拟启动：读盘 + 与钥匙串对齐
+    fn load_json(json: &str, store: &crate::secrets::Store) -> AppState {
+        let mut st: AppState = serde_json::from_str(json).unwrap();
+        sync_keychain(&mut st, store);
+        st
+    }
+
+    // 三类密钥（机器密码 / VM 凭据 / 代理密码）落盘后都不以明文出现，重新加载后回到内存
+    #[test]
+    fn secrets_move_to_keychain_and_come_back() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+
+        let json = save_json(&mut st, &store);
+        assert!(!json.contains("pw-one"), "remembered password must not be in state.json: {json}");
+        assert!(!json.contains("pw-two"), "not-remembered password must not be in state.json");
+        assert!(!json.contains("vm-pass"), "VM password must not be in state.json");
+        assert!(!json.contains("proxy-pass"), "proxy password must not be in state.json");
+        assert!(st.machines[0].password_in_keychain, "the marker stays in memory");
+        assert_eq!(st.machines[0].login_password(), Some("pw-one"), "memory keeps the password");
+
+        let reloaded = load_json(&json, &store);
+        assert_eq!(reloaded.machines[0].login_password(), Some("pw-one"));
+        assert_eq!(reloaded.vm_created_creds[0].password, "vm-pass");
+        assert_eq!(reloaded.settings.proxy.password_plain, "proxy-pass");
+        // 没勾「记住密码」的机器：密码不落盘，取回后也仍是空
+        assert_eq!(reloaded.machines[1].login_password(), Some(""));
+        assert!(!reloaded.machines[1].password_in_keychain);
+    }
+
+    // 取消「记住密码」：明文剔除，钥匙串里的旧条目一并清掉
+    #[test]
+    fn unremembering_removes_the_keychain_entry() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        save_json(&mut st, &store);
+        let key = crate::secrets::machine_key("m1");
+        assert_eq!(store.get(&key).as_deref(), Some("pw-one"));
+
+        st.machines[0].remember_password = false;
+        let json = save_json(&mut st, &store);
+        assert!(!json.contains("pw-one"));
+        assert_eq!(store.get(&key), None, "the stale credential is deleted from the keychain");
+    }
+
+    // 机器被删、VM 凭据被替换：本次会话写过的孤儿条目要清掉，仍在引用的保留
+    #[test]
+    fn prune_removes_orphans_written_this_session() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        save_json(&mut st, &store);
+        st.machines.retain(|m| m.id != "m1");
+        st.vm_created_creds.clear();
+        save_json(&mut st, &store);
+        assert_eq!(store.get(&crate::secrets::machine_key("m1")), None);
+        assert_eq!(store.get(&crate::secrets::vm_key("m1", "vm1")), None);
+        assert_eq!(
+            store.get(crate::secrets::PROXY_KEY).as_deref(),
+            Some("proxy-pass"),
+            "still-referenced entries stay"
+        );
+    }
+
+    // 换了密码：钥匙串与内存同步更新，磁盘上仍无明文
+    #[test]
+    fn changed_password_is_rewritten_in_keychain() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        save_json(&mut st, &store);
+        st.machines[0].auth = AuthMethod::Password { password: "pw-new".into() };
+        let json = save_json(&mut st, &store);
+        assert!(!json.contains("pw-new"));
+        assert_eq!(load_json(&json, &store).machines[0].login_password(), Some("pw-new"));
+    }
+
+    // 钥匙串不可用：行为与旧版一致——记住的密码明文落盘，没记住的剔除，标记不动
+    #[test]
+    fn unavailable_keychain_falls_back_to_plaintext() {
+        let store = crate::secrets::Store::open_unavailable();
+        let mut st = sample_state();
+        st.machines[0].password_in_keychain = true; // 之前存过
+        st.machines[0].auth = AuthMethod::Password { password: String::new() };
+        let json = save_json(&mut st, &store);
+        assert!(st.machines[0].password_in_keychain, "marker kept for when the keychain returns");
+        assert!(!json.contains("pw-two"), "not-remembered passwords are still stripped");
+        assert!(
+            json.contains("vm-pass") && json.contains("proxy-pass"),
+            "other secrets stay plaintext, exactly as before"
+        );
+        let reloaded: AppState = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.machines[0].password_in_keychain);
+    }
+
+    // 旧版 state.json（明文、无标记）直接可用，首次保存即迁入钥匙串
+    #[test]
+    fn legacy_plaintext_state_migrates_on_first_save() {
+        let mut legacy = sample_state();
+        legacy.machines.truncate(1);
+        legacy.vm_created_creds.clear();
+        // 抹掉新字段，模拟旧版 JSON
+        let legacy_json = serde_json::to_string(&legacy)
+            .unwrap()
+            .replace("\"password_in_keychain\":false", "\"_legacy\":0");
+        assert!(!legacy_json.contains("password_in_keychain"));
+
+        let store = crate::secrets::Store::open_memory();
+        let mut st: AppState = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(st.machines[0].login_password(), Some("pw-one"));
+        assert!(!st.machines[0].password_in_keychain);
+
+        let json = save_json(&mut st, &store);
+        assert!(!json.contains("pw-one"), "migrated out of state.json on first save");
+        assert_eq!(load_json(&json, &store).machines[0].login_password(), Some("pw-one"));
+    }
+
+    // 换了密码但钥匙串写不进去：新密码以明文落盘、标记落回 false，绝不清掉一份没存进去的密码
+    #[test]
+    fn failed_keychain_write_keeps_the_new_password_in_plaintext() {
+        struct Failing;
+        impl crate::secrets::Backend for Failing {
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                Err("simulated failure".into())
+            }
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let store = crate::secrets::Store::from_backend(std::sync::Arc::new(Failing));
+        let mut st = AppState::default();
+        st.machines = vec![machine("m1", "new-pass", true)];
+        st.machines[0].password_in_keychain = true; // 之前存过旧密码
+        let json = save_json(&mut st, &store);
+        assert!(json.contains("new-pass"), "a password that could not be stored must not be wiped: {json}");
+        assert!(!st.machines[0].password_in_keychain, "marker drops so the plaintext is used");
+    }
+
+    // 标记为真、钥匙串里却没有这条（被人工删了）：标记落回 false，内存里保持空密码
+    #[test]
+    fn missing_keychain_entry_clears_the_marker() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        let json = save_json(&mut st, &store);
+        store.delete(&crate::secrets::machine_key("m1"));
+        let reloaded = load_json(&json, &store);
+        assert!(!reloaded.machines[0].password_in_keychain);
+        assert_eq!(reloaded.machines[0].login_password(), Some(""));
+        assert_eq!(reloaded.vm_created_creds[0].password, "vm-pass", "other entries are unaffected");
+    }
 }

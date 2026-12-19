@@ -21,6 +21,9 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 egui = "0.38"
 rfd = "0.18.0"
+# 系统钥匙串（Windows 凭据管理器）：已保存的密码不落 state.json。
+# 只开 v1 接口；存储后端由该 crate 按平台条件编译，Windows 上只编入凭据管理器
+keyring = { version = "4.2", default-features = false, features = ["v1"] }
 # ring 后端：避免 aws-lc-sys 在 Windows 上要求 NASM
 russh = { version = "0.66.2", default-features = false, features = [
     "ring",

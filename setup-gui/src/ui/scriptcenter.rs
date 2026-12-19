@@ -49,6 +49,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     ScriptName::SetupDeb,
                     ScriptName::SetupRhel,
                     ScriptName::SetupIp,
+                    ScriptName::SetupTime,
                     ScriptName::SetupProxy,
                     ScriptName::KvmSetup,
                     ScriptName::K8sOps,
