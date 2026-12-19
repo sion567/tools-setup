@@ -8,6 +8,7 @@ pub mod ops;
 pub mod kvm;
 pub mod logs;
 pub mod machines;
+pub(crate) mod machine_combo;
 pub mod scriptcenter;
 pub mod settings;
 pub mod wizard;
