@@ -11,8 +11,8 @@
 #        1)阿里 2)清华 3)中科大 4)download.docker.com(官方)
 #   sudo bash setup-deb.sh k8s [-k 1.34]            # 装 kubelet/kubeadm/kubectl
 #   sudo bash setup-deb.sh runtime                  # containerd 配置(必做!)
-#   sudo bash setup-deb.sh init [-a IP] [-c CIDR] [--disable-swap]
-#   sudo bash setup-deb.sh cni | join | status | reset [-y] | version | help
+#   sudo bash setup-deb.sh init [-a IP] [-c CIDR] [--hostname NAME] [--disable-swap]
+#   sudo bash setup-deb.sh cni [flannel|calico] [-c CIDR] | join | status | reset [-y] | version | help
 #
 # 支持发行版: Ubuntu 18.04+ / Debian 11+（含 ID_LIKE 衍生版识别）
 # Debian 10 及更老不支持（安全源命名规则不同）
@@ -31,6 +31,9 @@ K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+# 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
+# 块默认注释，do_cni 里做了放开+改网段的兼容处理
+CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
 # 调试模式: sudo DEBUG=1 bash setup-deb.sh <action> ...
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -342,7 +345,7 @@ do_k8s() {
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
-            -k) series=$2; shift 2 ;;
+            -k) series=$2; shift ;;
             *) die "k8s: unknown option $1" ;;
         esac
         shift
@@ -460,7 +463,7 @@ do_k8s_update() {
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
-            -k) series=$2; shift 2 ;;
+            -k) series=$2; shift ;;
             *) die "k8s-update: unknown option $1" ;;
         esac
         shift
@@ -511,16 +514,30 @@ do_runtime() {
 do_init() {
     need_root "$@"
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
-    local advertise="" cidr="10.244.0.0/16" disable_swap=0
+    local advertise="" cidr="10.244.0.0/16" disable_swap=0 hostname=""
     while [ $# -gt 0 ]; do
         case $1 in
-            -a) advertise=$2; shift 2 ;;
-            -c) cidr=$2; shift 2 ;;
+            -a) advertise=$2; shift ;;
+            -c) cidr=$2; shift ;;
+            --hostname) hostname=$2; shift ;;
             --disable-swap) disable_swap=1 ;;
-            *) die "init: unknown option $1 (supported: -a IP, -c CIDR, --disable-swap)" ;;
+            *) die "init: unknown option $1 (supported: -a IP, -c CIDR, --hostname NAME, --disable-swap)" ;;
         esac
         shift
     done
+
+    # 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
+    # k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
+    if [ -n "$hostname" ]; then
+        [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+            || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
+        if [ "$(hostname)" = "$hostname" ]; then
+            echo "hostname already '$hostname', unchanged"
+        else
+            hostnamectl set-hostname "$hostname"
+            echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
+        fi
+    fi
 
     # swap: kubeadm 硬要求关闭；默认不自动动系统，需显式授权
     if [ -n "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
@@ -564,24 +581,84 @@ EOF
 
     echo ""
     echo "[ok] control plane initialized. Next:"
-    echo "  1) sudo bash $0 cni        (install flannel network plugin)"
+    echo "  1) sudo bash $0 cni        (install CNI: flannel | calico)"
     echo "  2) kubectl get nodes       (Ready after CNI is up)"
     echo "  3) workers: run docker + k8s + runtime on them, then: sudo bash $0 join"
 }
 
-# ---------- cni: 安装 flannel ----------
+# ---------- cni: 网络插件（flannel 默认 / calico 生产可选） ----------
+# pod 网段来源: -c 显式 > 集群实际值(kubeadm-config CM / 节点 podCIDR) > 默认 10.244.0.0/16。
+# 自动读集群是为了跟 init -c 对齐——让用户手填必然出现两边不一致的坑
+cluster_pod_cidr() {
+    local kcidr
+    kcidr=$(kubectl -n kube-system get cm kubeadm-config \
+        -o jsonpath='{.data.ClusterConfiguration}' 2>/dev/null \
+        | grep -E '^[[:space:]]*podSubnet:' | awk '{print $2}' | head -n1) || true
+    [ -n "$kcidr" ] \
+        || kcidr=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}' 2>/dev/null) || true
+    printf '%s' "$kcidr"
+}
+
 do_cni() {
     need_root "$@"
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
+    local plugin="flannel" cidr=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            flannel|calico) plugin=$1 ;;
+            -c) cidr=$2; shift ;;
+            *) die "cni: unknown option $1 (usage: cni [flannel|calico] [-c CIDR])" ;;
+        esac
+        shift
+    done
+
+    local detected
+    detected=$(cluster_pod_cidr)
+    if [ -n "$cidr" ]; then
+        if [ -n "$detected" ] && [ "$cidr" != "$detected" ]; then
+            echo "[warn] -c $cidr differs from cluster pod CIDR $detected (init -c?)"
+        fi
+    elif [ -n "$detected" ]; then
+        cidr="$detected"
+    else
+        cidr="10.244.0.0/16"
+        echo "[warn] cannot read cluster pod CIDR (init done?); assuming $cidr"
+    fi
+
     use_apt_proxy
-    local f=/tmp/kube-flannel.yml
-    curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
-        || die "download failed: $CNI_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
-    kubectl apply -f "$f"
-    echo ""
-    echo "[ok] flannel applied. Check readiness:"
-    echo "  kubectl get nodes    # STATUS should become Ready in ~1 min"
-    echo "  kubectl get pods -A  # kube-flannel pods should be Running"
+    local f
+    if [ "$plugin" = "flannel" ]; then
+        f=/tmp/kube-flannel.yml
+        curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
+            || die "download failed: $CNI_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
+        sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
+        grep -Fq "\"Network\": \"${cidr}\"" "$f" \
+            || die "flannel CIDR patch failed (manifest layout changed?)"
+        kubectl apply -f "$f"
+        echo ""
+        echo "[ok] flannel applied (pod CIDR $cidr). Check readiness:"
+        echo "  kubectl get nodes    # STATUS should become Ready in ~1 min"
+        echo "  kubectl get pods -A  # kube-flannel pods should be Running"
+    else
+        f=/tmp/calico.yaml
+        curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
+            || die "download failed: $CALICO_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
+        # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
+        # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
+        # 集群实际网段。该字符串在清单里全文唯一，sed 安全
+        sed -i -E \
+            -e 's|^([[:space:]]*)# (- name: CALICO_IPV4POOL_CIDR)$|\1\2|' \
+            -e 's|^([[:space:]]*)#[[:space:]]+(value: "192\.168\.0\.0/16")$|\1  \2|' \
+            -e "s|^([[:space:]]*)value: \"192\.168\.0\.0/16\"\$|\1value: \"${cidr}\"|" \
+            "$f"
+        grep -Fq "value: \"${cidr}\"" "$f" \
+            || die "calico CALICO_IPV4POOL_CIDR patch failed (manifest layout changed?)"
+        kubectl apply -f "$f"
+        echo ""
+        echo "[ok] calico applied (pod CIDR $cidr). Wait 3-5 min:"
+        echo "  kubectl get pods -n calico-system   # calico-node all Running"
+        echo "  kubectl get nodes                   # Ready"
+    fi
 }
 
 # ---------- join: 打印 worker 加入命令 ----------
@@ -641,8 +718,8 @@ Usage: sudo bash setup-deb.sh <action> [options]
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
   k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime                configure containerd (SystemdCgroup + China pause image)
-  init [-a IP] [-c CIDR] [--disable-swap]   initialize the control plane
-  cni                    apply flannel network plugin
+  init [-a IP] [-c CIDR] [--hostname N] [--disable-swap]   initialize the control plane
+  cni [flannel|calico]   apply CNI (default flannel; calico = NetworkPolicy)
   join                   print worker join command
   status                 show nodes and kubelet state
   reset [-y]             destroy the cluster on this node

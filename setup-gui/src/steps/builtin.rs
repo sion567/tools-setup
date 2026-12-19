@@ -829,12 +829,14 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             order: 70,
             families: both.clone(),
             roles: vec![Role::ControlPlane],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-            template: "bash {script} init {advertise} {cidr} {disable_swap} {disable_firewall} {selinux_permissive}".into(),
+            template: "bash {script} init {advertise} {cidr} {hostname} {disable_swap} {disable_firewall} {selinux_permissive}".into(),
             params: vec![
                 ParamDef::text("advertise", "advertise IP", "", Some("-a"), false)
                     .with_help("多网卡/多 IP 时指定 apiserver 广播地址"),
                 ParamDef::text("cidr", "Pod CIDR", "10.244.0.0/16", Some("-c"), false)
-                    .with_help("与 flannel 默认段一致"),
+                    .with_help("与 flannel 默认段一致；CNI 步骤会自动读取这个配置"),
+                ParamDef::text("hostname", "主机名", "", Some("--hostname"), false)
+                    .with_help("留空不改。k8s Node 名=主机名，各节点必须唯一（云镜像默认全同名，不设 worker join 会撞名）"),
                 ParamDef::checkbox("disable_swap", "关闭 swap", true, "--disable-swap"),
                 ParamDef::checkbox("disable_firewall", "关闭 firewalld（RHEL 系）", false, "--disable-firewall")
                     .with_help("firewalld 激活时必须勾选，否则 init 拒绝执行"),
@@ -852,19 +854,22 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- CNI ----
         StepDef {
             id: "cni".into(),
-            title: "安装 flannel (CNI)".into(),
+            title: "安装 CNI (flannel/calico)".into(),
             order: 80,
             families: both.clone(),
             roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-            template: "bash {script} cni".into(),
-            params: vec![],
+            template: "bash {script} cni {cni}".into(),
+            params: vec![
+                ParamDef::select("cni", "网络插件", &[("flannel", "flannel（轻量；无网络策略）"), ("calico", "calico（生产；支持 NetworkPolicy）")], 0)
+                    .with_help("pod 网段自动读取 init 时的配置；生产建议 calico"),
+            ],
             needs_root: true,
             pty: false,
             confirm_token: None,
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "kubectl apply flannel；节点 ~1 分钟后 Ready".into(),
+            description: "flannel 开箱即用；calico 生产用（含 NetworkPolicy）。节点 ~1-5 分钟后 Ready".into(),
             native: false,
         },
         // ---- join（控制面侧：生成命令）----
@@ -1163,8 +1168,52 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_upgrade_node.description = "kubeadm upgrade node + 装新 kubelet/kubectl + 重启 kubelet；\
         控制面必须先升（upgrade-control）".into();
 
+    // ---- 应用级排查（只读三件套 + 删除；凭据同 drain: admin.conf/KUBECONFIG）----
+    let mut kops_pods = kops("kops-pods", "K8s Pod 列表", 250);
+    kops_pods.template = "bash {script} pods {ns}".into();
+    kops_pods.params = vec![ParamDef::text("ns", "命名空间", "", Some("-n"), false)
+        .with_help("留空=全部命名空间")];
+    kops_pods.description = "kubectl get pods -o wide（带 IP/节点列）；先看列表再用详情/日志定位".into();
+
+    let mut kops_describe = kops("kops-describe", "K8s 资源详情", 251);
+    kops_describe.template = "bash {script} describe {type} {name} {ns}".into();
+    kops_describe.params = vec![
+        ParamDef::text("type", "资源类型", "", None, true)
+            .with_help("pod / svc / deploy / node / ns / cm ...（支持缩写）"),
+        ParamDef::text("name", "资源名", "", None, true),
+        ParamDef::text("ns", "命名空间", "", Some("-n"), false),
+    ];
+    kops_describe.description = "kubectl describe 原样输出；Events 在最下面，排障先看它".into();
+
+    let mut kops_logs = kops("kops-logs", "K8s Pod 日志", 252);
+    kops_logs.template = "bash {script} logs {pod} {ns} {container} {tail} {previous}".into();
+    kops_logs.params = vec![
+        ParamDef::text("pod", "Pod 名", "", None, true),
+        ParamDef::text("ns", "命名空间", "", Some("-n"), false),
+        ParamDef::text("container", "容器名", "", Some("-c"), false)
+            .with_help("多容器 Pod 必填；单容器留空"),
+        ParamDef::text("tail", "尾部行数", "200", Some("--tail"), false),
+        ParamDef::checkbox("previous", "看上一次崩溃实例 (--previous)", false, "--previous")
+            .with_help("CrashLoopBackOff 时看上次挂掉前的日志"),
+    ];
+    kops_logs.description = "kubectl logs（截尾输出，适配任务日志面板）；实时跟踪 -f 请 SSH 到节点直接敲".into();
+
+    let mut kops_delete = kops("kops-delete", "K8s 删除资源 ⚠️", 253);
+    kops_delete.template = "bash {script} delete {type} {name} {ns}".into();
+    kops_delete.params = vec![
+        ParamDef::text("type", "资源类型", "", None, true)
+            .with_help("pod / svc / deploy / ...（删 namespace 会连带全部资源）"),
+        ParamDef::text("name", "资源名", "", None, true),
+        ParamDef::text("ns", "命名空间", "", Some("-n"), false),
+    ];
+    kops_delete.pty = true;
+    kops_delete.confirm_token = Some("delete".into());
+    kops_delete.danger = Danger::Destructive;
+    kops_delete.description = "kubectl delete（GUI 代答确认词 delete）；删 deploy/ns 会连带终止其下 Pod".into();
+
     v.extend([kops_status, kops_backup, kops_restore, kops_certs_check, kops_certs_renew,
-              kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node]);
+              kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node,
+              kops_pods, kops_describe, kops_logs, kops_delete]);
 
     // ---- KVM 系列（apt 系与 dnf/yum 系宿主机，x86_64 / aarch64）----
     // 基础四步（check/oslist/osdb-update/install）在装机向导展示；其余由 KVM 管理页使用。
@@ -1555,6 +1604,61 @@ mod tests {
         assert!(deb.contains("--disable-swap"));
         let rhel = command_for(&init, &p, Some(&distro(Some(Family::Rhel), "almalinux"))).unwrap();
         assert!(rhel.contains("--disable-firewall --selinux-permissive"), "{rhel}");
+    }
+
+    #[test]
+    fn init_hostname_optional() {
+        let init = builtin_steps().into_iter().find(|s| s.id == "init").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("cidr".into(), "10.244.0.0/16".into());
+        p.insert("disable_swap".into(), "true".into());
+        let deb = command_for(&init, &p, Some(&distro(Some(Family::Deb), "ubuntu"))).unwrap();
+        assert!(!deb.contains("--hostname"), "未填主机名时不应出现 flag: {deb}");
+        p.insert("hostname".into(), "k8s-master".into());
+        let rhel = command_for(&init, &p, Some(&distro(Some(Family::Rhel), "rocky"))).unwrap();
+        assert!(rhel.contains("--hostname"), "{rhel}");
+        assert!(rhel.contains("k8s-master"), "{rhel}");
+    }
+
+    #[test]
+    fn cni_selects_plugin() {
+        let cni = builtin_steps().into_iter().find(|s| s.id == "cni").unwrap();
+        let pv = |v: &str| -> BTreeMap<String, String> {
+            [("cni", v)].into_iter().map(|(k, s)| (k.to_string(), s.to_string())).collect()
+        };
+        let deb = command_for(&cni, &pv("flannel"), Some(&distro(Some(Family::Deb), "ubuntu"))).unwrap();
+        assert!(deb.ends_with("cni flannel"), "{deb}");
+        let rhel = command_for(&cni, &pv("calico"), Some(&distro(Some(Family::Rhel), "rocky"))).unwrap();
+        assert!(rhel.ends_with("cni calico"), "{rhel}");
+    }
+
+    #[test]
+    fn kops_app_ops_steps() {
+        let step = |id: &str| builtin_steps().into_iter().find(|s| s.id == id).unwrap();
+        let m = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+            kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        // describe: 类型+名+ns 三段拼装
+        let d = step("kops-describe");
+        let cmd = command_for(&d, &m(&[("type", "pod"), ("name", "nginx-0"), ("ns", "web")]),
+                              Some(&distro(None, "ubuntu"))).unwrap();
+        assert!(cmd.contains("describe pod nginx-0 -n web"), "{cmd}");
+        // logs: 可选项全空时塌缩，只剩 pod + --tail
+        let l = step("kops-logs");
+        let cmd2 = command_for(&l, &m(&[("pod", "nginx-0"), ("tail", "200"), ("previous", "false")]),
+                               None).unwrap();
+        assert!(cmd2.contains("logs nginx-0 --tail 200"), "{cmd2}");
+        assert!(!cmd2.contains("-f"), "logs 步骤不得带 follow 模式: {cmd2}");
+        // delete: 高危协议与 drain/restore 一致（PTY + 确认词）
+        let del = step("kops-delete");
+        assert_eq!(del.confirm_token.as_deref(), Some("delete"));
+        assert!(del.pty);
+        let cmd3 = command_for(&del, &m(&[("type", "deployment"), ("name", "nginx")]), None).unwrap();
+        assert!(cmd3.contains("delete deployment nginx"), "{cmd3}");
+        // pods: ns 留空 = 全部命名空间
+        let p = step("kops-pods");
+        let cmd4 = command_for(&p, &m(&[("ns", "")]), None).unwrap();
+        assert!(cmd4.ends_with("pods"), "{cmd4}");
     }
 
     #[test]

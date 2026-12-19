@@ -1784,8 +1784,8 @@ do_natrange() {
     while [ $# -gt 0 ]; do
         case $1 in
             -y) assume=1 ;;
-            --dhcp-start) dstart=$2; shift 2 ;;
-            --dhcp-end) dend=$2; shift 2 ;;
+            --dhcp-start) dstart=$2; shift ;;
+            --dhcp-end) dend=$2; shift ;;
             *) if [ -z "$cidr" ]; then cidr=$1; else die "natrange: unexpected extra arg $1"; fi ;;
         esac
         shift
@@ -2294,7 +2294,7 @@ do_clone() {
     local src="" new="" force=0
     while [ $# -gt 0 ]; do
         case $1 in
-            -n) new=$2; shift 2 ;;
+            -n) new=$2; shift ;;
             -y) force=1 ;;
             *) if [ -z "$src" ]; then src=$1; else die "usage: clone <src> -n <new> [-y]"; fi ;;
         esac

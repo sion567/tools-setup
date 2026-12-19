@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # ============================================================
-# setup-rhel.sh —— RHEL 系(Rocky/AlmaLinux) 工具链
+# setup-rhel.sh —— RHEL 系(Rocky/AlmaLinux/Fedora) 工具链
 #                 dnf/yum 换源 + Docker + Kubernetes
 #
 # 等价于 apt 系的 apt-mirror.sh + install-docker.sh + install-k8s.sh。
-# 支持: Rocky Linux 8/9、AlmaLinux 8/9（CentOS Stream 部分兼容）。
+# 支持: Rocky Linux 8/9、AlmaLinux 8/9（CentOS Stream 部分兼容）、Fedora 39+。
 # RHEL 本体需要订阅，不在支持范围。
+# Fedora 支持面较窄: mirror/docker 及 dnf 维护类动作（index-update/update/
+# kernel-update/docker-update）；k8s/k8s-update 仍限 RHEL 系——dnf5（Fedora 41+）
+# 删了 --disableexcludes 旗标，且 pkgs.k8s.io 的 el 包在 Fedora 上未验证。
 #
 # 用法:
 #   sudo bash setup-rhel.sh mirror [1|2|3|域名]    # 基础仓库换国内镜像
 #   sudo bash setup-rhel.sh docker [1|2|3|域名] [--test]   # 装 Docker CE
 #   sudo bash setup-rhel.sh k8s [-k 1.34]          # 装 kubelet/kubeadm/kubectl
 #   sudo bash setup-rhel.sh runtime                # containerd 配置(必做!)
-#   sudo bash setup-rhel.sh init [-a IP] [-c CIDR] [--disable-swap]
-#                                  [--disable-firewall] [--selinux-permissive]
-#   sudo bash setup-rhel.sh cni | join | status
+#   sudo bash setup-rhel.sh init [-a IP] [-c CIDR] [--hostname NAME]
+#                                  [--disable-swap] [--disable-firewall] [--selinux-permissive]
+#   sudo bash setup-rhel.sh cni [flannel|calico] [-c CIDR]   # flannel 默认; 网段自动读集群
+#   sudo bash setup-rhel.sh join | status
 #   sudo bash setup-rhel.sh reset [-y] | version | help
 #
 # RHEL 系和 apt 系的三条通道对照:
@@ -33,6 +37,9 @@ K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+# 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
+# 块默认注释，do_cni 里做了放开+改网段的兼容处理
+CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
 # 调试模式: sudo DEBUG=1 bash setup-rhel.sh <action> ...
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -81,7 +88,7 @@ use_env_proxy() {
 }
 
 # ---------- 识别发行版 ----------
-detect_distro() { # $1=1 时仅本函数放行 Fedora（换源用；其他动作仍不支持）
+detect_distro() { # $1=1 时放行 Fedora（mirror/docker 与 dnf 维护类动作；k8s 系列仍不支持）
     local allow_fedora=${1:-0}
     [ -r /etc/os-release ] || die "/etc/os-release not found"
     . /etc/os-release
@@ -90,8 +97,8 @@ detect_distro() { # $1=1 时仅本函数放行 Fedora（换源用；其他动作
         rocky|almalinux|rhel|centos) ;;
         fedora)
             [ "$allow_fedora" = "1" ] \
-                || die "Rocky/AlmaLinux/RHEL/CentOS only, detected: $DIST ${VERSION_ID:-}" ;;
-        *) die "Rocky/AlmaLinux/RHEL/CentOS only, detected: $DIST ${VERSION_ID:-}" ;;
+                || die "Fedora supports mirror/docker/index-update/update/kernel-update/docker-update only (k8s needs dnf4 distros), detected: $DIST ${VERSION_ID:-}" ;;
+        *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: $DIST ${VERSION_ID:-}" ;;
     esac
     MAJOR="${VERSION_ID%%.*}"
     [[ "$MAJOR" =~ ^[0-9]+$ ]] || die "Cannot parse VERSION_ID"
@@ -215,7 +222,7 @@ do_mirror() {
 # ---------- docker ----------
 do_docker() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     local arg="" test=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -226,21 +233,30 @@ do_docker() {
     done
     pick_mirror "$arg"
 
-    # RHEL 系的 docker-ce 仓库统一挂在 centos 路径下(Rocky/Alma 二进制兼容)
-    local repo_url="https://download.docker.com/linux/centos/docker-ce.repo"
-    if [ -n "$MIRROR" ]; then
-        repo_url="https://${MIRROR}/docker-ce/linux/centos/docker-ce.repo"
-    fi
+    # RHEL 系的 docker-ce 仓库统一挂在 centos 路径下(Rocky/Alma 二进制兼容)；
+    # Fedora 用官方 fedora 路径——centos 路径下没有 fedora 的 $releasever 目录(44 等)，
+    # 直接套会 404。官方与国内三大镜像站均有 linux/fedora/docker-ce.repo。
+    # 两种 URL 布局: 官方是 /linux/<dir>/，镜像站是 /docker-ce/linux/<dir>/。
+    # GUI 的"官方源"选项(4)对 rhel 家族会把 download.docker.com 当自定义镜像域名传过来，
+    # 必须特判回官方布局（download.docker.com/docker-ce/... 实测 404）
+    local dl_dir="centos"
+    [ "$DIST" = "fedora" ] && dl_dir="fedora"
+    local repo_url
+    case $MIRROR in
+        ""|download.docker.com)
+            repo_url="https://download.docker.com/linux/${dl_dir}/docker-ce.repo"
+            ;;
+        *)
+            repo_url="https://${MIRROR}/docker-ce/linux/${dl_dir}/docker-ce.repo"
+            ;;
+    esac
 
     echo "Fetching docker-ce repo: $repo_url"
     use_env_proxy
     curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
-    # 从官方文件来的才需要指向镜像; 镜像站的 repo 文件已经自带正确 baseurl
-    if [ "$repo_url" = "https://download.docker.com/linux/centos/docker-ce.repo" ] && [ -n "$MIRROR" ]; then
-        sed -i "s|https://download.docker.com|https://${MIRROR}/docker-ce|g" /etc/yum.repos.d/docker-ce.repo
-    fi
+    # 镜像站的 repo 文件已自带指向镜像站的 baseurl，官方文件本来就指官方——无需改写
 
     "$(PKG)" makecache
     "$(PKG)" install -y docker-ce docker-ce-cli containerd.io \
@@ -308,7 +324,7 @@ do_k8s() {
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
-            -k) series=$2; shift 2 ;;
+            -k) series=$2; shift ;;
             *) die "k8s: unknown option $1" ;;
         esac
         shift
@@ -329,7 +345,7 @@ do_k8s() {
 # ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
 do_index_update() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     echo "Refreshing package index (dnf makecache) ..."
     "$(PKG)" makecache
 
@@ -340,7 +356,7 @@ do_index_update() {
 # ---------- update: 系统软件包更新（不含内核） ----------
 do_update() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
     "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
 
@@ -351,7 +367,7 @@ do_update() {
 # ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
 do_kernel_update() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     echo "Updating kernel packages ..."
     "$(PKG)" -y update 'kernel*'
 
@@ -363,7 +379,7 @@ do_kernel_update() {
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
 do_docker_update() {
     need_root "$@"
-    detect_distro
+    detect_distro 1
     echo "Upgrading Docker CE packages to latest ..."
     "$(PKG)" update -y docker-ce docker-ce-cli containerd.io \
         || die "docker update failed (if Docker was not installed via this script, run 'docker' first)"
@@ -380,7 +396,7 @@ do_k8s_update() {
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
-            -k) series=$2; shift 2 ;;
+            -k) series=$2; shift ;;
             *) die "k8s-update: unknown option $1" ;;
         esac
         shift
@@ -422,12 +438,13 @@ do_runtime() {
 do_init() {
     need_root "$@"
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
-    local advertise="" cidr="10.244.0.0/16"
+    local advertise="" cidr="10.244.0.0/16" hostname=""
     local disable_swap=0 disable_fw=0 selinux=0
     while [ $# -gt 0 ]; do
         case $1 in
-            -a) advertise=$2; shift 2 ;;
-            -c) cidr=$2; shift 2 ;;
+            -a) advertise=$2; shift ;;
+            -c) cidr=$2; shift ;;
+            --hostname) hostname=$2; shift ;;
             --disable-swap) disable_swap=1 ;;
             --disable-firewall) disable_fw=1 ;;
             --selinux-permissive) selinux=1 ;;
@@ -435,6 +452,19 @@ do_init() {
         esac
         shift
     done
+
+    # 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
+    # k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
+    if [ -n "$hostname" ]; then
+        [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+            || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
+        if [ "$(hostname)" = "$hostname" ]; then
+            echo "hostname already '$hostname', unchanged"
+        else
+            hostnamectl set-hostname "$hostname"
+            echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
+        fi
+    fi
 
     # RHEL 系特有: firewalld 默认开启，会拦 6443/10250 等端口
     if systemctl is-active --quiet firewalld 2>/dev/null; then
@@ -498,24 +528,85 @@ EOF
 
     echo ""
     echo "[ok] control plane initialized. Next:"
-    echo "  1) sudo bash $0 cni      (flannel)"
+    echo "  1) sudo bash $0 cni      (flannel | calico)"
     echo "  2) kubectl get nodes     (Ready after CNI)"
     echo "  3) workers: mirror + docker + k8s + runtime, then: sudo bash $0 join"
 }
 
-# ---------- cni / join / status / reset ----------
+# ---------- cni: 网络插件（flannel 默认 / calico 生产可选） ----------
+# pod 网段来源: -c 显式 > 集群实际值(kubeadm-config CM / 节点 podCIDR) > 默认 10.244.0.0/16。
+# 自动读集群是为了跟 init -c 对齐——让用户手填必然出现两边不一致的坑
+cluster_pod_cidr() {
+    local kcidr
+    kcidr=$(kubectl -n kube-system get cm kubeadm-config \
+        -o jsonpath='{.data.ClusterConfiguration}' 2>/dev/null \
+        | grep -E '^[[:space:]]*podSubnet:' | awk '{print $2}' | head -n1) || true
+    [ -n "$kcidr" ] \
+        || kcidr=$(kubectl get nodes -o jsonpath='{.items[0].spec.podCIDR}' 2>/dev/null) || true
+    printf '%s' "$kcidr"
+}
+
 do_cni() {
     need_root "$@"
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
+    local plugin="flannel" cidr=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            flannel|calico) plugin=$1 ;;
+            -c) cidr=$2; shift ;;
+            *) die "cni: unknown option $1 (usage: cni [flannel|calico] [-c CIDR])" ;;
+        esac
+        shift
+    done
+
+    local detected
+    detected=$(cluster_pod_cidr)
+    if [ -n "$cidr" ]; then
+        if [ -n "$detected" ] && [ "$cidr" != "$detected" ]; then
+            echo "[warn] -c $cidr differs from cluster pod CIDR $detected (init -c?)"
+        fi
+    elif [ -n "$detected" ]; then
+        cidr="$detected"
+    else
+        cidr="10.244.0.0/16"
+        echo "[warn] cannot read cluster pod CIDR (init done?); assuming $cidr"
+    fi
+
     use_env_proxy
-    local f=/tmp/kube-flannel.yml
-    curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
-        || die "download failed: $CNI_URL (needs proxy; check /etc/environment)"
-    kubectl apply -f "$f"
-    echo ""
-    echo "[ok] flannel applied. Verify: kubectl get nodes"
+    local f
+    if [ "$plugin" = "flannel" ]; then
+        f=/tmp/kube-flannel.yml
+        curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
+            || die "download failed: $CNI_URL (needs proxy; check /etc/environment)"
+        sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
+        grep -Fq "\"Network\": \"${cidr}\"" "$f" \
+            || die "flannel CIDR patch failed (manifest layout changed?)"
+        kubectl apply -f "$f"
+        echo ""
+        echo "[ok] flannel applied (pod CIDR $cidr). Verify: kubectl get nodes"
+    else
+        f=/tmp/calico.yaml
+        curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
+            || die "download failed: $CALICO_URL (needs proxy; check /etc/environment)"
+        # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
+        # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
+        # 集群实际网段。该字符串在清单里全文唯一，sed 安全
+        sed -i -E \
+            -e 's|^([[:space:]]*)# (- name: CALICO_IPV4POOL_CIDR)$|\1\2|' \
+            -e 's|^([[:space:]]*)#[[:space:]]+(value: "192\.168\.0\.0/16")$|\1  \2|' \
+            -e "s|^([[:space:]]*)value: \"192\.168\.0\.0/16\"\$|\1value: \"${cidr}\"|" \
+            "$f"
+        grep -Fq "value: \"${cidr}\"" "$f" \
+            || die "calico CALICO_IPV4POOL_CIDR patch failed (manifest layout changed?)"
+        kubectl apply -f "$f"
+        echo ""
+        echo "[ok] calico applied (pod CIDR $cidr). Wait 3-5 min:"
+        echo "  kubectl get pods -n calico-system   # calico-node all Running"
+        echo "  kubectl get nodes                   # Ready"
+    fi
 }
 
+# ---------- join / status / reset ----------
 do_join() {
     need_root "$@"
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
@@ -562,15 +653,15 @@ Usage: sudo bash setup-rhel.sh <action> [options]
 
   mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma/Fedora)
   docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
-  k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo)
+  k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo; dnf4 distros, no Fedora)
   index-update         refresh package index only (no upgrades; safe to run often)
   update               upgrade all packages (kernel excluded)
   kernel-update        upgrade the kernel packages (REBOOT required)
   docker-update        upgrade Docker CE packages to latest
   k8s-update [-k 1.34] upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime              configure containerd (SystemdCgroup + China pause image)
-  init [-a IP] [-c CIDR] [--disable-swap] [--disable-firewall] [--selinux-permissive]
-  cni                  apply flannel network plugin
+  init [-a IP] [-c CIDR] [--hostname N] [--disable-swap] [--disable-firewall] [--selinux-permissive]
+  cni [flannel|calico]  apply CNI (default flannel; calico = NetworkPolicy; pod CIDR auto-read)
   join                 print worker join command
   status               show nodes and kubelet state
   reset [-y]           destroy the cluster on this node

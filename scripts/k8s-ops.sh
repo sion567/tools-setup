@@ -9,6 +9,10 @@
 #
 # 用法:
 #   sudo bash k8s-ops.sh status                      # 巡检: 节点/异常 Pod/kubelet/etcd/证书
+#   sudo bash k8s-ops.sh pods [-n NS]                # Pod 列表（默认全部 ns）
+#   sudo bash k8s-ops.sh describe TYPE NAME [-n NS]  # 资源详情（kubectl describe 原样）
+#   sudo bash k8s-ops.sh logs POD [-n NS] [-c CTR] [--tail N] [--previous]
+#   sudo bash k8s-ops.sh delete TYPE NAME [-n NS] [-y]   # ⚠️ 删除资源（确认词 delete）
 #   sudo bash k8s-ops.sh drain NODE [--force] [-y]   # cordon + drain（驱逐业务 Pod）
 #   sudo bash k8s-ops.sh uncordon NODE               # 解除排水
 #   sudo bash k8s-ops.sh etcd-backup [DIR] [-k N]    # etcd 快照备份（默认保留 5 份）
@@ -27,8 +31,8 @@
 #   升级: upgrade-plan -> upgrade-control -> 逐台 worker upgrade-node
 #
 # 注意:
-#   * 大部分命令需要控制面身份（/etc/kubernetes/admin.conf）；worker 节点
-#     只有 status 可用（且需手工提供 KUBECONFIG），其余命令拒绝执行
+#   * 大部分命令需要集群凭据（/etc/kubernetes/admin.conf 或 KUBECONFIG）；
+#     worker 节点默认没有——只能跑 status，或手工提供 KUBECONFIG 后用排查类命令
 #   * etcd-restore 是全站最高危操作: 停 kubelet + 摘走静态 Pod 清单 +
 #     把 /var/lib/etcd 原样备份后按快照重建，再恢复清单。单控制面集群直接用；
 #     HA 集群恢复的是本成员快照，其余控制面的 /var/lib/etcd 必须手工清空后
@@ -44,7 +48,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.0"
+VERSION="1.1"
 BACKUP_DIR_DEFAULT="/var/backups/k8s-etcd"
 KEEP_DEFAULT=5
 
@@ -295,6 +299,107 @@ do_uncordon() {
         echo "[ok] node '$node' is schedulable again"
         echo "[STATUS] changed"
     fi
+}
+
+# ============================================================
+# 应用级排查（pods/describe/logs 只读 + delete 删除）
+# 凭据: admin.conf 或 KUBECONFIG（与 drain/uncordon 同口径）
+# ============================================================
+do_pods() {
+    need_root "$@"
+    setup_kube
+    local ns=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -n) ns=$2; shift ;;
+            *)  die "pods: unknown option $1 (usage: pods [-n NS])" ;;
+        esac
+        shift
+    done
+    if [ -n "$ns" ]; then
+        kubectl get pods -n "$ns" -o wide
+    else
+        kubectl get pods -A -o wide
+    fi
+    echo "[STATUS] ok"
+}
+
+do_describe() {
+    need_root "$@"
+    setup_kube
+    local type="" name="" ns=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -n) ns=$2; shift ;;
+            -*) die "describe: unknown option $1 (usage: describe TYPE NAME [-n NS]; type like pod|svc|deploy|node)" ;;
+            *)  if [ -z "$type" ]; then type=$1
+                elif [ -z "$name" ]; then name=$1
+                else die "describe: too many arguments (usage: describe TYPE NAME [-n NS])"
+                fi ;;
+        esac
+        shift
+    done
+    [ -n "$type" ] || die "describe: TYPE and NAME required (usage: describe TYPE NAME [-n NS])"
+    [ -n "$name" ] || die "describe: NAME required (usage: describe TYPE NAME [-n NS])"
+
+    local -a nsarg=()
+    [ -n "$ns" ] && nsarg+=(-n "$ns")
+    kubectl describe "$type" "$name" "${nsarg[@]+${nsarg[@]}}"
+    echo "[STATUS] ok"
+}
+
+do_logs() {
+    need_root "$@"
+    setup_kube
+    local pod="" ns="" ctr="" tail=200 previous=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -n)         ns=$2; shift ;;
+            -c)         ctr=$2; shift ;;
+            --tail)     tail=$2; shift ;;
+            --previous) previous=1 ;;
+            -f)         die "logs: follow mode (-f) never ends; tail it live on the node: kubectl logs -f POD" ;;
+            -*)         die "logs: unknown option $1 (usage: logs POD [-n NS] [-c CTR] [--tail N] [--previous])" ;;
+            *)          pod=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$pod" ] || die "logs: POD required (usage: logs POD [-n NS] [-c CTR] [--tail N] [--previous])"
+    case "$tail" in ''|*[!0-9]*) die "logs: --tail expects a number" ;; esac
+
+    local -a arg=()
+    [ -n "$ns" ] && arg+=(-n "$ns")
+    [ -n "$ctr" ] && arg+=(-c "$ctr")
+    [ "$previous" -eq 1 ] && arg+=(--previous)
+    # 默认截尾: GUI/审计日志里跑不动的常驻流没有意义，实时跟要看现场
+    kubectl logs "$pod" --tail="$tail" "${arg[@]+${arg[@]}}"
+    echo "[STATUS] ok"
+}
+
+do_delete() {
+    need_root "$@"
+    setup_kube
+    local type="" name="" ns=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) ASSUME=1 ;;
+            -n) ns=$2; shift ;;
+            -*) die "delete: unknown option $1 (usage: delete TYPE NAME [-n NS] [-y])" ;;
+            *)  if [ -z "$type" ]; then type=$1
+                elif [ -z "$name" ]; then name=$1
+                else die "delete: too many arguments (usage: delete TYPE NAME [-n NS] [-y])"
+                fi ;;
+        esac
+        shift
+    done
+    [ -n "$type" ] || die "delete: TYPE and NAME required (usage: delete TYPE NAME [-n NS] [-y])"
+    [ -n "$name" ] || die "delete: NAME required (usage: delete TYPE NAME [-n NS] [-y])"
+    confirm_word delete "'$type/$name'${ns:+ in namespace $ns} will be DELETED (pods under it are terminated)"
+    local -a nsarg=()
+    [ -n "$ns" ] && nsarg+=(-n "$ns")
+    kubectl delete "$type" "$name" "${nsarg[@]+${nsarg[@]}}"
+    echo "[ok] delete requested for $type/$name"
+    echo "[STATUS] changed"
 }
 
 # ============================================================
@@ -643,6 +748,10 @@ Usage: sudo bash k8s-ops.sh <action> [options]
 
 Actions:
   status                        cluster health check (nodes/pods/kubelet/etcd/certs)
+  pods [-n NS]                  list pods, all namespaces unless -n given
+  describe TYPE NAME [-n NS]    describe a resource (pod/svc/deploy/node/...)
+  logs POD [-n NS] [-c CTR] [--tail N] [--previous]   pod logs (bounded tail; no follow mode)
+  delete TYPE NAME [-n NS] [-y]     DANGEROUS: delete a resource (confirm word delete)
   drain NODE [--force] [-y]     cordon + drain (evict non-DaemonSet pods)
   uncordon NODE                 make node schedulable again
   etcd-backup [DIR] [-k N]      etcd snapshot (default DIR=/var/backups/k8s-etcd, keep 5)
@@ -668,6 +777,10 @@ main() {
     shift
     case "$action" in
         status)          do_status "$@" ;;
+        pods)            do_pods "$@" ;;
+        describe)        do_describe "$@" ;;
+        logs)            do_logs "$@" ;;
+        delete)          do_delete "$@" ;;
         drain)           do_drain "$@" ;;
         uncordon)        do_uncordon "$@" ;;
         etcd-backup)     do_etcd_backup "$@" ;;

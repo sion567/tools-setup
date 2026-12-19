@@ -91,13 +91,17 @@ GUI 解析后覆盖退出码推导的结果；未打标按退出码兜底（0=ok
 `skipped/changed` 都按成功语义推进队列——这让连跑和"重跑失败机器"变得安全。
 批次归属自动记录（向导连跑/分组批量/巡检/失败重跑各自成批次）。
 
-## k8s-ops.sh 子命令（v1.0，GUI 已封装为步骤，order 240+）
+## k8s-ops.sh 子命令（v1.1，GUI 已封装为步骤，order 240+）
 
 装机/进集群在 setup-deb/rhel（k8s → runtime → init → cni → join），集群跑起来之后的
 day-2 运维在本脚本——与发行版无关，单文件，deb/rhel 通用：
 
 ```
 status                            # 巡检: 节点/异常 Pod/kubelet/etcd 健康/证书到期（异常→退出码 1）
+pods [-n NS]                      # Pod 列表（默认全部命名空间；应用级排查三件套之一）
+describe TYPE NAME [-n NS]        # 资源详情（kubectl describe 原样，Events 在最后）
+logs POD [-n NS] [-c CTR] [--tail N] [--previous]  # 日志（截尾 --tail 200 默认；-f 不支持，上节点看）
+delete TYPE NAME [-n NS] [-y]     # ⚠️ 删除资源（确认词 delete；GUI 代答）
 drain NODE [--force] [-y]         # cordon + drain（确认词 drain；GUI 代答）
 uncordon NODE                     # 解除排水
 etcd-backup [DIR] [-k N]          # 借运行中的 etcd Pod 做 snapshot save（hostPath 直落宿主机，
