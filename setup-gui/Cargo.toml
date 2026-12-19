@@ -41,6 +41,8 @@ russh = { version = "0.66.2", default-features = false, features = [
 russh-sftp = "4.0.0"
 # 任务历史落盘（bundled: 自带 sqlite3.c，不依赖系统库）
 rusqlite = { version = "0.32", features = ["bundled"] }
+# pkgs.k8s.io 版本窗口探测（设置页手动触发；rustls 无 openssl 依赖，socks 代理可选）
+ureq = { version = "2.12", features = ["socks-proxy"] }
 # 历史时间戳的本地时间格式化（无 tz 数据库依赖的 default 特性即可）
 chrono = "0.4"
 serde = { version = "1.0.230", features = ["derive"] }

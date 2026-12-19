@@ -545,6 +545,14 @@ do_init() {
             swapoff -a
             cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
             sed -i '/\sswap\s/s/^/#/' /etc/fstab
+            # 桌面版 Ubuntu/Fedora 系会用 zram-generator 造 /dev/zram0（不在 fstab 里）：
+            # swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
+            if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
+                systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
+                mkdir -p /etc/systemd
+                : > /etc/systemd/zram-generator.conf
+                echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
+            fi
             echo "[ok] swap disabled now and in /etc/fstab (backup: /etc/fstab.k8s-bak)"
         else
             die "swap is ON - kubeadm refuses to run. Re-run with --disable-swap"

@@ -3,13 +3,43 @@
 //! 未来这些声明可逐步迁移到外置 TOML（steps/custom.rs 同样解析成 StepDef）。
 //! 命令构造里对个别步骤有家族特判（mirror 官方源 / docker 的 "4" / init 的 rhel 专属 flag）。
 
-use super::schema::{build_command, CapFlags, Danger, ParamDef, ScriptSource, StepDef};
+use super::schema::{build_command, CapFlags, Danger, ParamDef, ParamType, ScriptSource, StepDef};
 use crate::model::{DistroInfo, Family, Role};
 use crate::scripts::ScriptName;
 use std::collections::BTreeMap;
 
 // ---------- 原生步骤 id ----------
 pub const NATIVE_DETECT: &str = "detect";
+
+/// K8s series 下拉：内置兜底窗口（BUILTIN_SERIES，升序）+ 标签规则。
+/// 设置页探测过最新窗口后，向导渲染经 param_dynamic_select_options 动态覆盖选项；
+/// 这里的静态清单是探测失败/无缓存时的兜底。窗口滑动后维护点收敛在
+/// steps/k8s_series.rs 的 BUILTIN_SERIES 一处。
+fn param_k8s_series(help: &str) -> ParamDef {
+    let builtin: Vec<String> =
+        crate::steps::k8s_series::BUILTIN_SERIES.iter().map(|s| s.to_string()).collect();
+    let mut options = crate::steps::k8s_series::window_options(&builtin, &[]);
+    options.rotate_right(1); // 默认 = 最新（最后一档）置顶；不做"成熟度"猜测，选档交给用户
+    ParamDef {
+        key: "series".into(),
+        label: "K8s 大版本".into(),
+        ptype: ParamType::Select { options },
+        help: help.into(),
+    }
+}
+
+fn param_kops_series(help: &str) -> ParamDef {
+    let builtin: Vec<String> =
+        crate::steps::k8s_series::BUILTIN_SERIES.iter().map(|s| s.to_string()).collect();
+    let mut options = vec![("".to_string(), "当前系列·补丁升级".to_string())];
+    options.extend(crate::steps::k8s_series::window_options(&builtin, &[]));
+    ParamDef {
+        key: "series".into(),
+        label: "目标系列（留当前系列=补丁升级）".into(),
+        ptype: ParamType::Select { options },
+        help: help.into(),
+    }
+}
 pub const NATIVE_JOIN_WORKER: &str = "join-worker";
 
 /// KVM 基础四步：归属装机向导（宿主机从"没有 KVM"到"能用"的全部前置动作，
@@ -788,13 +818,9 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             families: both.clone(),
             roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
             template: "bash {script} k8s -k {series}".into(),
-            params: vec![ParamDef::select(
-                "series",
-                "K8s 大版本",
-                &[("1.36", "1.36"), ("1.37", "1.37（推荐·成熟）"), ("1.38", "1.38（最新）")],
-                1,
-            )
-            .with_help("pkgs.k8s.io 只维护最近三个 minor（旧 series 冻结且收不到补丁）；装哪个大版本，之后升级也只在该 series 内")],
+            params: vec![param_k8s_series(
+                "pkgs.k8s.io 只维护最近三个 minor（旧 series 冻结且收不到补丁）；装哪个大版本，之后升级也只在该 series 内",
+            )],
             needs_root: true,
             pty: false,
             confirm_token: None,
@@ -1032,13 +1058,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         families: both.clone(),
         roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} k8s-update -k {series}".into(),
-        params: vec![ParamDef::select(
-            "series",
-            "K8s 大版本",
-            &[("1.36", "1.36"), ("1.37", "1.37（推荐·成熟）"), ("1.38", "1.38（最新）")],
-            1,
-        )
-        .with_help("与安装时同系列 = 补丁升级；换系列 = 升级二进制版本")],
+        params: vec![param_k8s_series("与安装时同系列 = 补丁升级；换系列 = 升级二进制版本")],
         needs_root: true,
         pty: false,
         confirm_token: None,
@@ -1123,13 +1143,9 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     let mut kops_upgrade_control = kops("kops-upgrade-control", "升级控制面", 246);
     kops_upgrade_control.template = "bash {script} upgrade-control -k {series} -y".into();
-    kops_upgrade_control.params = vec![ParamDef::select(
-        "series",
-        "目标系列（留当前系列=补丁升级）",
-        &[("", "当前系列·补丁升级"), ("1.36", "1.36"), ("1.37", "1.37"), ("1.38", "1.38")],
-        0,
-    )
-    .with_help("官方升级路径: 先控制面后 worker，逐系列小步走；kubeadm 装包/钉版/锁版本脚本自动处理")];
+    kops_upgrade_control.params = vec![param_kops_series(
+        "官方升级路径: 先控制面后 worker，逐系列小步走；kubeadm 装包/钉版/锁版本脚本自动处理",
+    )];
     kops_upgrade_control.danger = Danger::Warn;
     kops_upgrade_control.description = "官方流程三段式: 装新 kubeadm -> kubeadm upgrade apply -> 装新 \
         kubelet/kubectl 并重启 kubelet；已在该系列最新补丁时自动 [STATUS] skipped".into();
@@ -1154,12 +1170,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     let mut kops_upgrade_node = kops("kops-upgrade-node", "升级本节点 (worker/次控制面)", 249);
     kops_upgrade_node.template = "bash {script} upgrade-node -k {series} {drain} -y".into();
     kops_upgrade_node.params = vec![
-        ParamDef::select(
-            "series",
-            "目标系列（留当前系列=补丁升级）",
-            &[("", "当前系列·补丁升级"), ("1.36", "1.36"), ("1.37", "1.37"), ("1.38", "1.38")],
-            0,
-        ),
+        param_kops_series(""),
         ParamDef::checkbox("drain", "升级前排水本机（需集群凭据）", false, "--drain")
             .with_help("worker 节点通常没有 admin.conf——从控制面先排水，或勾选后脚本自动跳过并提示"),
     ];

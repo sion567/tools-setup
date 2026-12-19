@@ -169,7 +169,18 @@ resolve_series_version() {
 }
 
 # 装指定版本的 kubelet/kubeadm/kubectl（系列内补丁或换系列都走这里）
-# apt 用 pkg=full 钉版（装完重新 hold）；dnf/yum 用 pkg-full + 绕过 repo 的 exclude
+# apt 用 pkg=full 钉版（装完重新 hold）；dnf/yum 用 pkg-full + 绕过 repo 的 exclude。
+# dnf5（Fedora 41+/RHEL 10+）删了 --disableexcludes 旗标，等价配置走 setopt
+dnf_excl() {
+    local gen
+    gen=$("$PKG" --version 2>/dev/null | head -n1 | grep -oE '^[0-9]+' || echo 4)
+    if [ "$PKG" = dnf ] && [ "$gen" -ge 5 ]; then
+        echo "--setopt=disable_excludes=kubernetes"
+    else
+        echo "--disableexcludes=kubernetes"
+    fi
+}
+
 install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
     local full=$1 p pkgs=""
     shift
@@ -186,7 +197,7 @@ install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
             apt-mark hold kubelet kubeadm kubectl >/dev/null 2>&1 || true
             ;;
         dnf|yum)
-            "$PKG" install -y --disableexcludes=kubernetes $pkgs
+            "$PKG" install -y $(dnf_excl) $pkgs
             ;;
     esac
 }

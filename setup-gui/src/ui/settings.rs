@@ -3,6 +3,7 @@
 use crate::app::App;
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
+    let mut do_probe = false;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut dirty = false;
         let s = &mut app.settings_draft;
@@ -39,8 +40,80 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         ui.heading("默认参数");
         egui::Grid::new("defaults_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             ui.label("K8s 大版本");
-            field(ui, &mut dirty, &mut s.k8s_series);
+            // 探测到窗口后这里是补丁号下拉；窗口外版本仍可在 popup 内手填
+            let builtin: Vec<String> = crate::steps::k8s_series::BUILTIN_SERIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let empty: Vec<String> = Vec::new();
+            let (series, patches) = match &app.state.k8s_series_cache {
+                Some(c) if !c.series.is_empty() => (&c.series, &c.patches),
+                _ => (&builtin, &empty),
+            };
+            let opts = crate::steps::k8s_series::window_options(series, patches);
+            let sel = if s.k8s_series.trim().is_empty() {
+                "跟随默认（最新）".to_string()
+            } else {
+                opts.iter()
+                    .find(|(v, _)| *v == s.k8s_series)
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| s.k8s_series.clone())
+            };
+            egui::ComboBox::from_id_salt("settings_k8s_series")
+                .selected_text(sel)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut s.k8s_series, String::new(), "跟随默认（最新）")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    for (v, l) in &opts {
+                        if ui.selectable_value(&mut s.k8s_series, v.clone(), l).changed() {
+                            dirty = true;
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("自定义（窗口外版本）：").weak());
+                    field(ui, &mut dirty, &mut s.k8s_series);
+                });
             ui.end_row();
+            // 版本窗口：探测结果缓存在 state.json，向导/运维台的 series 下拉动态跟随；
+            // 探测只向上找更新的系列（steps/k8s_series.rs），失败保守沿用现有清单
+            ui.label("版本窗口");
+            ui.horizontal(|ui| {
+                if app.k8s_probing {
+                    ui.spinner();
+                    ui.label("探测中…");
+                } else if ui.button("探测 pkgs.k8s.io 最新窗口").clicked() {
+                    do_probe = true;
+                }
+                match &app.state.k8s_series_cache {
+                    Some(c) => {
+                        let when = chrono::DateTime::from_timestamp(c.checked_at, 0)
+                            .map(|d| {
+                                d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+                            })
+                            .unwrap_or_default();
+                        let shown = if c.patches.iter().any(|p| !p.is_empty()) {
+                            c.patches.join(" / ")
+                        } else {
+                            c.series.join(" / ")
+                        };
+                        ui.label(egui::RichText::new(format!("缓存：{shown}（{when}）")).weak());
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("未探测过：下拉用编译时内置清单").weak());
+                    }
+                };
+            });
+            ui.end_row();
+            if let Some(msg) = &app.k8s_probe_msg {
+                ui.label("");
+                ui.label(egui::RichText::new(msg).weak());
+                ui.end_row();
+            }
             ui.label("Pod CIDR");
             field(ui, &mut dirty, &mut s.pod_cidr);
             ui.end_row();
@@ -106,6 +179,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     });
+    if do_probe {
+        app.probe_k8s_series(ui.ctx().clone());
+    }
 }
 
 fn field<'a>(ui: &'a mut egui::Ui, dirty: &mut bool, value: &'a mut String) -> egui::Response {

@@ -323,6 +323,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
 
     if changed {
         let reg = app.registry.clone();
+        let settings = app.state.settings.clone();
         if let Some(mm) = app.state.machine_mut(machine_id) {
             if enabled2 {
                 mm.enabled_steps.insert(step.id.clone());
@@ -332,7 +333,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
         }
         if enabled2 {
             if let Some(mm) = app.state.machine_mut(machine_id) {
-                crate::steps::ensure_params(mm, &step.id, &reg);
+                crate::steps::ensure_params(mm, &step.id, &reg, &settings);
             }
         }
         app.mark_dirty();
@@ -366,7 +367,14 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                     app, machine_id, &step.id, &p.key,
                                 )
                                 .filter(|d| !d.is_empty())
-                                .unwrap_or_else(|| p.default_value());
+                                .unwrap_or_else(|| {
+                                    // 设置页「默认参数」的覆盖（如 K8s 大版本/Pod CIDR/DNS），
+                                    // 命中后同样写回参数表，用户随后可自由修改
+                                    crate::steps::settings_param_default(
+                                        &step.id, &p.key, &app.state.settings,
+                                    )
+                                    .unwrap_or_else(|| p.default_value())
+                                });
                             }
                             match &p.ptype {
                                 ParamType::Text { prefix, .. } => {
@@ -418,9 +426,10 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                 ParamType::Select { options } => {
                                     // 动态选项（值, 标签, 是否可选）：
                                     // * kvm-create 的 网络 ← 本机网桥探测（br0 不存在时桥接项置灰）
+                                    // * K8s series 的 窗口缓存 ← 设置页探测 pkgs.k8s.io（ui/kvm.rs）
                                     // 未探测过的宿主机回退静态选项（全部可选）
                                     let dyn_opts = crate::ui::kvm::param_dynamic_select_options(
-                                        app, machine_id, &step.id, &p.key,
+                                        app, machine_id, &step.id, &p.key, &val,
                                     );
                                     let dynamic = dyn_opts.is_some();
                                     let opts: Vec<(String, String, bool)> =

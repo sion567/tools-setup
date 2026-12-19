@@ -6,9 +6,8 @@
 # 等价于 apt 系的 apt-mirror.sh + install-docker.sh + install-k8s.sh。
 # 支持: Rocky Linux 8/9、AlmaLinux 8/9（CentOS Stream 部分兼容）、Fedora 39+。
 # RHEL 本体需要订阅，不在支持范围。
-# Fedora 支持面较窄: mirror/docker 及 dnf 维护类动作（index-update/update/
-# kernel-update/docker-update）；k8s/k8s-update 仍限 RHEL 系——dnf5（Fedora 41+）
-# 删了 --disableexcludes 旗标，且 pkgs.k8s.io 的 el 包在 Fedora 上未验证。
+# dnf 代际兼容: Fedora 41+/RHEL 10 是 dnf5（删了 --disableexcludes 旗标、
+# update 别名不可靠），按 `dnf --version` 代际自动分派 setopt 写法与 upgrade 子命令。
 #
 # 用法:
 #   sudo bash setup-rhel.sh mirror [1|2|3|域名]    # 基础仓库换国内镜像
@@ -32,7 +31,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.1"
+VERSION="1.2"
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
@@ -70,6 +69,27 @@ PKG() {
     if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi
 }
 
+# dnf 代际（4=dnf4，5+=dnf5）：Fedora 41+/RHEL 10 是 dnf5，Rocky/Alma 8/9 是 dnf4
+dnf_major() {
+    "$(PKG)" --version 2>/dev/null | head -n1 | grep -oE '^[0-9]+' || echo 4
+}
+
+# 绕过 repo 文件里 exclude=kubelet kubeadm kubectl 的版本锁（装卸都要显式绕）：
+# dnf5 删了 --disableexcludes 旗标，等价配置走 --setopt=disable_excludes=<repoid>
+# （k8s 官方 Fedora/RHEL10 文档即此写法）
+excl_flags() {
+    if [ "$(dnf_major)" -ge 5 ]; then
+        echo "--setopt=disable_excludes=kubernetes"
+    else
+        echo "--disableexcludes=kubernetes"
+    fi
+}
+
+# 升级子命令：dnf5 用 upgrade（update 别名不可靠），dnf4 保持 update 原行为
+pkg_upgrade() {
+    if [ "$(dnf_major)" -ge 5 ]; then "$(PKG)" upgrade "$@"; else "$(PKG)" update "$@"; fi
+}
+
 # 从 /etc/environment 读代理（setup-proxy.sh 写入的；sudo 会丢 export）
 env_proxy() {
     grep -E '^https_proxy=' /etc/environment 2>/dev/null | head -n1 \
@@ -88,16 +108,12 @@ use_env_proxy() {
 }
 
 # ---------- 识别发行版 ----------
-detect_distro() { # $1=1 时放行 Fedora（mirror/docker 与 dnf 维护类动作；k8s 系列仍不支持）
-    local allow_fedora=${1:-0}
+detect_distro() {
     [ -r /etc/os-release ] || die "/etc/os-release not found"
     . /etc/os-release
     DIST="${ID:-}"
     case $DIST in
-        rocky|almalinux|rhel|centos) ;;
-        fedora)
-            [ "$allow_fedora" = "1" ] \
-                || die "Fedora supports mirror/docker/index-update/update/kernel-update/docker-update only (k8s needs dnf4 distros), detected: $DIST ${VERSION_ID:-}" ;;
+        rocky|almalinux|rhel|centos|fedora) ;;
         *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: $DIST ${VERSION_ID:-}" ;;
     esac
     MAJOR="${VERSION_ID%%.*}"
@@ -143,7 +159,7 @@ pick_mirror() {
 # ---------- mirror: 基础仓库换源 ----------
 do_mirror() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     local arg="${1:-}"
     pick_mirror "$arg"
     if [ -z "$MIRROR" ]; then
@@ -222,7 +238,7 @@ do_mirror() {
 # ---------- docker ----------
 do_docker() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     local arg="" test=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -301,7 +317,7 @@ EOF
 
 # ---------- k8s: kubelet/kubeadm/kubectl ----------
 # pkgs.k8s.io 官方 yum 源（幂等；install 与 k8s-update 共用）。
-# exclude= 写在 repo 文件里 = 版本锁，装卸都须显式 --disableexcludes
+# exclude= 写在 repo 文件里 = 版本锁，装卸都须显式绕过（excl_flags 按 dnf 代际分派）
 k8s_repo() {
     local series="$1"
     local base="https://pkgs.k8s.io/core:/stable:/v${series}/rpm"
@@ -333,8 +349,8 @@ do_k8s() {
     k8s_repo "$series"
 
     "$(PKG)" makecache
-    # exclude 已写在 repo 文件里，安装时必须显式 --disableexcludes
-    "$(PKG)" install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+    # exclude 已写在 repo 文件里，装卸都必须显式绕过（dnf5 走 setopt 等价配置）
+    "$(PKG)" install -y kubelet kubeadm kubectl $(excl_flags)
     systemctl enable kubelet
 
     echo ""
@@ -345,7 +361,7 @@ do_k8s() {
 # ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
 do_index_update() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     echo "Refreshing package index (dnf makecache) ..."
     "$(PKG)" makecache
 
@@ -356,7 +372,7 @@ do_index_update() {
 # ---------- update: 系统软件包更新（不含内核） ----------
 do_update() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
     "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
 
@@ -367,9 +383,9 @@ do_update() {
 # ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
 do_kernel_update() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     echo "Updating kernel packages ..."
-    "$(PKG)" -y update 'kernel*'
+    pkg_upgrade -y 'kernel*'
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
@@ -379,9 +395,9 @@ do_kernel_update() {
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
 do_docker_update() {
     need_root "$@"
-    detect_distro 1
+    detect_distro
     echo "Upgrading Docker CE packages to latest ..."
-    "$(PKG)" update -y docker-ce docker-ce-cli containerd.io \
+    pkg_upgrade -y docker-ce docker-ce-cli containerd.io \
         || die "docker update failed (if Docker was not installed via this script, run 'docker' first)"
 
     echo ""
@@ -405,8 +421,8 @@ do_k8s_update() {
     k8s_repo "$series"
 
     "$(PKG)" makecache
-    # exclude 同安装：升级必须显式 --disableexcludes
-    "$(PKG)" update -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+    # exclude 同安装：升级必须显式绕过（dnf5 走 setopt + upgrade 子命令）
+    pkg_upgrade -y kubelet kubeadm kubectl $(excl_flags)
     systemctl enable kubelet
 
     echo ""
@@ -493,6 +509,14 @@ do_init() {
             swapoff -a
             cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
             sed -i '/\sswap\s/s/^/#/' /etc/fstab
+            # Fedora 等默认用 zram-generator 造 /dev/zram0（不在 fstab 里）：
+            # swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
+            if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
+                systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
+                mkdir -p /etc/systemd
+                : > /etc/systemd/zram-generator.conf
+                echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
+            fi
             echo "[ok] swap disabled (backup: /etc/fstab.k8s-bak)"
         else
             die "swap is ON. Re-run with --disable-swap"
@@ -653,7 +677,7 @@ Usage: sudo bash setup-rhel.sh <action> [options]
 
   mirror [1|2|3|host]  switch base repos to a domestic mirror (Rocky/Alma/Fedora)
   docker [1|2|3|host] [--test]   install Docker CE (+containerd.io)
-  k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io yum repo; dnf4 distros, no Fedora)
+  k8s [-k 1.34]        install kubelet/kubeadm/kubectl (pkgs.k8s.io repo; dnf4/dnf5 auto)
   index-update         refresh package index only (no upgrades; safe to run often)
   update               upgrade all packages (kernel excluded)
   kernel-update        upgrade the kernel packages (REBOOT required)

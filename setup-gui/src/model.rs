@@ -391,6 +391,19 @@ pub struct VmCreatedCred {
     pub password_in_keychain: bool,
 }
 
+/// K8s 大版本窗口缓存（设置页手动探测 pkgs.k8s.io 的结果）。
+/// None = 无缓存，向导下拉用编译时兜底清单（steps/k8s_series.rs）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct K8sSeriesCache {
+    /// 升序三个 minor，如 ["1.36","1.37","1.38"]
+    pub series: Vec<String>,
+    /// 与 series 等长的最新补丁号（"1.37.4"）；拿不到的位为空串
+    pub patches: Vec<String>,
+    /// 上次探测的 Unix 时间戳（秒）
+    pub checked_at: i64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppState {
@@ -404,6 +417,8 @@ pub struct AppState {
     pub vm_created_creds: Vec<VmCreatedCred>,
     /// 定时巡检
     pub patrol: PatrolConfig,
+    /// K8s 版本窗口缓存（探测是手动的，不做启动自动联网）
+    pub k8s_series_cache: Option<K8sSeriesCache>,
 }
 
 impl AppState {

@@ -844,7 +844,7 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
             m.remember_password = e.remember_password;
             m.notes = e.notes.clone();
             let reg = app.registry.clone();
-            crate::steps::apply_default_steps(&mut m, &reg);
+            crate::steps::apply_default_steps(&mut m, &reg, &app.state.settings);
             app.selected = Some(m.id.clone());
             app.state.machines.push(m);
         }

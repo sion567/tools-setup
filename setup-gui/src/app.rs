@@ -386,12 +386,69 @@ pub(crate) struct App {
     net_guard_force_done: std::collections::HashSet<u64>,
     /// 日志面板的本帧矩形（toast 锚在其上沿，避免遮挡）
     pub log_panel_rect: Option<egui::Rect>,
+    /// K8s 版本窗口探测：进行中标记 / 结果通道 / 设置页提示文案（见 probe_k8s_series）
+    pub k8s_probing: bool,
+    k8s_probe_rx: Option<std::sync::mpsc::Receiver<Result<crate::steps::k8s_series::ProbeResult, String>>>,
+    pub k8s_probe_msg: Option<String>,
+}
+
+impl App {
+    /// 设置页「探测 pkgs.k8s.io 最新窗口」：后台线程探测，结果经通道回 UI（ui() 顶部回收）。
+    /// 探测走设置页已保存的代理（settings_draft 未保存的改动不参与）。
+    pub fn probe_k8s_series(&mut self, ctx: egui::Context) {
+    if self.k8s_probing {
+        return;
+    }
+    self.k8s_probing = true;
+    self.k8s_probe_msg = None;
+    let proxy = self.state.settings.proxy.clone();
+    let seed = crate::steps::k8s_series::seed_top(&crate::steps::k8s_series::BUILTIN_SERIES);
+    let (tx, rx) = std::sync::mpsc::channel();
+    self.k8s_probe_rx = Some(rx);
+    std::thread::spawn(move || {
+        let result = crate::steps::k8s_series::probe_window_live(seed, Some(&proxy));
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+}
+
+/// 回收探测结果：成功写缓存（随 mark_dirty 落盘），失败只提示、沿用现有清单
+fn poll_k8s_probe(&mut self) {
+    let Some(rx) = self.k8s_probe_rx.take() else { return };
+    match rx.try_recv() {
+        Ok(Ok(result)) => {
+            // 复位要放在收到结果的分支——正常路径下通道还没断开，
+            // 不复位的话 spinner 永挂、按钮被 probing 标记挡住无法再次探测
+            self.k8s_probing = false;
+            let shown = if result.patches.iter().any(|p| !p.is_empty()) {
+                result.patches.join(" / ")
+            } else {
+                result.series.join(" / ")
+            };
+            self.k8s_probe_msg =
+                Some(format!("探测成功：{shown}（向导下拉已跟随，随 state.json 落盘）"));
+            self.state.k8s_series_cache = Some(crate::model::K8sSeriesCache {
+                series: result.series,
+                patches: result.patches,
+                checked_at: chrono::Utc::now().timestamp(),
+            });
+            self.mark_dirty();
+        }
+        Ok(Err(e)) => {
+            self.k8s_probing = false;
+            self.k8s_probe_msg = Some(format!("探测失败：{e}（沿用现有清单）"));
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => self.k8s_probe_rx = Some(rx),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => self.k8s_probing = false,
+    }
+}
 }
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_jobs();
         self.net_guard_tick();
+        self.poll_k8s_probe();
 
         // Windows 上 egui 首帧的 SetTheme 可能赶在标题栏非客户区稳定之前，
         // 导致标题栏仍是浅色（最小化/最大化按钮白底白字）。延迟再发一次，
@@ -536,6 +593,9 @@ impl App {
             history_page: Default::default(),
             settings_draft: Settings::default(),
             settings_dirty: false,
+            k8s_probing: false,
+            k8s_probe_rx: None,
+            k8s_probe_msg: None,
             batch_ctx: None,
             last_batch: None,
             run_queue: Default::default(),
@@ -1948,6 +2008,7 @@ impl App {
         let probe = crate::steps::builtin::parse_probe(out);
 
         let reg = self.registry.clone();
+        let settings = self.state.settings.clone();
         let mut summary = String::new();
         if let Some(m) = self.state.machine_mut(machine_id) {
             m.distro = Some(info.clone());
@@ -1961,7 +2022,7 @@ impl App {
                 }
             }
             for sid in m.enabled_steps.clone() {
-                crate::steps::ensure_params(m, &sid, &reg);
+                crate::steps::ensure_params(m, &sid, &reg, &settings);
             }
             // 现状预填：静态 IP 参数为空时，用探测到的网卡/IP/网关补默认值
             if let Some(entry) = m.params.get_mut("static-ip") {

@@ -354,6 +354,7 @@ pub(crate) fn param_dynamic_select_options(
     machine_id: &str,
     step_id: &str,
     key: &str,
+    current: &str,
 ) -> Option<Vec<(String, String, bool)>> {
     match (step_id, key) {
         ("kvm-create", "net") => {
@@ -369,7 +370,43 @@ pub(crate) fn param_dynamic_select_options(
                 ("--nat".to_string(), "NAT".to_string(), true),
             ])
         }
+        // K8s 大版本：设置页探测过的窗口缓存优先（无缓存 → None 回退静态内置清单）。
+        // 语义见 steps/k8s_series.rs：安装与组件更新跟随同一窗口
+        ("k8s" | "k8s-update", "series") => {
+            let cache = app.state.k8s_series_cache.as_ref()?;
+            let mut opts: Vec<(String, String, bool)> =
+                crate::steps::k8s_series::window_options(&cache.series, &cache.patches)
+                    .into_iter()
+                    .map(|(v, l)| (v, l, true))
+                    .collect();
+            push_stale_series_option(&mut opts, current);
+            Some(opts)
+        }
+        // 升级步骤保留「当前系列·补丁升级」首位；探测缓存只刷新后面的候选
+        ("kops-upgrade-control" | "kops-upgrade-node", "series") => {
+            let cache = app.state.k8s_series_cache.as_ref()?;
+            let mut opts: Vec<(String, String, bool)> =
+                vec![("".to_string(), "当前系列·补丁升级".to_string(), true)];
+            opts.extend(
+                crate::steps::k8s_series::window_options(&cache.series, &cache.patches)
+                    .into_iter()
+                    .map(|(v, l)| (v, l, true)),
+            );
+            push_stale_series_option(&mut opts, current);
+            Some(opts)
+        }
         _ => None,
+    }
+}
+
+/// 旧默认值滑出维护窗口时显式保留一项并标注（如 1.36（已滑出维护窗口）），
+/// 而不是悄悄从候选里消失——选它的装机脚本会得到 pkgs.k8s.io 的明确报错
+fn push_stale_series_option(opts: &mut Vec<(String, String, bool)>, current: &str) {
+    if !current.trim().is_empty() && !opts.iter().any(|(v, _, _)| v == current) {
+        opts.insert(
+            0,
+            (current.to_string(), format!("{current}（已滑出维护窗口）"), true),
+        );
     }
 }
 
