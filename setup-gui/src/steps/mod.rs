@@ -8,7 +8,7 @@ pub mod schema;
 use crate::model::Machine;
 use crate::settings::Settings;
 
-use schema::{ParamDef, StepDef};
+use schema::{ParamDef, StepDef, StepGroupDef};
 
 /// 合并注册表（内置在前，自定义按 order 插入）。
 /// 自定义步骤目录取设置页配置的 custom_scripts_dir（默认 exe 旁 scripts/）
@@ -22,6 +22,35 @@ pub fn registry(settings: &Settings) -> Vec<StepDef> {
 
 pub fn find_step<'a>(reg: &'a [StepDef], id: &str) -> Option<&'a StepDef> {
     reg.iter().find(|s| s.id == id)
+}
+
+/// 按组收集步骤 id：组按 `StepGroupDef.order` 排，组内步骤按全局 `order` 排。
+/// 过滤（families/roles/bk-*/非基础 kvm-*）由调用方传入谓词，注册表不做机器相关判断。
+/// 返回 owned String 而非引用，避免渲染阶段与 `step_card(&mut App, …)` 的借用冲突。
+/// 未知 group（TOML 写错、空串）归入 custom——永不丢步骤。
+pub fn grouped_step_ids(
+    reg: &[StepDef],
+    groups: &[StepGroupDef],
+    pred: impl Fn(&StepDef) -> bool,
+) -> Vec<(String, Vec<String>)> {
+    let mut sorted: Vec<&StepGroupDef> = groups.iter().collect();
+    sorted.sort_by_key(|g| g.order);
+    let mut out: Vec<(String, Vec<String>)> =
+        sorted.iter().map(|g| (g.id.clone(), Vec::new())).collect();
+    // 兜底组必须存在：若调用方传了不含 custom 的组表，补一个到最后，
+    // 否则未知 group 的步骤会被静默丢弃。
+    let fallback = match out.iter().position(|(id, _)| id.as_str() == builtin::GROUP_CUSTOM) {
+        Some(i) => i,
+        None => {
+            out.push((builtin::GROUP_CUSTOM.to_string(), Vec::new()));
+            out.len() - 1
+        }
+    };
+    for step in reg.iter().filter(|s| pred(s)) {
+        let idx = out.iter().position(|(id, _)| id == &step.group).unwrap_or(fallback);
+        out[idx].1.push(step.id.clone());
+    }
+    out
 }
 
 /// 设置页「默认参数」→ 内置步骤参数键的覆盖。
@@ -109,5 +138,105 @@ mod tests {
         // 设置为纯空白等价于没设置
         s.k8s_series = "  ".into();
         assert_eq!(seed_default("k8s", series_param, &s), "1.38");
+    }
+
+    #[test]
+    fn step_groups_metadata() {
+        let groups = builtin::step_groups();
+        assert_eq!(groups.len(), 7);
+        // chip 顺序必须严格递增，custom 兜底排最后
+        let orders: Vec<u32> = groups.iter().map(|g| g.order).collect();
+        assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(groups.last().unwrap().id, builtin::GROUP_CUSTOM);
+        for g in &groups {
+            assert!(!g.title.is_empty(), "组 {} 缺标题", g.id);
+        }
+        // 组提示必须指向真实存在的步骤/语义，不能引用未实现的「主机名」
+        let k8s = groups.iter().find(|g| g.id == builtin::GROUP_K8S).unwrap();
+        assert!(k8s.hint.contains("join-worker"));
+        assert!(!k8s.hint.contains("主机名"));
+    }
+
+    #[test]
+    fn builtin_group_snapshot() {
+        let reg = builtin::builtin_steps();
+        assert_eq!(reg.len(), 61, "内置步骤数变化，请同步更新分组快照");
+        let expected = |id: &str| -> &'static str {
+            match id {
+                "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
+                "mirror" | "index-update" | "sys-update" | "kernel-update" => builtin::GROUP_MIRROR,
+                "docker" | "docker-update" => builtin::GROUP_DOCKER,
+                "k8s" | "runtime" | "init" | "cni" | "join-cp" | "join-worker"
+                | "status" | "reset" | "k8s-update" => builtin::GROUP_K8S,
+                "kops-status" | "kops-etcd-backup" | "kops-etcd-restore"
+                | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"
+                | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"
+                | "kops-upgrade-node" | "kops-pods" | "kops-describe"
+                | "kops-logs" | "kops-delete" => builtin::GROUP_K8S_OPS,
+                "kvm-check" | "kvm-oslist" | "kvm-osdb-update" | "kvm-install" => builtin::GROUP_KVM,
+                _ if id.starts_with("kvm-") || id.starts_with("bk-") => builtin::GROUP_CUSTOM,
+                _ => panic!("步骤 {} 未纳入分组快照", id),
+            }
+        };
+        for s in &reg {
+            assert_eq!(s.group, expected(&s.id), "步骤 {} 分组错误", s.id);
+        }
+    }
+
+    #[test]
+    fn grouped_step_ids_order_and_unknown_group() {
+        let reg = builtin::builtin_steps();
+        let groups = builtin::step_groups();
+        let grouped = grouped_step_ids(&reg, &groups, |_| true);
+
+        // 组顺序 = step_groups() 的 order
+        let group_order: Vec<&str> = grouped.iter().map(|(g, _)| g.as_str()).collect();
+        assert_eq!(
+            group_order,
+            vec!["basics", "mirror", "docker", "k8s", "k8s-ops", "kvm", "custom"]
+        );
+
+        // 组表输入顺序被打乱时仍按 order 输出
+        let shuffled: Vec<StepGroupDef> = groups.iter().rev().cloned().collect();
+        let shuffled_ids = grouped_step_ids(&reg, &shuffled, |_| true);
+        let shuffled_order: Vec<&str> = shuffled_ids.iter().map(|(g, _)| g.as_str()).collect();
+        assert_eq!(shuffled_order, group_order);
+
+        // 组内步骤顺序 = 全局 order
+        for (_, ids) in &grouped {
+            let orders: Vec<u32> = ids
+                .iter()
+                .map(|id| find_step(&reg, id).expect("步骤存在").order)
+                .collect();
+            assert!(orders.windows(2).all(|w| w[0] <= w[1]), "组内顺序必须按全局 order");
+        }
+
+        // 未知 group 落入 custom，步骤不丢
+        let mut with_unknown = reg.clone();
+        let mut unknown = reg[0].clone();
+        unknown.id = "from-typo".into();
+        unknown.group = "no-such-group".into();
+        with_unknown.push(unknown);
+        let grouped = grouped_step_ids(&with_unknown, &groups, |_| true);
+        let custom_ids = &grouped
+            .iter()
+            .find(|(g, _)| g.as_str() == builtin::GROUP_CUSTOM)
+            .unwrap()
+            .1;
+        assert!(custom_ids.iter().any(|id| id.as_str() == "from-typo"));
+    }
+
+    #[test]
+    fn grouped_step_ids_honors_predicate() {
+        let reg = builtin::builtin_steps();
+        let groups = builtin::step_groups();
+        let grouped = grouped_step_ids(&reg, &groups, |s| s.id.starts_with("kops-"));
+        let k8s_ops = &grouped
+            .iter()
+            .find(|(g, _)| g.as_str() == builtin::GROUP_K8S_OPS)
+            .unwrap()
+            .1;
+        assert_eq!(k8s_ops.len(), 14);
+        assert!(grouped.iter().all(|(g, ids)| g.as_str() == builtin::GROUP_K8S_OPS || ids.is_empty()));
     }
 }

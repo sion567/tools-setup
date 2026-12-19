@@ -3,10 +3,42 @@
 //! 未来这些声明可逐步迁移到外置 TOML（steps/custom.rs 同样解析成 StepDef）。
 //! 命令构造里对个别步骤有家族特判（mirror 官方源 / docker 的 "4" / init 的 rhel 专属 flag）。
 
-use super::schema::{build_command, CapFlags, Danger, ParamDef, ParamType, ScriptSource, StepDef};
+use super::schema::{build_command, CapFlags, Danger, ParamDef, ParamType, ScriptSource, StepDef, StepGroupDef};
 use crate::model::{DistroInfo, Family, Role};
 use crate::scripts::ScriptName;
 use std::collections::BTreeMap;
+
+// ---------- 向导步骤分组（只影响呈现，不进执行链）----------
+pub const GROUP_BASICS: &str = "basics";
+pub const GROUP_MIRROR: &str = "mirror";
+pub const GROUP_DOCKER: &str = "docker";
+pub const GROUP_K8S: &str = "k8s";
+pub const GROUP_K8S_OPS: &str = "k8s-ops";
+pub const GROUP_KVM: &str = "kvm";
+pub const GROUP_CUSTOM: &str = "custom";
+
+/// 分组表：chip 排列顺序；custom 兜底排最后。
+/// 加新组 = 这里加一行 + 相关步骤改 group 字段。
+pub fn step_groups() -> Vec<StepGroupDef> {
+    vec![
+        StepGroupDef { id: GROUP_BASICS.into(), title: "基础环境".into(), order: 10, hint: String::new() },
+        StepGroupDef { id: GROUP_MIRROR.into(), title: "软件源与更新".into(), order: 20, hint: String::new() },
+        StepGroupDef { id: GROUP_DOCKER.into(), title: "Docker".into(), order: 30, hint: String::new() },
+        StepGroupDef {
+            id: GROUP_K8S.into(), title: "K8s 集群".into(), order: 40,
+            hint: "join 编排链在组内：init → cni → join-worker；worker 侧前置缺口见设计文档 §3.4".into(),
+        },
+        StepGroupDef {
+            id: GROUP_K8S_OPS.into(), title: "K8s 运维".into(), order: 45,
+            hint: "集群已运行后的 day-2 操作；含 etcd 恢复/删除资源等危险步骤".into(),
+        },
+        StepGroupDef {
+            id: GROUP_KVM.into(), title: "KVM 虚拟化".into(), order: 50,
+            hint: "装好后进「KVM 管理」页操作虚拟机".into(),
+        },
+        StepGroupDef { id: GROUP_CUSTOM.into(), title: "自定义步骤".into(), order: 900, hint: String::new() },
+    ]
+}
 
 // ---------- 原生步骤 id ----------
 pub const NATIVE_DETECT: &str = "detect";
@@ -656,6 +688,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         // ---- 原生：探测/体检 ----
         StepDef {
             id: NATIVE_DETECT.into(),
+            group: GROUP_BASICS.into(),
             title: "探测 + 连通性体检".into(),
             order: 0,
             families: vec![],
@@ -674,6 +707,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         // ---- 静态 IP ----
         StepDef {
             id: "static-ip".into(),
+            group: GROUP_BASICS.into(),
             title: "静态 IP".into(),
             order: 10,
             families: vec![],
@@ -704,6 +738,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
         // ---- 时间同步（chrony；K8s/etcd 前置项，也是巡检展示项）----
         StepDef {
             id: "time-sync".into(),
+            group: GROUP_BASICS.into(),
             title: "时间同步 (chrony)".into(),
             order: 12,
             families: vec![],
@@ -731,6 +766,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- 代理 ----
         StepDef {
             id: "proxy".into(),
+            group: GROUP_BASICS.into(),
             title: "代理接入".into(),
             order: 20,
             families: vec![],
@@ -758,6 +794,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- 换源 ----
         StepDef {
             id: "mirror".into(),
+            group: GROUP_MIRROR.into(),
             title: "换国内镜像源".into(),
             order: 30,
             families: both.clone(),
@@ -786,6 +823,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- Docker ----
         StepDef {
             id: "docker".into(),
+            group: GROUP_DOCKER.into(),
             title: "安装 Docker CE".into(),
             order: 40,
             families: both.clone(),
@@ -813,6 +851,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- K8s ----
         StepDef {
             id: "k8s".into(),
+            group: GROUP_K8S.into(),
             title: "安装 kubelet/kubeadm/kubectl".into(),
             order: 50,
             families: both.clone(),
@@ -833,6 +872,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- containerd ----
         StepDef {
             id: "runtime".into(),
+            group: GROUP_K8S.into(),
             title: "配置 containerd".into(),
             order: 60,
             families: both.clone(),
@@ -851,6 +891,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- init ----
         StepDef {
             id: "init".into(),
+            group: GROUP_K8S.into(),
             title: "初始化控制面".into(),
             order: 70,
             families: both.clone(),
@@ -880,6 +921,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- CNI ----
         StepDef {
             id: "cni".into(),
+            group: GROUP_K8S.into(),
             title: "安装 CNI (flannel/calico)".into(),
             order: 80,
             families: both.clone(),
@@ -901,6 +943,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- join（控制面侧：生成命令）----
         StepDef {
             id: "join-cp".into(),
+            group: GROUP_K8S.into(),
             title: "生成 worker join 命令".into(),
             order: 90,
             families: both.clone(),
@@ -919,6 +962,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- join（worker 侧：执行命令）----
         StepDef {
             id: NATIVE_JOIN_WORKER.into(),
+            group: GROUP_K8S.into(),
             title: "加入集群 (join)".into(),
             order: 95,
             families: vec![],
@@ -937,6 +981,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- status ----
         StepDef {
             id: "status".into(),
+            group: GROUP_K8S.into(),
             title: "查看集群状态".into(),
             order: 100,
             families: both.clone(),
@@ -955,6 +1000,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         // ---- reset ----
         StepDef {
             id: "reset".into(),
+            group: GROUP_K8S.into(),
             title: "销毁集群 (reset)".into(),
             order: 110,
             families: both.clone(),
@@ -975,6 +1021,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     // ---- 更新/维护（运维日常动作；order 190+ 排在流水线尾部，按需勾选）----
     let index_update = StepDef {
         id: "index-update".into(),
+        group: GROUP_MIRROR.into(),
         title: "刷新软件源索引".into(),
         order: 190,
         families: both.clone(),
@@ -994,6 +1041,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     let sys_update = StepDef {
         id: "sys-update".into(),
+        group: GROUP_MIRROR.into(),
         title: "更新系统软件包".into(),
         order: 200,
         families: both.clone(),
@@ -1014,6 +1062,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     let kernel_update = StepDef {
         id: "kernel-update".into(),
+        group: GROUP_MIRROR.into(),
         title: "更新系统内核".into(),
         order: 230,
         families: both.clone(),
@@ -1034,6 +1083,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     let docker_update = StepDef {
         id: "docker-update".into(),
+        group: GROUP_DOCKER.into(),
         title: "更新 Docker CE".into(),
         order: 210,
         families: both.clone(),
@@ -1053,6 +1103,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     let k8s_update = StepDef {
         id: "k8s-update".into(),
+        group: GROUP_K8S.into(),
         title: "更新 K8s 组件".into(),
         order: 220,
         families: both.clone(),
@@ -1079,6 +1130,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     let kops = |id: &str, title: &str, order: u32| -> StepDef {
         StepDef {
             id: id.into(),
+            group: GROUP_K8S_OPS.into(),
             title: title.into(),
             order,
             families: both.clone(),
@@ -1235,6 +1287,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     let kvm_base = |id: &str, title: &str, order: u32| -> StepDef {
         StepDef {
             id: id.into(),
+            group: GROUP_CUSTOM.into(),
             title: title.into(),
             order,
             families: vec![],
@@ -1254,16 +1307,19 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     };
 
     let mut check = kvm_base("kvm-check", "KVM 硬件就绪检查", 35);
+    check.group = GROUP_KVM.into();
     check.template = "bash {script} check".into();
     check.needs_root = false;
     check.description = "CPU 虚拟化能力检查（x86 看 VT-x/AMD-V，ARM 看 /dev/kvm）与嵌套虚拟化；不就绪时退出码 1".into();
 
     let mut oslist = kvm_base("kvm-oslist", "列出可用 os-variant", 36);
+    oslist.group = GROUP_KVM.into();
     oslist.template = "bash {script} oslist".into();
     oslist.needs_root = false;
     oslist.description = "create -o 的合法值参考（输出原文展示）".into();
 
     let mut osdb = kvm_base("kvm-osdb-update", "更新 osinfo 系统库", 37);
+    osdb.group = GROUP_KVM.into();
     osdb.template = "bash {script} osdb-update".into();
     osdb.description = "oslist 数据源太旧（下拉缺新 Fedora 条目）时用：先走发行版仓库升级，\
         不够再导入上游库（GitLab，国内网络不稳）。纯离线做法：把 osinfo-db-*.tar.xz \
@@ -1271,6 +1327,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         跑完重跑「列出可用 os-variant」刷新下拉".into();
 
     let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 38);
+    install.group = GROUP_KVM.into();
     install.template = "bash {script} install {gui}".into();
     install.params = vec![ParamDef::checkbox("gui", "安装图形管理界面 virt-manager", false, "--gui")];
     install.description = "qemu + libvirt + virt-install：按宿主机的包管理器自动选 apt 或 dnf/yum\
@@ -1445,13 +1502,14 @@ netplan 与 NetworkManager 两条路径都有".into();
         (OFFICIAL, proxy may be needed) 标签与文件大小；URL 不可达（404/断网）当场报错\
         ——创建前就知道会不会 404".into();
 
-    v.extend([check, oslist, osdb, imgurl, install, bridge, create, list, start, stop, destroy, autostart, unbridge, uninstall,
+    v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, stop, destroy, autostart, unbridge, uninstall,
         snapshot, snap_list, snap_restore, snap_delete, clone]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----
     let bk_base = |id: &str, title: &str, order: u32, script: ScriptSource| -> StepDef {
         StepDef {
             id: id.into(),
+            group: GROUP_CUSTOM.into(),
             title: title.into(),
             order,
             families: vec![],

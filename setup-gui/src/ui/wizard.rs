@@ -2,15 +2,123 @@
 //! step_card 是共享渲染器，KVM/备份页复用。
 
 use crate::app::App;
-use crate::model::{StepStatus};
-use crate::steps::builtin;
-use crate::steps::schema::{ParamType, StepDef};
+use crate::model::{Machine, StepState, StepStatus};
+use crate::steps::{builtin, find_step, grouped_step_ids};
+use crate::steps::schema::{Danger, ParamType, StepDef};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub struct WizardState {
     pub expanded: BTreeSet<String>,
     pub preview: Option<(String, String)>,
+    /// None = 自动选第一个未完成组；手动点选后记住，组不再可见时回退自动
+    pub group_sel: Option<String>,
+}
+
+/// 单步状态归约：卡片徽标与 chip 聚合共用同一判定，避免两处漂移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BadgeKind {
+    Done,
+    Changed,
+    Failed,
+    Running,
+    Skipped,
+    Canceled,
+    ProbeSatisfied,
+    Idle,
+}
+
+impl BadgeKind {
+    /// 完成态：执行成功 / 已变更 / 探测已满足
+    fn is_done(self) -> bool {
+        matches!(self, BadgeKind::Done | BadgeKind::Changed | BadgeKind::ProbeSatisfied)
+    }
+}
+
+/// 聚合结果：done/total/failed/running/probe 均是组内计数。
+#[derive(Clone, Copy, Debug, Default)]
+struct GroupProgress {
+    done: usize,
+    total: usize,
+    failed: usize,
+    running: usize,
+    probe: usize,
+}
+
+fn badge_kind(
+    state: Option<&StepState>,
+    running_now: bool,
+    m: &Machine,
+    step_id: &str,
+) -> BadgeKind {
+    if running_now {
+        return BadgeKind::Running;
+    }
+    match state.map(|s| s.status) {
+        Some(StepStatus::Ok) => BadgeKind::Done,
+        Some(StepStatus::Changed) => BadgeKind::Changed,
+        Some(StepStatus::Failed) => BadgeKind::Failed,
+        Some(StepStatus::Running) => BadgeKind::Running,
+        Some(StepStatus::Skipped) => BadgeKind::Skipped,
+        Some(StepStatus::Canceled) => BadgeKind::Canceled,
+        Some(StepStatus::Pending) | None => {
+            if probe_satisfied(step_id, m).is_some() {
+                BadgeKind::ProbeSatisfied
+            } else {
+                BadgeKind::Idle
+            }
+        }
+    }
+}
+
+fn group_progress(m: &Machine, step_ids: &[String]) -> GroupProgress {
+    let mut p = GroupProgress { total: step_ids.len(), ..Default::default() };
+    for sid in step_ids {
+        let state = m.step_states.get(sid);
+        let running_now = state.map(|s| s.status == StepStatus::Running).unwrap_or(false);
+        match badge_kind(state, running_now, m, sid) {
+            k if k.is_done() => {
+                p.done += 1;
+                if k == BadgeKind::ProbeSatisfied {
+                    p.probe += 1;
+                }
+            }
+            BadgeKind::Failed => p.failed += 1,
+            BadgeKind::Running => p.running += 1,
+            _ => {}
+        }
+    }
+    p
+}
+
+/// chip 徽标优先级：运行中 > 有失败 > 全完成 > 探测满足 > 未开始。
+fn group_badge(p: GroupProgress) -> (String, egui::Color32) {
+    if p.total == 0 {
+        return ("—".into(), egui::Color32::GRAY);
+    }
+    if p.running > 0 {
+        return ("运行中".into(), egui::Color32::from_rgb(90, 170, 250));
+    }
+    if p.failed > 0 {
+        return (format!("{} 失败", p.failed), egui::Color32::from_rgb(220, 80, 80));
+    }
+    if p.done == p.total {
+        return ("完成 ✓".into(), egui::Color32::from_rgb(70, 180, 100));
+    }
+    if p.probe > 0 {
+        return ("探测满足".into(), egui::Color32::from_rgb(90, 170, 250));
+    }
+    ("未开始".into(), egui::Color32::GRAY)
+}
+
+/// 校验手动分组选择：组在当前机器可见集合里就保留，否则回退自动。
+/// 切机器、改角色、探测后家族过滤变化都会自然触发这里的回退。
+fn validated_group_sel(
+    group_sel: Option<&str>,
+    grouped: &[(String, Vec<String>)],
+) -> Option<String> {
+    let gid = group_sel?;
+    grouped.iter().any(|(g, _)| g.as_str() == gid).then(|| gid.to_string())
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
@@ -108,23 +216,121 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.separator();
 
-    // ---- 步骤卡片 ----
+    // ---- 分组导航 + 单组视图 ----
     let registry = app.registry.clone();
+    // 过滤规则统一在这里执行；隐藏步骤（bk-*/非基础 kvm-*）不进 chip
+    let grouped: Vec<(String, Vec<String>)> = grouped_step_ids(&registry, &app.step_groups, |s| {
+        if s.id.starts_with("bk-") {
+            return false;
+        }
+        if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
+            return false;
+        }
+        s.applies_to(m.distro.as_ref(), m.role)
+    })
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .collect();
+
+    // 校验手动选择：切机器/改角色/探测后组不可见则回退自动
+    if app.wizard.group_sel.is_some() {
+        app.wizard.group_sel =
+            validated_group_sel(app.wizard.group_sel.as_deref(), &grouped);
+    }
+
+    // 手动选择优先；自动 = 第一个未完成组；全完成则退回第一组
+    let selected_group: Option<String> = match app.wizard.group_sel.clone() {
+        Some(gid) => Some(gid),
+        None => grouped
+            .iter()
+            .find(|(_, ids)| {
+                let p = group_progress(&m, ids);
+                p.done < p.total
+            })
+            .or_else(|| grouped.first())
+            .map(|(g, _)| g.clone()),
+    };
+
+    // chip 行（不随卡片滚动，7 组由 horizontal_wrapped 自动换行）
+    ui.horizontal_wrapped(|ui| {
+        for (gid, ids) in &grouped {
+            let p = group_progress(&m, ids);
+            let (badge, color) = group_badge(p);
+            let title = app
+                .step_groups
+                .iter()
+                .find(|g| g.id.as_str() == gid.as_str())
+                .map(|g| g.title.clone())
+                .unwrap_or_else(|| gid.clone());
+            let selected = selected_group.as_deref() == Some(gid.as_str());
+            let text = egui::RichText::new(format!("{title} {}/{} {badge}", p.done, p.total)).color(color);
+            let resp = ui.selectable_label(selected, text);
+            if resp.clicked() {
+                app.wizard.group_sel = Some(gid.clone());
+            }
+            resp.on_hover_text(format!(
+                "{}/{} 完成 · {} 失败 · {} 运行中 · {} 探测满足 · {} 未执行/跳过/取消（点击只看本组）",
+                p.done, p.total, p.failed, p.running, p.probe,
+                p.total.saturating_sub(p.done + p.failed + p.running),
+            ));
+        }
+    });
+    ui.separator();
+
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for step in &registry {
-            // 向导显示流水线步骤：含 KVM 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）；
-            // 其余 KVM 操作在 KVM 管理页、备份在备份页
-            if step.id.starts_with("bk-") {
-                continue;
+        let Some((gid, ids)) = grouped
+            .iter()
+            .find(|(g, _)| selected_group.as_deref() == Some(g.as_str()))
+        else {
+            ui.label("没有适合本机的步骤");
+            return;
+        };
+        let p = group_progress(&m, ids);
+        let (title, hint) = app
+            .step_groups
+            .iter()
+            .find(|g| g.id.as_str() == gid.as_str())
+            .map(|g| (g.title.clone(), g.hint.clone()))
+            .unwrap_or_else(|| (gid.clone(), String::new()));
+
+        ui.horizontal(|ui| {
+            ui.heading(title.as_str());
+            ui.label(format!("{}/{} 完成 · {} 失败", p.done, p.total, p.failed));
+            let enabled_in_group: Vec<String> = ids
+                .iter()
+                .filter(|sid| m.enabled_steps.contains(*sid))
+                .cloned()
+                .collect();
+            let has_danger = enabled_in_group.iter().any(|sid| {
+                matches!(
+                    find_step(&registry, sid).map(|s| s.danger),
+                    Some(Danger::Destructive) | Some(Danger::Warn)
+                )
+            });
+            let hover = if has_danger {
+                "只连跑本组已勾选步骤（队列按全局 order）；含危险操作，与全局连跑一致不再单独确认"
+            } else {
+                "只连跑本组已勾选步骤（队列按全局 order），与全局连跑同一入口"
+            };
+            if ui.button("连跑本组").on_hover_text(hover).clicked() {
+                if enabled_in_group.is_empty() {
+                    app.toast("本组没有勾选任何步骤");
+                } else {
+                    // start_run_queue 按传入顺序排队；ids 已由 grouped_step_ids 按全局 order 排好
+                    app.start_run_queue(&machine_id, enabled_in_group);
+                }
             }
-            if step.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&step.id) {
-                continue;
+        });
+        if !hint.is_empty() {
+            ui.label(egui::RichText::new(hint.as_str()).weak().small());
+        }
+        ui.separator();
+
+        for sid in ids {
+            if let Some(step) = find_step(&registry, sid) {
+                step_card(app, ui, &machine_id, step);
+                ui.add_space(4.0);
             }
-            if !step.applies_to(m.distro.as_ref(), m.role) {
-                continue;
-            }
-            step_card(app, ui, &machine_id, step);
-            ui.add_space(4.0);
         }
     });
 }
@@ -150,31 +356,31 @@ fn probe_satisfied(step_id: &str, m: &crate::model::Machine) -> Option<&'static 
 
 fn status_badge(
     ui: &mut egui::Ui,
-    state: Option<&crate::model::StepState>,
+    state: Option<&StepState>,
     running_now: bool,
-    m: &crate::model::Machine,
+    m: &Machine,
     step_id: &str,
 ) {
-    let (text, color) = match state.map(|s| s.status) {
-        _ if running_now => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
-        Some(StepStatus::Ok) => ("成功", egui::Color32::from_rgb(70, 180, 100)),
-        Some(StepStatus::Changed) => ("已变更", egui::Color32::from_rgb(60, 180, 190)),
-        Some(StepStatus::Failed) => ("失败", egui::Color32::from_rgb(220, 80, 80)),
-        Some(StepStatus::Skipped) => ("已跳过", egui::Color32::GRAY),
-        Some(StepStatus::Canceled) => ("已取消", egui::Color32::from_rgb(220, 160, 70)),
-        Some(StepStatus::Running) => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
-        None | Some(StepStatus::Pending) => {
-            // 从未有效执行过：探测显示目标已满足 → 蓝「已设置/已安装」；否则灰「未执行」
-            if let Some(text) = probe_satisfied(step_id, m) {
-                ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(90, 170, 250)))
-                    .on_hover_text(
-                        "探测到目标已满足（IP 已填入参数 / 已是国内源 / 软件已在），\
-                        蓝色 = 无需执行，不是「未执行」；仍可手动执行，脚本会按现状自行处理",
-                    );
-                return;
-            }
-            ("未执行", egui::Color32::GRAY)
-        }
+    let kind = badge_kind(state, running_now, m, step_id);
+    if kind == BadgeKind::ProbeSatisfied {
+        // 探测满足：保留原来的「已设置/已安装」文案与说明
+        let text = probe_satisfied(step_id, m).unwrap_or("已满足");
+        ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(90, 170, 250)))
+            .on_hover_text(
+                "探测到目标已满足（IP 已填入参数 / 已是国内源 / 软件已在），\
+                蓝色 = 无需执行，不是「未执行」；仍可手动执行，脚本会按现状自行处理",
+            );
+        return;
+    }
+    let (text, color) = match kind {
+        BadgeKind::Done => ("成功", egui::Color32::from_rgb(70, 180, 100)),
+        BadgeKind::Changed => ("已变更", egui::Color32::from_rgb(60, 180, 190)),
+        BadgeKind::Failed => ("失败", egui::Color32::from_rgb(220, 80, 80)),
+        BadgeKind::Running => ("运行中", egui::Color32::from_rgb(90, 170, 250)),
+        BadgeKind::Skipped => ("已跳过", egui::Color32::GRAY),
+        BadgeKind::Canceled => ("已取消", egui::Color32::from_rgb(220, 160, 70)),
+        BadgeKind::Idle => ("未执行", egui::Color32::GRAY),
+        BadgeKind::ProbeSatisfied => unreachable!(),
     };
     ui.label(egui::RichText::new(text).color(color));
 }
@@ -638,5 +844,104 @@ mod tests {
         assert_eq!(probe_satisfied("static-ip", &m), None);
         // 已执行过的步骤不受影响（状态由 step_states 表达，badge 不会走到 probe_satisfied）
         assert_eq!(probe_satisfied("reset", &m), None);
+    }
+
+    #[test]
+    fn group_badge_priority() {
+        // 运行中 > 有失败 > 全完成 > 探测满足 > 未开始
+        let p = GroupProgress { done: 2, total: 4, failed: 1, running: 1, probe: 0 };
+        assert_eq!(group_badge(p).0, "运行中");
+        let p = GroupProgress { done: 2, total: 4, failed: 1, running: 0, probe: 0 };
+        assert_eq!(group_badge(p).0, "1 失败");
+        let p = GroupProgress { done: 4, total: 4, failed: 0, running: 0, probe: 0 };
+        assert_eq!(group_badge(p).0, "完成 ✓");
+        let p = GroupProgress { done: 1, total: 4, failed: 0, running: 0, probe: 1 };
+        assert_eq!(group_badge(p).0, "探测满足");
+        let p = GroupProgress { done: 0, total: 4, failed: 0, running: 0, probe: 0 };
+        assert_eq!(group_badge(p).0, "未开始");
+    }
+
+    #[test]
+    fn group_progress_counts_badge_kinds() {
+        let mut m = crate::model::Machine::new("t", "127.0.0.1");
+        let ids: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        for (id, status) in [
+            ("a", StepStatus::Ok),
+            ("b", StepStatus::Changed),
+            ("c", StepStatus::Failed),
+            ("d", StepStatus::Skipped),
+            ("e", StepStatus::Canceled),
+        ] {
+            m.step_states.insert(
+                id.into(),
+                StepState {
+                    status,
+                    finished_at: String::new(),
+                    exit_code: None,
+                    summary: String::new(),
+                },
+            );
+        }
+        // Ok + Changed 算完成，Failed 单列；Skipped/Canceled 既不算完成也不算失败
+        let p = group_progress(&m, &ids);
+        assert_eq!(p.done, 2);
+        assert_eq!(p.failed, 1);
+        assert_eq!(p.total, 5);
+        assert_eq!(p.probe, 0);
+    }
+
+    #[test]
+    fn group_progress_counts_probe_satisfied() {
+        let mut m = crate::model::Machine::new("t", "127.0.0.1");
+        m.probe = Some(crate::model::ProbeReport {
+            mirror_kind: "domestic".into(),
+            ..Default::default()
+        });
+        let p = group_progress(&m, &["mirror".to_string()]);
+        assert_eq!(p.done, 1);
+        assert_eq!(p.probe, 1);
+    }
+
+    #[test]
+    fn worker_group_filter_keeps_expected_steps() {
+        use crate::model::{DistroInfo, Family, Role};
+        // 用已探测的发行版隔离角色过滤：distro=None 会连带过滤掉所有家族专属步骤，
+        // 那是既有语义（见 applies_to），不是本测试要验证的角色收窄。
+        let distro = DistroInfo {
+            family: Some(Family::Deb),
+            id: "ubuntu".into(),
+            version: "24.04".into(),
+            codename: String::new(),
+            arch: "x86_64".into(),
+            pretty: String::new(),
+        };
+        let reg = builtin::builtin_steps();
+        let groups = builtin::step_groups();
+        let grouped = grouped_step_ids(&reg, &groups, |s| {
+            if s.id.starts_with("bk-") {
+                return false;
+            }
+            if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
+                return false;
+            }
+            s.applies_to(Some(&distro), Role::Worker)
+        });
+        let ids: Vec<String> = grouped.into_iter().flat_map(|(_, ids)| ids).collect();
+        assert!(!ids.iter().any(|id| id == "init"), "init 仅控制面");
+        assert!(!ids.iter().any(|id| id == "join-cp"), "join-cp 仅控制面");
+        assert!(!ids.iter().any(|id| id == "kops-etcd-restore"), "etcd 恢复仅控制面");
+        assert!(ids.iter().any(|id| id == "join-worker"), "worker 需要 join-worker");
+        assert!(ids.iter().any(|id| id == "kops-upgrade-node"), "upgrade-node 全角色");
+    }
+
+    #[test]
+    fn group_sel_validation() {
+        let grouped = grouped_step_ids(&builtin::builtin_steps(), &builtin::step_groups(), |_| true);
+        // 组仍可见：保留（切机器后组仍存在也走这条）
+        assert_eq!(validated_group_sel(Some("k8s"), &grouped).as_deref(), Some("k8s"));
+        // 组不可见（切机器/角色变化/步骤被过滤）：回退自动
+        assert_eq!(validated_group_sel(Some("no-such"), &grouped), None);
+        // 自动模式
+        assert_eq!(validated_group_sel(None, &grouped), None);
     }
 }

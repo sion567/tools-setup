@@ -170,6 +170,15 @@ impl ScriptSource {
     }
 }
 
+/// 步骤分组（只影响向导呈现，不影响执行顺序/队列）
+#[derive(Clone, Debug)]
+pub struct StepGroupDef {
+    pub id: String,
+    pub title: String,
+    pub order: u32,
+    pub hint: String,
+}
+
 /// 一个可执行步骤的完整声明
 #[derive(Clone, Debug)]
 pub struct StepDef {
@@ -196,6 +205,8 @@ pub struct StepDef {
     pub description: String,
     /// 原生步骤标记（模板为空且 id 在 NATIVE 集合内）
     pub native: bool,
+    /// 向导分组 id；空/未知 = custom（只影响呈现，不进执行链）
+    pub group: String,
 }
 
 impl StepDef {
@@ -359,6 +370,7 @@ mod tests {
             suggest_skip_if_direct: false,
             description: String::new(),
             native: false,
+            group: String::new(),
         }
     }
 

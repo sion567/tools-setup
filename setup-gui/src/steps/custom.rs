@@ -14,6 +14,7 @@
 //! confirm_token = ""
 //! danger = "normal"           # normal / warn / destructive
 //! description = "说明"
+//! group = "docker"            # 可选：basics/mirror/docker/k8s/k8s-ops/kvm/custom；缺省/未知 → custom
 //!
 //! [[params]]
 //! key = "mirror"
@@ -63,6 +64,8 @@ struct CustomStepToml {
     confirm_token: String,
     danger: String,
     description: String,
+    /// 向导分组 id；缺省/未知 → custom（与其它字段不同，不因未知值报错）
+    group: String,
     params: Vec<CustomParamToml>,
 }
 
@@ -81,6 +84,7 @@ impl Default for CustomStepToml {
             confirm_token: String::new(),
             danger: "normal".into(),
             description: String::new(),
+            group: String::new(),
             params: vec![],
         }
     }
@@ -199,8 +203,17 @@ fn parse_step(t: CustomStepToml) -> Result<StepDef> {
         "destructive" => Danger::Destructive,
         other => anyhow::bail!("未知 danger: {other}"),
     };
+    // group 是唯一"未知值不报错"的字段：空串/未知组 id 一律映射到 custom，
+    // 否则旧 TOML 或写错组名会让整个步骤消失（违反"永不丢步骤"）。
+    let raw_group = t.group.trim();
+    let group = if super::builtin::step_groups().iter().any(|g| g.id.as_str() == raw_group) {
+        raw_group.to_string()
+    } else {
+        super::builtin::GROUP_CUSTOM.to_string()
+    };
     let params = t.params.into_iter().map(parse_param).collect::<Result<Vec<_>>>()?;
     Ok(StepDef {
+        group,
         id: t.id,
         title: t.title,
         order: t.order,
@@ -339,5 +352,26 @@ template = "bash {script}"
         )
         .unwrap();
         assert!(parse_step(t).is_err());
+    }
+
+    #[test]
+    fn toml_group_defaults_to_custom_and_accepts_known_group() {
+        let base = r#"
+id = "x"
+title = "x"
+script = "x.sh"
+template = "bash {script}"
+"#;
+        // 缺 group → custom（旧 TOML 向后兼容）
+        let t: CustomStepToml = toml::from_str(base).unwrap();
+        assert_eq!(parse_step(t).unwrap().group, crate::steps::builtin::GROUP_CUSTOM);
+
+        // 未知 group → custom，不报错（与其它字段的校验风格刻意不同）
+        let t: CustomStepToml = toml::from_str(&format!("{base}\ngroup = \"typo\"\n")).unwrap();
+        assert_eq!(parse_step(t).unwrap().group, crate::steps::builtin::GROUP_CUSTOM);
+
+        // 已知 group → trim 后透传
+        let t: CustomStepToml = toml::from_str(&format!("{base}\ngroup = \" docker \"\n")).unwrap();
+        assert_eq!(parse_step(t).unwrap().group, "docker");
     }
 }

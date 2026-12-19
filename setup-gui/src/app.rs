@@ -6,7 +6,7 @@ use crate::model::{AppState, AuthMethod, Machine, Role, StepState, StepStatus};
 use crate::netguard::{Action, NetAction};
 use crate::settings::Settings;
 use crate::ssh::{ConnPool, ExecRequest};
-use crate::steps::schema::{ScriptSource, StepDef};
+use crate::steps::schema::{ScriptSource, StepDef, StepGroupDef};
 use crate::steps::{builtin, custom, registry};
 use crate::util::{classify_line, LogLevel};
 use crate::{model, ui};
@@ -322,6 +322,8 @@ pub(crate) struct App {
     pub pool: Arc<ConnPool>,
     pub jobs: Arc<JobManager>,
     pub registry: Vec<StepDef>,
+    /// 向导分组表（只影响呈现；由 builtin::step_groups() 生成一次）
+    pub step_groups: Vec<StepGroupDef>,
     /// 任务历史（SQLite + 日志归档；打开失败时内部降级为空库）
     pub history: HistoryStore,
 
@@ -563,6 +565,7 @@ impl App {
             pool: Arc::new(ConnPool::new()),
             jobs: Arc::new(JobManager::new(max_parallel, rt_handle)),
             registry,
+            step_groups: builtin::step_groups(),
             history,
             logs: Default::default(),
             job_steps: Default::default(),
