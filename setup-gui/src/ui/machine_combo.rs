@@ -1,6 +1,6 @@
 //! 机器选择下拉的树形组件：层级来自 Machine.jump_via，与左侧机器栏一致。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::model::Machine;
 
@@ -121,6 +121,44 @@ fn render_children(
         } else {
             ui.selectable_value(sel, m.id.clone(), m.name.as_str());
         }
+    }
+}
+
+/// 机器勾选树（多选弹窗共用）：层级 = jump_via（深链/成环机器自动提根），
+/// 行 = 复选框 + 机器名，`suffix` 由调用方定制行尾说明（如 IP·角色、已属集群）。
+pub(crate) fn pick_tree(
+    ui: &mut egui::Ui,
+    parent: Option<&str>,
+    depth: usize,
+    machines: &[Machine],
+    parents: &BTreeMap<String, Option<String>>,
+    sel: &mut BTreeSet<String>,
+    suffix: &dyn Fn(&Machine) -> String,
+) {
+    if depth > 8 {
+        return;
+    }
+    let mut children: Vec<&Machine> = machines
+        .iter()
+        .filter(|m| parents.get(&m.id).and_then(|p| p.as_deref()) == parent)
+        .collect();
+    children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    for m in children {
+        let mut on = sel.contains(&m.id);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0 * (depth - 1) as f32);
+            if ui
+                .checkbox(&mut on, format!("{} {}", m.name, suffix(m)))
+                .changed()
+            {
+                if on {
+                    sel.insert(m.id.clone());
+                } else {
+                    sel.remove(&m.id);
+                }
+            }
+        });
+        pick_tree(ui, Some(&m.id), depth + 1, machines, parents, sel, suffix);
     }
 }
 

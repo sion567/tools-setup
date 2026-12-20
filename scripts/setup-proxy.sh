@@ -12,12 +12,16 @@
 #
 #   工具                  | 代理配置在哪
 #   ----------------------+-------------------------------------------
-#   apt / apt-get         | /etc/apt/apt.conf.d/95proxy
+#   apt / apt-get         | /etc/apt/apt.conf.d/95proxy（deb 系）
+#   dnf / yum             | /etc/dnf/dnf.conf 的 proxy=（rhel 系）
 #   curl / wget / git     | 环境变量 http_proxy / https_proxy，写入
 #   等环境变量类工具       | /etc/environment（PAM 级），sudo 也生效——
 #                         | 普通 export 在 sudo 下会被丢弃
 #   docker 守护进程        | /etc/systemd/system/docker.service.d/proxy.conf
 #                         | （覆盖 docker pull/push；不含 docker CLI）
+#   containerd（CRI 拉镜像）| /etc/systemd/system/containerd.service.d/proxy.conf
+#                         | （由 setup-rhel/deb.sh 的 runtime 子命令按本脚本
+#                         |   写入的 apt/dnf 代理生成，kubeadm init 拉镜像走它）
 #
 # 本脚本固化了踩过的坑:
 #   * `sudo 命令` 会丢弃 export 的环境变量（env_reset）——必须用
@@ -39,7 +43,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.1"
+VERSION="1.2"
 
 # 调试模式: sudo DEBUG=1 bash setup-proxy.sh <action> 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -51,11 +55,17 @@ PROXY_HOST="192.168.40.198"
 HTTP_PORT="8888"
 PROXY_USER="puser"
 PROXY_PASS_ENC="Password123%21"   # URL 编码: 密码里的 '!' 必须写成 %21
-NO_PROXY_LIST="localhost,127.0.0.1,::1"   # 不用 CIDR（大多数工具不认）
-
 PROXY_URL="http://${PROXY_USER}:${PROXY_PASS_ENC}@${PROXY_HOST}:${HTTP_PORT}"
 
+# NO_PROXY 豁免：本地 + 全部 RFC1918 内网段 + 集群域名后缀。
+# 内网地址走外网代理必然失败（代理路由不回内网），且会劫持 kubectl/kubeadm
+# 到 apiserver 的连接（kubeadm 的 HTTPProxyCIDR 警告就是这件事）。
+# CIDR 写法：Go 系工具（kubeadm/kubelet/kubectl/containerd）与新版 curl 支持；
+# 不支持的老工具会忽略该条目，退回原有行为。
+NO_PROXY_LIST="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+
 APT_CONF="/etc/apt/apt.conf.d/95proxy"
+DNF_CONF="/etc/dnf/dnf.conf"
 ENV_FILE="/etc/environment"
 DOCKER_CONF="/etc/systemd/system/docker.service.d/proxy.conf"
 TS=$(date +%Y%m%d-%H%M%S)
@@ -87,34 +97,52 @@ usage() {
     cat <<'EOF'
 Usage: sudo bash setup-proxy.sh [apply|docker|show|test|remove|help]
 
-  apply   (default) configure apt proxy + global env (/etc/environment)
+  apply   (default) configure package-manager proxy (apt on deb / dnf on rhel)
+                    + global env (/etc/environment)
   docker            also configure docker daemon proxy and restart docker
   show              print current proxy configuration (passwords masked)
   test              end-to-end connectivity test through the proxy
   remove            undo everything this script wrote
 
-Note: /etc/environment takes effect after re-login; apt applies at once.
+Note: /etc/environment takes effect after re-login; apt/dnf apply at once.
 EOF
 }
 
-# ---------- apply: apt + 全局环境变量 ----------
+# ---------- apply: 包管理器代理（apt/dnf 按家族自适应）+ 全局环境变量 ----------
 do_apply() {
     need_root "$@"
     mkdir -p "$BACKUP_DIR"
-    for f in "$APT_CONF" "$ENV_FILE" "$DOCKER_CONF"; do
+    for f in "$APT_CONF" "$DNF_CONF" "$ENV_FILE" "$DOCKER_CONF"; do
         [ -e "$f" ] && cp -a "$f" "$BACKUP_DIR/" || true
     done
     echo "Backed up existing config -> $BACKUP_DIR"
 
-    # 1. apt：以 root 运行的 apt-get 立即生效
+    # 1a. apt（deb 系）：以 root 运行的 apt-get 立即生效
     # 精简/最小化系统可能没有 apt.conf.d 目录，写之前先建，避免 cat 重定向失败
-    mkdir -p "$(dirname "$APT_CONF")"
-    cat > "$APT_CONF" <<EOF
+    if command -v apt-get >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$APT_CONF")"
+        cat > "$APT_CONF" <<EOF
 Acquire::http::Proxy "${PROXY_URL}";
 Acquire::https::Proxy "${PROXY_URL}";
 EOF
-    chmod 644 "$APT_CONF"
-    echo "[ok] apt proxy    -> $APT_CONF (effective now)"
+        chmod 644 "$APT_CONF"
+        echo "[ok] apt proxy    -> $APT_CONF (effective now)"
+    else
+        echo "[skip] apt proxy  -> not a deb system"
+    fi
+
+    # 1b. dnf/yum（rhel 系）：裸 dnf 命令、dnf 定时任务都要走代理
+    # 幂等：先删旧 proxy= 行，再紧跟 [main] 段头插入；无 [main] 则补段头
+    if command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$DNF_CONF")"
+        [ -f "$DNF_CONF" ] || echo "[main]" > "$DNF_CONF"
+        grep -q '^[ \t]*\[main\]' "$DNF_CONF" || sed -i '1i [main]' "$DNF_CONF"
+        sed -i '/^[ \t]*proxy[ \t]*=/d' "$DNF_CONF"
+        sed -i '/^[ \t]*\[main\]/a proxy='"${PROXY_URL}" "$DNF_CONF"
+        echo "[ok] dnf proxy    -> $DNF_CONF (effective now)"
+    else
+        echo "[skip] dnf proxy  -> not a dnf system"
+    fi
 
     # 2. 全局环境变量，覆盖 curl/wget/git 以及所有 sudo 命令。
     #    先清掉旧的代理行，保证重复运行幂等
@@ -173,6 +201,13 @@ do_show() {
     echo "=== $APT_CONF ==="
     if [ -f "$APT_CONF" ]; then mask_pw < "$APT_CONF"; else echo "  (not configured)"; fi
     echo ""
+    echo "=== proxy lines in $DNF_CONF ==="
+    if [ -f "$DNF_CONF" ] && grep -Eq '^[ \t]*proxy[ \t]*=' "$DNF_CONF"; then
+        grep -E '^[ \t]*proxy[ \t]*=' "$DNF_CONF" | mask_pw
+    else
+        echo "  (not configured)"
+    fi
+    echo ""
     echo "=== proxy lines in $ENV_FILE ==="
     if [ -f "$ENV_FILE" ] && grep -Eq '^(http_proxy|https_proxy|no_proxy|all_proxy)' "$ENV_FILE"; then
         grep -E '^(http_proxy|https_proxy|no_proxy|all_proxy|HTTP_PROXY|HTTPS_PROXY)' "$ENV_FILE" | mask_pw
@@ -215,6 +250,10 @@ do_test() {
 do_remove() {
     need_root "$@"
     if [ -f "$APT_CONF" ]; then rm -f "$APT_CONF"; echo "[ok] removed $APT_CONF"; fi
+    if [ -f "$DNF_CONF" ] && grep -Eq '^[ \t]*proxy[ \t]*=' "$DNF_CONF"; then
+        sed -i '/^[ \t]*proxy[ \t]*=/d' "$DNF_CONF"
+        echo "[ok] purged proxy lines from $DNF_CONF"
+    fi
     if [ -f "$ENV_FILE" ]; then
         sed -E -i '/^(http_proxy|https_proxy|HTTP_PROXY|HTTPS_PROXY|no_proxy|NO_PROXY|all_proxy|ALL_PROXY)=/d' "$ENV_FILE"
         echo "[ok] purged proxy lines from $ENV_FILE"
@@ -243,4 +282,7 @@ main() {
     esac
 }
 
-main "$@"
+# 只在直接执行时跑主流程（被单元测试 source 时不执行）
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

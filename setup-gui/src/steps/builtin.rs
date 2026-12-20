@@ -88,7 +88,7 @@ pub fn is_kvm_basic_step(id: &str) -> bool {
 /// 划界原则 = 作用对象：这些动作作用于集群（init 一次、join 依赖 init、
 /// 升级有官方顺序），不是单机动作；装包/容器运行时留在向导（见 GROUP_K8S）。
 /// 升级五步原先在 GROUP_K8S_OPS，排水/解除排水是升级伴生动作一起迁移。
-pub const K8S_MGMT_STEPS: [&str; 11] = [
+pub const K8S_MGMT_STEPS: [&str; 13] = [
     "k8s-node-prep",
     "init",
     "cni",
@@ -100,6 +100,8 @@ pub const K8S_MGMT_STEPS: [&str; 11] = [
     "kops-drain",
     "kops-uncordon",
     "kops-upgrade-node",
+    "kops-workload-on",
+    "kops-workload-off",
 ];
 
 /// 步骤 id 是否属于「K8s 管理」页（向导/批量页用它隐藏，K8s 管理页用它取步骤）
@@ -798,7 +800,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             params: vec![ParamDef::select(
                 "action",
                 "动作",
-                &[("apply", "apply: 配 apt 代理+全局环境变量"),
+                &[("apply", "apply: 配置全局代理（apt/dnf 源 + /etc/environment，脚本下载与 containerd 拉镜像共用）"),
                   ("docker", "docker: 另配 docker 守护进程代理并重启"),
                   ("test", "test: 端到端连通性测试"),
                   ("show", "show: 查看当前配置"),
@@ -811,7 +813,10 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: true,
-            description: "本内网无直接出网能力时需要；直连体检通过时会建议跳过（设置页可改代理参数，上传前自动注入脚本常量块）".into(),
+            description: "本内网无直接出网能力时需要；直连体检通过时会建议跳过。\
+                是后续下载与 K8s 镜像拉取的代理基础（apt 源 + /etc/environment；\
+                runtime 子命令据此给 containerd 注入拉镜像代理，docker daemon 需另跑 docker 动作）。\
+                设置页可改代理参数，上传前自动注入脚本常量块".into(),
             native: false,
         },
         // ---- 换源 ----
@@ -889,7 +894,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "官方 pkgs.k8s.io 源；deb 系装完自动锁版本".into(),
+            description: "官方 pkgs.k8s.io 源；含 cri-tools（节点排障用 crictl）；deb 系装完自动锁版本".into(),
             native: false,
         },
         // ---- containerd ----
@@ -908,7 +913,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）".into(),
+            description: "SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）；\
+                机器配过代理时自动注入 containerd 拉镜像代理，kubeadm init 拉镜像不再超时".into(),
             native: false,
         },
         // ---- node-prep（K8s 管理页·节点准备：worker 侧 hostname/swap；控制面由 init 覆盖） ----
@@ -1035,7 +1041,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             order: 110,
             families: both.clone(),
             roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-            template: "bash {script} reset".into(),
+            template: "bash {script} reset -y".into(),
             params: vec![],
             needs_root: true,
             pty: true,
@@ -1193,7 +1199,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         不依赖容器里有 tar），保存前先验证快照可读，按份数滚动清理".into();
 
     let mut kops_restore = kops("kops-etcd-restore", "恢复 etcd 快照 ⚠️", 242);
-    kops_restore.template = "bash {script} etcd-restore {snapshot}".into();
+    kops_restore.template = "bash {script} etcd-restore {snapshot} -y".into();
     kops_restore.params = vec![ParamDef::text(
         "snapshot",
         "快照文件路径",
@@ -1233,7 +1239,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         kubelet/kubectl 并重启 kubelet；已在该系列最新补丁时自动 [STATUS] skipped".into();
 
     let mut kops_drain = kops("kops-drain", "排水节点 (cordon+drain)", 247);
-    kops_drain.template = "bash {script} drain {node} {force}".into();
+    kops_drain.template = "bash {script} drain {node} {force} -y".into();
     kops_drain.params = vec![
         ParamDef::text("node", "目标节点名", "", None, true).with_help("kubectl get nodes 里的名字"),
         ParamDef::checkbox("force", "连孤儿 Pod 一起驱逐 (--force)", false, "--force"),
@@ -1260,6 +1266,17 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_upgrade_node.danger = Danger::Warn;
     kops_upgrade_node.description = "kubeadm upgrade node + 装新 kubelet/kubectl + 重启 kubelet；\
         控制面必须先升（upgrade-control）".into();
+
+    // ---- 控制面兼跑业务（机器不够的经典玩法：单节点/小集群让 master 也调度业务 Pod）----
+    let mut kops_workload_on = kops("kops-workload-on", "控制面兼跑业务 (去调度污点)", 254);
+    kops_workload_on.template = "bash {script} workload-on".into();
+    kops_workload_on.description = "去掉控制面的 node-role.kubernetes.io/control-plane:NoSchedule 污点，\
+        业务 Pod 开始往 master 上调度（单节点集群即成）；已是免污点状态时 [STATUS] skipped".into();
+
+    let mut kops_workload_off = kops("kops-workload-off", "恢复控制面隔离 (重加污点)", 255);
+    kops_workload_off.template = "bash {script} workload-off".into();
+    kops_workload_off.description = "重新打上 control-plane:NoSchedule 污点：业务 Pod 不再往 master 调度\
+        （已在跑的业务 Pod 不驱逐，重排时才挪走）；已是隔离状态时 [STATUS] skipped".into();
 
     // ---- 应用级排查（只读三件套 + 删除；凭据同 drain: admin.conf/KUBECONFIG）----
     let mut kops_pods = kops("kops-pods", "K8s Pod 列表", 250);
@@ -1292,7 +1309,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_logs.description = "kubectl logs（截尾输出，适配任务日志面板）；实时跟踪 -f 请 SSH 到节点直接敲".into();
 
     let mut kops_delete = kops("kops-delete", "K8s 删除资源 ⚠️", 253);
-    kops_delete.template = "bash {script} delete {type} {name} {ns}".into();
+    kops_delete.template = "bash {script} delete {type} {name} {ns} -y".into();
     kops_delete.params = vec![
         ParamDef::text("type", "资源类型", "", None, true)
             .with_help("pod / svc / deploy / ...（删 namespace 会连带全部资源）"),
@@ -1306,7 +1323,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
 
     v.extend([kops_status, kops_backup, kops_restore, kops_certs_check, kops_certs_renew,
               kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node,
-              kops_pods, kops_describe, kops_logs, kops_delete]);
+              kops_pods, kops_describe, kops_logs, kops_delete,
+              kops_workload_on, kops_workload_off]);
 
     // ---- KVM 系列（apt 系与 dnf/yum 系宿主机，x86_64 / aarch64）----
     // 基础四步（check/oslist/osdb-update/install）在装机向导展示；其余由 KVM 管理页使用。
@@ -1758,6 +1776,17 @@ mod tests {
         let p = step("kops-pods");
         let cmd4 = command_for(&p, &m(&[("ns", "")]), None).unwrap();
         assert!(cmd4.ends_with("pods"), "{cmd4}");
+        // workload on/off: 无参数子命令，只读污点协议（skipped/changed 由脚本报）
+        let won = step("kops-workload-on");
+        let woff = step("kops-workload-off");
+        let cmd5 = command_for(&won, &m(&[]), None).unwrap();
+        assert!(cmd5.ends_with("workload-on"), "{cmd5}");
+        let cmd6 = command_for(&woff, &m(&[]), None).unwrap();
+        assert!(cmd6.ends_with("workload-off"), "{cmd6}");
+        // 两者都是控制面动作（kops 闭包默认 roles），且进了 K8s 管理页清单
+        assert!(won.roles.contains(&crate::model::Role::ControlPlane));
+        assert!(is_k8s_mgmt_step("kops-workload-on"));
+        assert!(is_k8s_mgmt_step("kops-workload-off"));
     }
 
     #[test]

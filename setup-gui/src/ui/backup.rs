@@ -72,15 +72,20 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let registry = app.registry.clone();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for step in &registry {
-            if !step.id.starts_with("bk-") {
-                continue;
-            }
-            crate::ui::wizard::step_card(app, ui, &app.backup.machine_sel.clone(), step);
-            ui.add_space(4.0);
-        }
-    });
+    // 底部留 8px：滚动区顶到边界会盖住日志面板拖动条的命中区（同 K8s 管理页）
+    egui::Frame::new()
+        .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for step in &registry {
+                    if !step.id.starts_with("bk-") {
+                        continue;
+                    }
+                    crate::ui::wizard::step_card(app, ui, &app.backup.machine_sel.clone(), step);
+                    ui.add_space(4.0);
+                }
+            });
+        });
 }
 
 fn fetch_images_txt(app: &mut App) {

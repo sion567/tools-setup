@@ -43,7 +43,16 @@ pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
                     .machines
                     .iter()
                     .filter(|m| app.logs.contains_key(&m.id) || app.running.get(&m.id).copied().unwrap_or(0) > 0)
-                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .map(|m| {
+                        // 页签显示 宿主机/机器名：重名 VM（多台 vm1）靠宿主区分
+                        let name = match m.jump_via.as_deref().and_then(|pid| {
+                            app.state.machines.iter().find(|x| x.id == pid)
+                        }) {
+                            Some(host) => format!("{}/{}", host.name, m.name),
+                            None => m.name.clone(),
+                        };
+                        (m.id.clone(), name)
+                    })
                     .collect();
                 if machines_with_logs.is_empty() {
                     ui.label(egui::RichText::new("（暂无输出；执行步骤后显示）").weak());

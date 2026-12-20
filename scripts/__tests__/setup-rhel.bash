@@ -157,6 +157,7 @@ EOF
 t_node_prep_disable_swap_flag() {
     stub_root_id
     stub_host_tools
+    export CNI_BIN_DIR="$TMP_DIR/cni-bin"
     stub swapon <<'EOF'
 #!/usr/bin/env bash
 echo ""
@@ -164,18 +165,28 @@ EOF
     run_fn do_node_prep --disable-swap
     assert_eq 0 "$RC" "带旗标 node-prep 成功"
     assert_contains "swap already off" "$OUT" "旗标触发 swap 处理（未开则幂等跳过）"
+    assert_contains "kernel prep" "$OUT" "内核前置已应用"
 }
 
 t_node_prep_no_args_leaves_swap_alone() {
     stub_root_id
     stub_host_tools
+    export CNI_BIN_DIR="$TMP_DIR/cni-bin"
     stub swapon <<'EOF'
 #!/usr/bin/env bash
 echo "NAME TYPE"
 EOF
     run_fn do_node_prep
     assert_eq 0 "$RC" "无旗标 node-prep 成功"
-    assert_eq "" "$OUT" "无旗标不动 swap（GUI 里由勾选框决定）"
+    assert_contains "kernel prep" "$OUT" "内核前置仍应用（与旗标无关）"
+    assert_contains "cni binaries" "$OUT" "CNI 二进制处理有反馈"
+    # 无旗标不应处理 swap（GUI 里由勾选框决定）
+    case "$OUT" in
+        *"swap already off"*|*"swap disabled"*)
+            FAIL=$((FAIL + 1))
+            echo "  FAIL [$CURRENT] 无旗标不应处理 swap" >&2 ;;
+        *) PASS=$((PASS + 1)) ;;
+    esac
 }
 
 t_node_prep_rejects_unknown_option() {

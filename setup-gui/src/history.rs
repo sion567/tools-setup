@@ -141,6 +141,12 @@ impl HistoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_jobs_started ON jobs(started DESC);
             CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs(batch_id);
+            CREATE TABLE IF NOT EXISTS adhoc_cmds (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                cmd     TEXT NOT NULL,
+                used_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_adhoc_used ON adhoc_cmds(used_at DESC);
             PRAGMA journal_mode=WAL;",
         )?;
         Ok(Self { conn: Mutex::new(Some(conn)), log_dir })
@@ -176,8 +182,7 @@ impl HistoryStore {
         let guard = self.conn.lock();
         let Some(conn) = guard.as_ref().map(|c| c.as_ref()).unwrap_or(None) else {
             return Ok(()); // 降级：无库可写
-        };
-        conn.execute(
+        };        conn.execute(
             "INSERT INTO jobs (batch_id, machine_id, machine_name, step_id, title, status, summary, started, duration_ms, log_path)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             rusqlite::params![
@@ -194,6 +199,80 @@ impl HistoryStore {
             ],
         )?;
         Ok(())
+    }
+
+    // ---------- 命令台常用命令历史（adhoc_cmds 表；跨重启保留） ----------
+    // 简单操作静默降级（与全店风格一致）：无库可写时不报错，历史丢了不影响主流程
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    /// 记录一条命令：去重（同命令删旧记录）、置顶，保留最近 20 条
+    pub fn adhoc_push(&self, cmd: &str) {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref().map(|c| c.as_ref()).unwrap_or(None) else {
+            return;
+        };
+        let now = Self::now_secs();
+        let _ = conn.execute("DELETE FROM adhoc_cmds WHERE cmd = ?1", [cmd]);
+        let _ = conn.execute(
+            "INSERT INTO adhoc_cmds (cmd, used_at) VALUES (?1, ?2)",
+            [cmd, &now.to_string()],
+        );
+        let _ = conn.execute(
+            "DELETE FROM adhoc_cmds WHERE id NOT IN (
+                SELECT id FROM adhoc_cmds ORDER BY used_at DESC, id DESC LIMIT 20
+            )",
+            [],
+        );
+    }
+
+    /// 最近使用的命令（新→旧），limit 条
+    pub fn adhoc_list(&self, limit: usize) -> Vec<String> {
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref().map(|c| c.as_ref()).unwrap_or(None) else {
+            return Vec::new();
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT cmd FROM adhoc_cmds ORDER BY used_at DESC, id DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        let rows = stmt.query([limit as i64]);
+        if let Ok(mut rows) = rows {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(cmd) = row.get::<_, String>(0) {
+                    out.push(cmd);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn adhoc_remove(&self, cmd: &str) {
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref().map(|c| c.as_ref()).unwrap_or(None) else {
+            return;
+        };
+        let _ = conn.execute("DELETE FROM adhoc_cmds WHERE cmd = ?1", [cmd]);
+    }
+
+    pub fn adhoc_clear(&self) {
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref().map(|c| c.as_ref()).unwrap_or(None) else {
+            return;
+        };
+        let _ = conn.execute("DELETE FROM adhoc_cmds", []);
     }
 
     pub fn query(&self, filter: &HistoryFilter, limit: i64) -> Result<Vec<JobRow>> {
@@ -333,6 +412,42 @@ mod tests {
         assert_eq!(classify_outcome(Some(&outcome(0)), false, "[STATUS] failed"), S_FAILED);
         // 无标记兜底
         assert_eq!(classify_outcome(Some(&outcome(0)), false, "plain output"), S_OK);
+    }
+
+    #[test]
+    fn adhoc_history_roundtrip() {
+        let base = std::env::temp_dir().join(format!("lsg-hist-adhoc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = HistoryStore::open(&base).unwrap();
+
+        store.adhoc_push("df -h; uptime");
+        store.adhoc_push("free -h");
+        store.adhoc_push("df -h; uptime"); // 重复：去重置顶
+        assert_eq!(
+            store.adhoc_list(20),
+            vec!["df -h; uptime", "free -h"],
+            "去重 + 新的在前"
+        );
+
+        // 上限 20：推 25 条后只剩 20 条且最新在前
+        for i in 0..25 {
+            store.adhoc_push(&format!("cmd-{i}"));
+        }
+        let list = store.adhoc_list(20);
+        assert_eq!(list.len(), 20);
+        assert_eq!(list[0], "cmd-24");
+        assert!(!list.contains(&"cmd-0".to_string()), "最旧的被滚动清理");
+
+        // 单条删除 / 清空
+        store.adhoc_remove("cmd-24");
+        assert!(!store.adhoc_list(20).contains(&"cmd-24".to_string()));
+        store.adhoc_clear();
+        assert!(store.adhoc_list(20).is_empty());
+
+        // 空白命令不入库
+        store.adhoc_push("   ");
+        assert!(store.adhoc_list(20).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

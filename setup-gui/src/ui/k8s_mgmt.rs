@@ -9,8 +9,8 @@
 use crate::app::App;
 use crate::model::{Cluster, Group, Machine, Role, StepStatus};
 use crate::steps::{builtin, find_step};
-use crate::ui::machine_combo::machine_parents;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::ui::machine_combo::{machine_parents, pick_tree};
+use std::collections::BTreeSet;
 
 pub struct K8sMgmtState {
     /// 集群索引；-1 = 未手动选过（渲染时自动挑第一个含控制面的集群）
@@ -82,49 +82,16 @@ fn default_cluster_idx_of(clusters: &[Cluster], machines: &[Machine]) -> usize {
 
 /// 成员勾选树：层级 = jump_via（深链/成环机器自动提根，见 machine_parents），
 /// 行 = 复选框 + 名字（IP·角色区分重名）+ 已属集群标记。
-fn pick_tree(
-    ui: &mut egui::Ui,
-    parent: Option<&str>,
-    depth: usize,
-    machines: &[Machine],
-    parents: &BTreeMap<String, Option<String>>,
-    clusters: &[Cluster],
-    sel: &mut BTreeSet<String>,
-) {
-    if depth > 8 {
-        return;
-    }
-    let mut children: Vec<&Machine> = machines
-        .iter()
-        .filter(|m| parents.get(&m.id).and_then(|p| p.as_deref()) == parent)
-        .collect();
-    children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    for m in children {
-        let in_cluster = m
+/// 成员勾选行的行尾说明：IP·角色（重名机器靠它区分）+ 已属其他集群标记
+fn member_suffix(clusters: &[Cluster]) -> impl Fn(&Machine) -> String + '_ {
+    move |m: &Machine| {
+        let owned = m
             .cluster_id
             .as_ref()
-            .and_then(|c| clusters.iter().find(|x| x.id == *c));
-        let mut on = sel.contains(&m.id);
-        ui.horizontal(|ui| {
-            ui.add_space(14.0 * (depth - 1) as f32);
-            if ui
-                .checkbox(
-                    &mut on,
-                    format!("{}（{}·{}）", m.name, m.host, m.role.label()),
-                )
-                .changed()
-            {
-                if on {
-                    sel.insert(m.id.clone());
-                } else {
-                    sel.remove(&m.id);
-                }
-            }
-            if let Some(c) = in_cluster {
-                ui.label(egui::RichText::new(format!("已属 {}", c.name)).weak().small());
-            }
-        });
-        pick_tree(ui, Some(&m.id), depth + 1, machines, parents, clusters, sel);
+            .and_then(|c| clusters.iter().find(|x| x.id == *c))
+            .map(|c| format!("　已属 {}", c.name))
+            .unwrap_or_default();
+        format!("（{}·{}）{}", m.host, m.role.label(), owned)
     }
 }
 
@@ -241,10 +208,16 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    // 整页滚动：内容超出一屏（成员表 + 节点准备 + ①②③④）时不被裁掉
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| body(app, ui, &candidates));
+    // 整页滚动：内容超出一屏（成员表 + 节点准备 + ①②③④）时不被裁掉。
+    // 底部留 8px 外边距：滚动区若一直顶到面板边界，会盖住日志面板拖动条的
+    // 上半段命中区（egui 命中同距并列取最后注册者），日志面板就拖不大了
+    egui::Frame::new()
+        .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| body(app, ui, &candidates));
+        });
 }
 
 fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<String>)]) {
@@ -455,6 +428,43 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                     ui.add_space(4.0);
                 }
             }
+            // join 编排属控制面视角：join 命令展示 + 一键下发（放主控面板）
+            match &stored {
+                Some(cmd) => {
+                    ui.label(egui::RichText::new("已缓存的 join 命令：").weak());
+                    crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
+                    if ui.small_button("复制 join 命令").clicked() {
+                        ui.ctx().copy_text(cmd.clone());
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new("（上面 join-cp 执行后，join 命令会自动存到这里）").weak(),
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!("一键 join 全部 worker（{}台）", workers.len()))
+                    .on_hover_text(
+                        "join 前置：master Ready（kubectl get nodes）+ 每台 worker 已跑「节点准备」\
+                         （hostname/swap/ip_forward 全覆盖，worker 上也需装过 k8s 包与 containerd）",
+                    )
+                    .clicked()
+                {
+                    if stored.is_none() {
+                        app.toast("还没有 join 命令：先执行上面的「生成 join 命令」");
+                    } else if workers.is_empty() {
+                        app.toast("集群内没有 worker：把 worker 机器的角色设为 Worker 并加入集群");
+                    } else {
+                        for w in &workers {
+                            app.launch_step(&w.id, builtin::NATIVE_JOIN_WORKER);
+                        }
+                        app.toast(format!("已对 {} 台 worker 下发 join", workers.len()));
+                    }
+                }
+                ui.label(egui::RichText::new("单台 join 用成员表行「join」或 worker 面板的 join 卡").weak());
+            });
             ui.separator();
             ui.label(
                 egui::RichText::new(
@@ -468,16 +478,54 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                     ui.add_space(4.0);
                 }
             }
+            ui.separator();
+            // 机器不够的经典玩法：单节点集群 / 小集群让 master 也调度业务 Pod
+            ui.label(egui::RichText::new("控制面兼跑业务（机器不够时）").strong());
+            ui.label(
+                egui::RichText::new(
+                    "kubeadm 默认给控制面打调度污点，业务 Pod 不会往上调；\
+                     「去污点」= master 兼当 worker（单节点集群即成，业务系统也跟着装 master 上）；\
+                     「重加污点」= 恢复纯控制面（已在跑的业务 Pod 不驱逐，重排时才挪走）",
+                )
+                .weak()
+                .small(),
+            );
+            for sid in ["kops-workload-on", "kops-workload-off"] {
+                if let Some(step) = find_step(&registry, sid) {
+                    crate::ui::wizard::step_card(app, ui, &sel.id, step);
+                    ui.add_space(4.0);
+                }
+            }
+            ui.separator();
+            // 集群冒烟测试：一键验证 调度 / Service / DNS（自动创建+清理测试资源）
+            ui.label(egui::RichText::new("集群冒烟测试（部署测试应用自动验证，约 1-3 分钟）").strong());
+            ui.label(
+                egui::RichText::new(
+                    "部署 2 副本 nginx → 验证调度 → NodePort 连通 → 集群 DNS → 自动清理测试资源；\
+                     缺 kube-proxy/CoreDNS 插件时会自动补齐（恢复自夭折 init 的集群建议跑一次）",
+                )
+                .weak()
+                .small(),
+            );
+            if ui.button("部署测试应用并验证").clicked() {
+                crate::ui::ops::run_k8sops_smoke(app, &sel.id);
+            }
         }
         Role::Worker => {
             ui.label(
                 egui::RichText::new(
-                    "节点准备（只有 worker 需要：唯一 hostname = k8s Node 名 + 关 swap；\
+                    "节点准备（只有 worker 需要：唯一 hostname = k8s Node 名 + 关 swap + 内核前置；\
                      控制面的这些在它自己的 init 卡片里）",
                 )
                 .strong(),
             );
             if let Some(step) = find_step(&registry, "k8s-node-prep") {
+                crate::ui::wizard::step_card(app, ui, &sel.id, step);
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("加入集群（执行集群缓存的 join 命令；master Ready 后执行）").strong());
+            if let Some(step) = find_step(&registry, builtin::NATIVE_JOIN_WORKER) {
                 crate::ui::wizard::step_card(app, ui, &sel.id, step);
                 ui.add_space(4.0);
             }
@@ -507,39 +555,27 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             )
             .weak(),
         );
+    } else {
+        ui.label(
+            egui::RichText::new("join 编排（join 命令 / 一键 join）在上方控制面面板里").weak(),
+        );
     }
     ui.horizontal(|ui| {
         if ui
-            .button(format!("一键 join 全部 worker（{}台）", workers.len()))
-            .on_hover_text("对集群内每台 worker 并行下发 join（各 worker 用各自凭据逐跳连到控制面）")
+            .button("查看节点状态")
+            .on_hover_text("在控制面上执行 kubectl get nodes -o wide（输出进日志面板）")
             .clicked()
         {
-            if stored.is_none() {
-                app.toast("还没有 join 命令：先点选控制面，执行它卡片里的「生成 join 命令」");
-            } else if workers.is_empty() {
-                app.toast("集群内没有 worker：把 worker 机器的角色设为 Worker 并加入集群");
-            } else {
-                for w in &workers {
-                    app.launch_step(&w.id, builtin::NATIVE_JOIN_WORKER);
-                }
-                app.toast(format!("已对 {} 台 worker 下发 join", workers.len()));
-            }
+            crate::ui::ops::run_ops_cmd(
+                app,
+                &sel.id,
+                "查看节点状态",
+                "kubectl get nodes -o wide",
+                "ops-nodes",
+                60,
+            );
         }
-        ui.label(egui::RichText::new("单台 join 用成员表行的「join」按钮").weak());
     });
-    // join 命令展示（join-cp 抓取后存入集群）
-    match &stored {
-        Some(cmd) => {
-            ui.label(egui::RichText::new("已缓存的 join 命令（控制面的 join-cp 抓取）：").weak());
-            crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
-            if ui.small_button("复制 join 命令").clicked() {
-                ui.ctx().copy_text(cmd.clone());
-            }
-        }
-        None => {
-            ui.label(egui::RichText::new("（还没有 join 命令：点选控制面，执行它卡片里的「生成 join 命令」）").weak());
-        }
-    }
     ui.label(
         egui::RichText::new(
             "④ 销毁：成员表行「reset」按钮（确认词 reset），先逐台 worker 最后控制面；\
@@ -581,8 +617,8 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                             1,
                             &machines,
                             &parents,
-                            &clusters,
                             &mut app.k8sm.pick_sel,
+                            &member_suffix(&clusters),
                         );
                     });
                 ui.separator();

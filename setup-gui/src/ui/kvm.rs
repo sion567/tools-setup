@@ -709,25 +709,30 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
 
     let registry = app.registry.clone();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(
-            egui::RichText::new("以下动作都经作业系统执行（任务历史/日志归档/取消可用）；\
+    // 底部留 8px：滚动区顶到边界会盖住日志面板拖动条的命中区（同 K8s 管理页）
+    egui::Frame::new()
+        .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("以下动作都经作业系统执行（任务历史/日志归档/取消可用）；\
             快照与克隆的详细参数展开卡片可见").weak().small(),
-        );
-        ui.add_space(2.0);
-        for step in &registry {
-            if !step.id.starts_with("kvm-") {
-                continue;
-            }
-            // 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）已移入装机向导：
-            // 没装 KVM 的机器在 KVM 页根本选不进下拉，装 KVM 的入口必须在向导
-            if crate::steps::builtin::is_kvm_basic_step(&step.id) {
-                continue;
-            }
-            crate::ui::wizard::step_card(app, ui, &machine_sel.clone(), step);
-            ui.add_space(4.0);
-        }
-    });
+                );
+                ui.add_space(2.0);
+                for step in &registry {
+                    if !step.id.starts_with("kvm-") {
+                        continue;
+                    }
+                    // 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）已移入装机向导：
+                    // 没装 KVM 的机器在 KVM 页根本选不进下拉，装 KVM 的入口必须在向导
+                    if crate::steps::builtin::is_kvm_basic_step(&step.id) {
+                        continue;
+                    }
+                    crate::ui::wizard::step_card(app, ui, &machine_sel.clone(), step);
+                    ui.add_space(4.0);
+                }
+            });
+        });
 }
 
 fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {

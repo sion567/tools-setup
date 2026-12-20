@@ -93,11 +93,36 @@ pub fn apply_default_steps(machine: &mut Machine, reg: &[StepDef], settings: &Se
 }
 
 /// 参数默认值填充（未启用过该步骤时首次启用调用）
+/// 家族级自动预勾表：(步骤 id, 参数 key, 家族)——该家族上"必须勾选"的选项。
+/// `ensure_params` 首次播种/迁移时自动置 true；一次性标记（family_precheck_done）
+/// 保证之后用户手动取消的选择不被回改。
+/// 两侧对称：deb/apt 系目前没有必须勾的对应项（firewalld/SELinux 为 RHEL 特有概念，
+/// Ubuntu 用 ufw/AppArmor 且 setup-deb.sh 的 init 不接受这两个旗标；swap 全家族必须、
+/// 静态默认即勾）。以后有新项在此加一行即可，向导/批量/K8s管理/执行入口全局生效。
+const FAMILY_PRECHECK: &[(&str, &str, crate::model::Family)] = &[
+    ("init", "disable_firewall", crate::model::Family::Rhel),
+    ("init", "selinux_permissive", crate::model::Family::Rhel),
+];
+
 pub fn ensure_params(machine: &mut Machine, step_id: &str, reg: &[StepDef], settings: &Settings) {
     if let Some(step) = find_step(reg, step_id) {
         let entry = machine.params.entry(step_id.to_string()).or_default();
         for p in &step.params {
             entry.entry(p.key.clone()).or_insert_with(|| seed_default(step_id, p, settings));
+        }
+        // 家族级自动预勾（见 FAMILY_PRECHECK）：迁移一次性，用户事后取消不被回改。
+        // 无 contains_key 过滤——静态播种刚把默认值填进来了，靠标记守卫即可
+        let family = machine.distro.as_ref().and_then(|d| d.family);
+        let precheck: Vec<&str> = FAMILY_PRECHECK
+            .iter()
+            .filter(|(sid, _key, f)| *sid == step_id && Some(*f) == family)
+            .map(|(_, key, _)| *key)
+            .collect();
+        if !precheck.is_empty() && !entry.contains_key("family_precheck_done") {
+            for key in precheck {
+                entry.insert(key.to_string(), "true".to_string());
+            }
+            entry.insert("family_precheck_done".to_string(), "1".to_string());
         }
     }
 }
@@ -141,6 +166,46 @@ mod tests {
     }
 
     #[test]
+    fn init_rhel_family_auto_prechecks_firewall_and_selinux() {
+        use crate::model::{DistroInfo, Family};
+        let distro = |family: Family| DistroInfo {
+            family: Some(family),
+            id: "test".into(),
+            version: "1".into(),
+            codename: String::new(),
+            arch: "x86_64".into(),
+            pretty: String::new(),
+        };
+        let reg = builtin::builtin_steps();
+
+        // RHEL 系（Fedora 实景：firewalld/SELinux 默认拦 init）→ 两项自动预勾
+        let mut fedora = Machine::new("cp1", "10.0.0.1");
+        fedora.distro = Some(distro(Family::Rhel));
+        ensure_params(&mut fedora, "init", &reg, &Settings::default());
+        let p = &fedora.params["init"];
+        assert_eq!(p["disable_firewall"], "true", "RHEL 系自动勾关闭 firewalld");
+        assert_eq!(p["selinux_permissive"], "true", "RHEL 系自动勾 SELinux permissive");
+        assert!(p.contains_key("family_precheck_done"), "迁移标记防回改");
+
+        // 迁移一次性：用户事后取消不被回改
+        fedora.params.get_mut("init").unwrap().insert("disable_firewall".into(), "false".into());
+        ensure_params(&mut fedora, "init", &reg, &Settings::default());
+        assert_eq!(fedora.params["init"]["disable_firewall"], "false");
+
+        // deb 系（Ubuntu 实景）→ 维持静态默认不勾，凭 label 文案自判
+        let mut ubuntu = Machine::new("cp2", "10.0.0.2");
+        ubuntu.distro = Some(distro(Family::Deb));
+        ensure_params(&mut ubuntu, "init", &reg, &Settings::default());
+        assert_eq!(ubuntu.params["init"]["disable_firewall"], "false");
+        assert_eq!(ubuntu.params["init"]["selinux_permissive"], "false");
+
+        // 未探测过的机器 → 不预勾（init 卡此时也不可见，applies_to 会隐藏）
+        let mut unprobed = Machine::new("cp3", "10.0.0.3");
+        ensure_params(&mut unprobed, "init", &reg, &Settings::default());
+        assert_eq!(unprobed.params["init"]["disable_firewall"], "false");
+    }
+
+    #[test]
     fn step_groups_metadata() {
         let groups = builtin::step_groups();
         assert_eq!(groups.len(), 7);
@@ -160,7 +225,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 61, "内置步骤数变化，请同步更新分组快照");
+        assert_eq!(reg.len(), 63, "内置步骤数变化，请同步更新分组快照");
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
@@ -172,7 +237,8 @@ mod tests {
                 | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"
                 | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"
                 | "kops-upgrade-node" | "kops-pods" | "kops-describe"
-                | "kops-logs" | "kops-delete" => builtin::GROUP_K8S_OPS,
+                | "kops-logs" | "kops-delete" | "kops-workload-on" | "kops-workload-off"
+                => builtin::GROUP_K8S_OPS,
                 "kvm-check" | "kvm-oslist" | "kvm-osdb-update" | "kvm-install" => builtin::GROUP_KVM,
                 _ if id.starts_with("kvm-") || id.starts_with("bk-") => builtin::GROUP_CUSTOM,
                 _ => panic!("步骤 {} 未纳入分组快照", id),
@@ -250,7 +316,7 @@ mod tests {
             .find(|(g, _)| g.as_str() == builtin::GROUP_K8S_OPS)
             .unwrap()
             .1;
-        assert_eq!(k8s_ops.len(), 14);
+        assert_eq!(k8s_ops.len(), 16);
         assert!(grouped.iter().all(|(g, ids)| g.as_str() == builtin::GROUP_K8S_OPS || ids.is_empty()));
     }
 }

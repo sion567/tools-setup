@@ -48,4 +48,78 @@ t_dnf_excl_yum_on_dnf4() {
     PKG=dnf
 }
 
+# ---------- 控制面兼跑业务 workload-on / workload-off ----------
+# 桩环境：id=0（过 need_root）、hostname=node1、KUBECONFIG 已设（过 setup_kube）、
+# kubectl 按参数分派：jsonpath 查询回 FAKE_TAINTS，taint 写日志
+
+stub_workload_env() {
+    FAKE_CMDS="dnf kubectl"
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo "0"
+EOF
+    stub hostname <<'EOF'
+#!/usr/bin/env bash
+echo "node1"
+EOF
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *jsonpath*) echo "${FAKE_TAINTS:-}"; exit 0 ;;
+esac
+if [ "$1" = "taint" ]; then
+    echo "taint $*" >> "$TMP_DIR/taint.log"
+fi
+exit 0
+EOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+}
+
+t_workload_on_tainted_removes_and_changed() {
+    stub_workload_env
+    rm -f "$TMP_DIR/taint.log"
+    FAKE_TAINTS="node-role.kubernetes.io/control-plane:NoSchedule" run_fn do_workload_on
+    assert_eq 0 "$RC" "去污点成功 rc 0"
+    assert_contains "[STATUS] changed" "$OUT" "有污点 → changed"
+    assert_contains "control-plane:NoSchedule-" "$(cat "$TMP_DIR/taint.log")" "去掉 control-plane 污点"
+}
+
+t_workload_on_untainted_skips() {
+    stub_workload_env
+    rm -f "$TMP_DIR/taint.log"
+    run_fn do_workload_on
+    assert_contains "[STATUS] skipped" "$OUT" "无污点 → skipped（幂等）"
+    assert_contains "already allows workloads" "$OUT" "提示已开启"
+    assert_eq "" "$(cat "$TMP_DIR/taint.log" 2>/dev/null || echo)" "无污点时不应调用 taint"
+}
+
+t_workload_off_untainted_adds_and_changed() {
+    stub_workload_env
+    rm -f "$TMP_DIR/taint.log"
+    run_fn do_workload_off
+    assert_eq 0 "$RC" "重加污点成功 rc 0"
+    assert_contains "[STATUS] changed" "$OUT" "无污点 → changed"
+    assert_contains "control-plane:NoSchedule:NoSchedule" "$(cat "$TMP_DIR/taint.log")" "加回 control-plane 污点"
+}
+
+t_workload_off_tainted_skips() {
+    stub_workload_env
+    rm -f "$TMP_DIR/taint.log"
+    FAKE_TAINTS="node-role.kubernetes.io/control-plane:NoSchedule" run_fn do_workload_off
+    assert_contains "[STATUS] skipped" "$OUT" "已有污点 → skipped（幂等）"
+    assert_eq "" "$(cat "$TMP_DIR/taint.log" 2>/dev/null || echo)" "已有污点时不应调用 taint"
+}
+
+t_smoke_test_without_kube_credentials_fails_cleanly() {
+    # id=0（过 need_root）、kubectl 走假查询表（过 setup_kube 的 command -v），
+    # 但 KUBECONFIG 未设且 admin.conf 不存在 → 应清晰报错而非半路乱跑
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo "0"
+EOF
+    FAKE_CMDS="dnf kubectl" FAKE_ONLY=1 run_fn do_smoke_test
+    assert_eq 1 "$RC" "无集群凭据 → 清晰失败"
+    assert_contains "kubectl credentials not found" "$ERR" "报错指明缺凭据"
+}
+
 finish

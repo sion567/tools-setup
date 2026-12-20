@@ -15,6 +15,9 @@
 #   sudo bash k8s-ops.sh delete TYPE NAME [-n NS] [-y]   # ⚠️ 删除资源（确认词 delete）
 #   sudo bash k8s-ops.sh drain NODE [--force] [-y]   # cordon + drain（驱逐业务 Pod）
 #   sudo bash k8s-ops.sh uncordon NODE               # 解除排水
+#   sudo bash k8s-ops.sh workload-on                 # 控制面兼跑业务（去调度污点）
+#   sudo bash k8s-ops.sh smoke-test                  # 集群冒烟测试（调度/Service/DNS，自动清理）
+#   sudo bash k8s-ops.sh workload-off                # 恢复控制面隔离（重加污点）
 #   sudo bash k8s-ops.sh etcd-backup [DIR] [-k N]    # etcd 快照备份（默认保留 5 份）
 #   sudo bash k8s-ops.sh etcd-verify FILE            # 校验快照文件可读
 #   sudo bash k8s-ops.sh etcd-restore FILE [-y]      # ⚠️ 停本机控制面静态 Pod 后恢复 etcd
@@ -48,7 +51,7 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.1"
+VERSION="1.2"
 BACKUP_DIR_DEFAULT="/var/backups/k8s-etcd"
 KEEP_DEFAULT=5
 
@@ -99,6 +102,11 @@ setup_kube() {
     [ -n "${KUBECONFIG:-}" ] && return 0
     [ -f /etc/kubernetes/admin.conf ] || die "kubectl credentials not found (no /etc/kubernetes/admin.conf, KUBECONFIG unset)"
     export KUBECONFIG=/etc/kubernetes/admin.conf
+    # 集群内地址豁免代理：kubectl/kubeadm 是 Go 工具会读 http(s)_proxy，
+    # SSH 会话的环境是连接建立时注入的（之后改 /etc/environment 不刷新），
+    # 这里直接 export，不依赖会话状态。CIDR 写法 Go 系原生支持。
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+    export no_proxy="$np" NO_PROXY="$np"
 }
 
 is_control_plane() {
@@ -318,6 +326,135 @@ do_uncordon() {
         echo "[ok] node '$node' is schedulable again"
         echo "[STATUS] changed"
     fi
+}
+
+# ============================================================
+# 控制面兼跑业务（机器不够时的经典玩法：单节点集群/小集群让 master 也调度业务 Pod）
+# 原理: kubeadm 默认给控制面打 node-role.kubernetes.io/control-plane:NoSchedule 污点，
+# 业务 Pod 不会往上调；去污点 = 控制面兼当 worker，加回污点 = 恢复纯控制面。
+# 凭据: admin.conf 或 KUBECONFIG（控制面默认有）
+# ============================================================
+current_node() {
+    hostname
+}
+
+taint_keys() { # 输出本节点全部污点键（空格分隔）
+    kubectl get node "$(current_node)" -o jsonpath='{.spec.taints[*].key}' 2>/dev/null
+}
+
+do_workload_on() {
+    need_root "$@"
+    setup_kube
+    local node; node=$(current_node)
+    kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
+
+    if taint_keys | grep -q 'node-role.kubernetes.io/control-plane'; then
+        # 新旧两代污点键一并去（老集群可能还挂着 master:NoSchedule）
+        kubectl taint node "$node" node-role.kubernetes.io/control-plane:NoSchedule- >/dev/null 2>&1 || true
+        kubectl taint node "$node" node-role.kubernetes.io/master:NoSchedule- >/dev/null 2>&1 || true
+        echo "[ok] control plane '$node' now schedules workload pods (acts as worker too)"
+        echo "[STATUS] changed"
+    else
+        echo "[ok] control plane already allows workloads"
+        echo "[STATUS] skipped"
+    fi
+}
+
+do_workload_off() {
+    need_root "$@"
+    setup_kube
+    local node; node=$(current_node)
+    kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
+
+    if taint_keys | grep -q 'node-role.kubernetes.io/control-plane'; then
+        echo "[ok] control plane already isolated (taint present)"
+        echo "[STATUS] skipped"
+    else
+        kubectl taint node "$node" node-role.kubernetes.io/control-plane:NoSchedule:NoSchedule
+        echo "[ok] control plane '$node' re-tainted: workload pods will not schedule here"
+        echo "[STATUS] changed"
+    fi
+}
+
+# ============================================================
+# 集群冒烟测试：调度 / Service(NodePort) / DNS 一键验证
+# 全程自动创建+清理测试资源（k8s-smoke-* 前缀），约 1-3 分钟
+# ============================================================
+smoke_cleanup() {
+    # 注意：不同资源类型必须分条 delete（空格混写会把后续类型名当成前一类资源的名字）
+    kubectl delete svc k8s-smoke-hello --ignore-not-found >/dev/null 2>&1 || true
+    kubectl delete deployment k8s-smoke-hello --ignore-not-found >/dev/null 2>&1 || true
+    kubectl delete pod k8s-smoke-dns --ignore-not-found >/dev/null 2>&1 || true
+}
+
+do_smoke_test() {
+    need_root "$@"
+    setup_kube
+    smoke_cleanup   # 清理上次运行可能的残留（幂等：强杀/超时的运行清不干净）
+    echo "=== K8s 冒烟测试：调度 / Service / DNS ==="
+
+    # 0. 插件保障：恢复自中途夭折 init 的集群可能缺 kube-proxy/CoreDNS（幂等补齐）
+    if ! kubectl -n kube-system get ds kube-proxy >/dev/null 2>&1; then
+        echo "[fix] kube-proxy 缺失（疑似 init 中途夭折过）→ kubeadm init phase addon all 补齐"
+        if command -v kubeadm >/dev/null 2>&1; then
+            kubeadm init phase addon all >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 1. 节点与部署
+    local nodes
+    nodes=$(kubectl get nodes --no-headers 2>/dev/null | wc -l)
+    [ "$nodes" -ge 1 ] || die "no nodes in cluster"
+    echo "[1/5] nodes: $nodes"
+    kubectl create deployment k8s-smoke-hello --image=nginx:alpine --replicas=2 >/dev/null
+    kubectl expose deployment k8s-smoke-hello --port=80 --type=NodePort >/dev/null
+
+    # 2. 等 Pod Ready
+    echo "[2/5] waiting deployment available (120s)..."
+    if kubectl wait --for=condition=available --timeout=120s deployment/k8s-smoke-hello >/dev/null 2>&1; then
+        echo "[ok] scheduling: deployment 2/2 available"
+    else
+        echo "--- 集群现状（排查用）---"
+        kubectl get nodes -o wide 2>&1 | head -6 || true
+        kubectl get pods -A 2>&1 | grep -viE 'Running|Completed' | head -10 || true
+        kubectl describe deployment k8s-smoke-hello 2>/dev/null | tail -5 || true
+        echo "--- 常见原因: 节点 NotReady（CNI/镜像未就绪）/ ImagePullBackOff（镜像源不可达）---"
+        smoke_cleanup
+        die "pods not ready in 120s"
+    fi
+
+    # 3. NodePort 连通性（--noproxy：内网地址必须直连，不能进代理）
+    local port nip code
+    port=$(kubectl get svc k8s-smoke-hello -o jsonpath='{.spec.ports[0].nodePort}')
+    nip=$(hostname -i 2>/dev/null | awk '{print $1}')
+    code=$(curl --noproxy '*' --connect-timeout 5 --max-time 15 -s -o /dev/null \
+        -w '%{http_code}' "http://${nip}:${port}/" || true)
+    if [ "$code" = "200" ]; then
+        echo "[ok] service: http://${nip}:${port} -> HTTP 200"
+    else
+        echo "[FAIL] service NodePort test: got '${code:-none}' from http://${nip}:${port}"
+        echo "       hint: kube-proxy 是否运行（上面 [fix] 应已补齐）？ 重试或检查 iptables"
+        smoke_cleanup
+        die "NodePort test failed"
+    fi
+
+    # 4. DNS（busybox 解析集群内域名 = CoreDNS 工作正常）
+    kubectl run k8s-smoke-dns --image=busybox:1.36 --restart=Never \
+        -- nslookup kubernetes.default >/dev/null 2>&1 || true
+    kubectl wait --for=condition=ready pod/k8s-smoke-dns --timeout=60s >/dev/null 2>&1 || true
+    if kubectl logs k8s-smoke-dns 2>/dev/null | grep -qiE 'address 10\.|Address 1'; then
+        echo "[ok] dns: kubernetes.default resolved (CoreDNS working)"
+    else
+        echo "[FAIL] dns test: kubernetes.default not resolved (CoreDNS pod Running?)"
+        smoke_cleanup
+        die "dns test failed"
+    fi
+
+    # 5. 清理测试资源
+    smoke_cleanup
+    echo ""
+    echo "=== [ok] 冒烟测试全部通过：调度 / Service / DNS 均正常 ==="
+    echo "[STATUS] ok"
 }
 
 # ============================================================
@@ -802,6 +939,9 @@ main() {
         delete)          do_delete "$@" ;;
         drain)           do_drain "$@" ;;
         uncordon)        do_uncordon "$@" ;;
+        workload-on)     do_workload_on ;;
+        workload-off)    do_workload_off ;;
+        smoke-test)      do_smoke_test ;;
         etcd-backup)     do_etcd_backup "$@" ;;
         etcd-verify)     do_etcd_verify "$@" ;;
         etcd-restore)    do_etcd_restore "$@" ;;

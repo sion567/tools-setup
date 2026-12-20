@@ -9,6 +9,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+/// 节点管理命令的代理豁免清单（内网/集群地址直连）：
+/// SSH 会话的 no_proxy 是连接建立时注入的旧值（可能缺 CIDR 豁免），
+/// 不豁免会把 kubectl/kubeadm 等内网请求推进外网代理（挂死或被劫持）。
+pub(crate) const OPS_NO_PROXY: &str =
+    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local";
+
 // ---------- 子页 ----------
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OpsSub {
@@ -105,10 +111,11 @@ pub struct OpsState {
     pub sub: Option<OpsSub>, // None = 首次进入，默认 Adhoc
     pub adhoc_sel: String,
     pub adhoc_batch: BTreeSet<String>,
+    /// 批量选择树形弹窗开关
+    pub adhoc_pick_open: bool,
     pub adhoc_cmd: String,
     pub adhoc_sudo: bool,
     pub adhoc_timeout_secs: u64,
-    pub adhoc_history: Vec<String>,
     /// 系统速查页选中的机器
     pub syspeek_sel: String,
     /// 集群维护：etcd 快照恢复命令文本（可编辑持久化——用户可先替换
@@ -717,9 +724,40 @@ fn action_state_in(state: &OpsState, mid: &str, title: &str) -> Option<ActionSta
 
 /// 在机器上跑一条运维命令（走 sudo 包装与预喂密码，同 launch_step 的约定）
 pub fn run_ops_cmd(app: &mut App, machine_id: &str, title: &str, inner: &str, tag: &str, timeout_secs: u64) {
+    run_ops_cmd_uploads(app, machine_id, title, inner, tag, timeout_secs, vec![]);
+}
+
+/// run_ops_cmd 的带上传版本（如需先把内嵌脚本传到远端再执行）
+pub fn run_ops_cmd_uploads(
+    app: &mut App,
+    machine_id: &str,
+    title: &str,
+    inner: &str,
+    tag: &str,
+    timeout_secs: u64,
+    uploads: Vec<(String, Vec<u8>)>,
+) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
+    // 非 root 登录走 sudo -S，密码为空（未勾"记住密码"重启即丢）时 sudo 静默失败，
+    // 表现为"无输出 exit=1"——提前拦截给出明确指引（与 launch_step 同款守卫）
+    if !m.root_login()
+        && matches!(&m.auth, crate::model::AuthMethod::Password { password } if password.is_empty())
+    {
+        app.toast(format!(
+            "机器「{}」没有保存密码：未勾选「记住密码」时重启后密码不保留，请编辑机器重新输入",
+            m.name
+        ));
+        return;
+    }
     let use_sudo = !m.root_login();
-    let cmd = crate::steps::schema::wrap_final(inner, use_sudo, false);
+    let inner = format!("export no_proxy='{np}' NO_PROXY='{np}'; {inner}", np = OPS_NO_PROXY);
+    // bash -c 整体提权（wrap_final 是 sudo 直跑单命令，多段命令会权限分裂：
+    // 第一段 sudo、分号后的段落裸跑为登录用户）
+    let cmd = if use_sudo {
+        format!("sudo -S -p '' -E bash -c {}", crate::util::shell_quote(&inner))
+    } else {
+        inner.clone()
+    };
     let mut stdin_data = String::new();
     if use_sudo {
         if let Some(pw) = m.login_password() {
@@ -737,20 +775,42 @@ pub fn run_ops_cmd(app: &mut App, machine_id: &str, title: &str, inner: &str, ta
         no_output_watchdog: None,
         cancel: None,
     };
-    app.spawn_raw(m, title.to_string(), tag.to_string(), req, vec![]);
+    // 日志视图自动跟随：切到目标机器页签，输出落哪里就看到哪里
+    app.log_view_machine = Some(machine_id.to_string());
+    app.spawn_raw(m, title.to_string(), tag.to_string(), req, uploads);
+}
+
+/// K8s管理页：一键集群冒烟测试（上传 k8s-ops.sh 后执行 smoke-test 子命令，
+/// 脚本侧自动创建/清理测试资源，验证 调度 / Service / DNS）
+pub fn run_k8sops_smoke(app: &mut App, machine_id: &str) {
+    let script = crate::scripts::ScriptName::K8sOps;
+    let uploads = vec![(
+        script.file_name().to_string(),
+        script.content().as_bytes().to_vec(),
+    )];
+    // 远端路径不在 GUI 侧预算（home_cache 重启即空，且 sudo 的 always_set_home 会
+    // 把执行时 $HOME 改写成 /root）——改在远端执行时动态解析：sudo 注入的
+    // SUDO_USER 做 ~ 展开 = 登录用户家目录（root 直登场景回退 $HOME），确定正确
+    let inner = format!(
+        "H=$(eval echo ~\"$SUDO_USER\" 2>/dev/null || echo \"$HOME\"); \
+         bash \"$H/.config/linux-setup-gui/{}\" smoke-test",
+        script.file_name()
+    );
+    run_ops_cmd_uploads(
+        app,
+        machine_id,
+        "K8s 冒烟测试",
+        &inner,
+        "ops-smoke-test",
+        300,
+        uploads,
+    );
 }
 
 // ---------- 渲染 ----------
 
 fn record_adhoc_history(app: &mut App, cmd: &str) {
-    let cmd = cmd.trim().to_string();
-    if cmd.is_empty() {
-        return;
-    }
-    let h = &mut app.ops.adhoc_history;
-    h.retain(|x| x != &cmd);
-    h.insert(0, cmd);
-    h.truncate(20);
+    app.history.adhoc_push(cmd);
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
@@ -838,6 +898,13 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
         machine_combo(ui, "adhoc_machine", &app.state.machines, &mut app.ops.adhoc_sel);
         ui.separator();
         ui.label("批量：");
+        if ui
+            .button("选择机器…")
+            .on_hover_text("树形勾选（层级 = 跳板链，重名机器看 IP 区分）")
+            .clicked()
+        {
+            app.ops.adhoc_pick_open = true;
+        }
         if ui.button("全选").clicked() {
             for m in &app.state.machines {
                 app.ops.adhoc_batch.insert(m.id.clone());
@@ -849,23 +916,61 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
         ui.label(format!("已勾 {} 台", app.ops.adhoc_batch.len()));
     });
 
-    // 批量勾选列表
-    egui::ScrollArea::vertical().id_salt("adhoc_batch").max_height(110.0).show(ui, |ui| {
-        let machines: Vec<(String, String)> =
-            app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
-        ui.horizontal_wrapped(|ui| {
-            for (id, name) in &machines {
-                let mut on = app.ops.adhoc_batch.contains(id);
-                if ui.checkbox(&mut on, name).changed() {
-                    if on {
-                        app.ops.adhoc_batch.insert(id.clone());
-                    } else {
-                        app.ops.adhoc_batch.remove(id);
+    // ---- 批量选择树形弹窗：勾选即进批量清单（勾选状态实时生效） ----
+    if app.ops.adhoc_pick_open {
+        let machines: Vec<crate::model::Machine> = app.state.machines.clone();
+        let parents = crate::ui::machine_combo::machine_parents(&machines);
+        let mut open = app.ops.adhoc_pick_open;
+        let mut close = false; // 闭包内不直接改 open（借用冲突），经 close 中转
+        egui::Window::new("批量选择机器（树形）")
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "层级 = 跳板链（VM 挂在宿主机之下，深链机器自动提到顶层保证可选）；\
+                         重名机器看 IP 区分。勾选即加入批量清单，取消勾选即移出",
+                    )
+                    .weak()
+                    .small(),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("adhoc_pick_tree")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        crate::ui::machine_combo::pick_tree(
+                            ui,
+                            None,
+                            1,
+                            &machines,
+                            &parents,
+                            &mut app.ops.adhoc_batch,
+                            &|m: &crate::model::Machine| {
+                                format!("（{}·{}）", m.host, m.role.label())
+                            },
+                        );
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(format!("已勾 {} 台", app.ops.adhoc_batch.len()));
+                    if ui.button("全选").clicked() {
+                        for m in &machines {
+                            app.ops.adhoc_batch.insert(m.id.clone());
+                        }
                     }
-                }
-            }
-        });
-    });
+                    if ui.button("清空").clicked() {
+                        app.ops.adhoc_batch.clear();
+                    }
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            open = false;
+        }
+        app.ops.adhoc_pick_open = open;
+    }
 
     ui.add_space(4.0);
     ui.label("命令：");
@@ -927,27 +1032,55 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
-        // 快捷历史
-        if !app.ops.adhoc_history.is_empty() {
-            ui.separator();
-            egui::ComboBox::from_id_salt("adhoc_history")
-                .selected_text("历史")
-                .show_ui(ui, |ui| {
-                    for h in app.ops.adhoc_history.clone() {
-                        if ui.selectable_label(false, h.as_str()).clicked() {
-                            app.ops.adhoc_cmd = h;
-                        }
-                    }
-                });
-        }
     });
-    if !app.ops.adhoc_cmd.trim().is_empty()
-        && !app.ops.adhoc_history.contains(&app.ops.adhoc_cmd.trim().to_string())
-    {
-        // 回车执行时记历史；这里提供手动记录时机：点执行时
-    }
     ui.separator();
     ui.label(egui::RichText::new("提示：输出在底部日志面板（按机器分页）；危险命令请先在单机验证").weak());
+
+    // ---- 历史命令（填充页面下方空区；点击填入命令框） ----
+    ui.separator();
+    ui.heading("历史命令");
+    ui.label(
+        egui::RichText::new("点击填入命令框；执行过的命令自动记录（最近 20 条，跨重启保留）").weak().small(),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("adhoc_history_list")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let hist = app.history.adhoc_list(20);
+            if hist.is_empty() {
+                ui.label(egui::RichText::new("（暂无历史；执行过的命令会记在这里）").weak());
+                return;
+            }
+            let mut remove: Option<usize> = None;
+            for (i, h) in hist.iter().enumerate() {
+                let one_line: String = h.replace('\n', " ⏎ ").chars().take(140).collect();
+                let active = app.ops.adhoc_cmd.trim() == *h;
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(active, egui::RichText::new(one_line).monospace())
+                        .on_hover_text(h.as_str())
+                        .clicked()
+                    {
+                        app.ops.adhoc_cmd = h.clone();
+                    }
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("删除这条历史")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                app.history.adhoc_remove(&hist[i]);
+            }
+        });
+    ui.horizontal(|ui| {
+        if !app.history.adhoc_list(1).is_empty() && ui.small_button("清空历史").clicked() {
+            app.history.adhoc_clear();
+        }
+    });
 }
 
 // ---- K8s ----

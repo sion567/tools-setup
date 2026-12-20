@@ -837,7 +837,17 @@ impl App {
             return;
         }
 
-        let mut params = m.params.get(step_id).cloned().unwrap_or_default();
+        // 执行前补种默认参数：老机器存储的可能是更新前的静态默认（如 init 在 RHEL 系
+        // 上未自动预勾 firewalld/SELinux），补一次保证按当前探测结果取值
+        let settings = self.state.settings.clone();
+        if let Some(mm) = self.state.machine_mut(machine_id) {
+            crate::steps::ensure_params(mm, step_id, &self.registry, &settings);
+        }
+        let mut params = self
+            .state
+            .machine(machine_id)
+            .and_then(|x| x.params.get(step_id).cloned())
+            .unwrap_or_default();
         if step.id == "kvm-img-url" {
             // 预览按钮永远跟随「创建虚拟机」卡片的 os-variant——预览的就是创建时用的
             let cv = m.params.get("kvm-create").and_then(|p| p.get("osvar")).cloned();
@@ -851,7 +861,14 @@ impl App {
             )
         } else if step.id == builtin::NATIVE_JOIN_WORKER {
             match m.cluster_id.as_ref().and_then(|c| self.state.join_commands.get(c).cloned()) {
-                Some(jc) => jc,
+                Some(jc) => {
+                    // join 前置代理豁免：worker 会话的旧 no_proxy 可能缺内网 CIDR，
+                    // kubeadm 连 master 6443 会被推进外网代理导致挂死/失败。
+                    // 用 env 而非 export（wrap_final 是 sudo 直跑单命令，无 bash -c，
+                    // export+分号会被拆成「sudo export」报错 + kubeadm 裸跑）
+                    let np = crate::ui::ops::OPS_NO_PROXY;
+                    format!("env no_proxy='{np}' NO_PROXY='{np}' {jc}")
+                }
                 None => {
                     self.toast("所属集群还没有 join 命令：先在「K8s 管理」页控制面执行「生成 join 命令」");
                     return;
@@ -945,6 +962,8 @@ impl App {
             );
         }
         self.mark_dirty();
+        // 日志视图自动跟随：切到目标机器页签，输出落哪里就看到哪里
+        self.log_view_machine = Some(machine_id.to_string());
         let title = step.title.clone();
         self.spawn_raw(m, title, step_id.to_string(), req, uploads);
     }

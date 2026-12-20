@@ -354,13 +354,13 @@ do_k8s() {
     k8s_repo "$series"
 
     apt-get update
-    apt-get install -y kubelet kubeadm kubectl
+    apt-get install -y kubelet kubeadm kubectl cri-tools
     # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
-    apt-mark hold kubelet kubeadm kubectl
+    apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
 
     echo ""
-    echo "[ok] kubelet/kubeadm/kubectl installed (versions held)"
+    echo "[ok] kubelet/kubeadm/kubectl + cri-tools installed (versions held)"
     echo "Next: sudo bash $0 runtime"
 }
 
@@ -473,10 +473,10 @@ do_k8s_update() {
 
     apt-get update
     # 安装时锁了版本：升级前解锁，装完锁回去
-    apt-mark unhold kubelet kubeadm kubectl 2>/dev/null || true
+    apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
-        kubelet kubeadm kubectl
-    apt-mark hold kubelet kubeadm kubectl
+        kubelet kubeadm kubectl cri-tools
+    apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
 
     echo ""
@@ -500,6 +500,54 @@ do_runtime() {
     containerd config default > /etc/containerd/config.toml
     sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
     sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
+
+    # kubeadm init/join 会把 sandbox_image 改写成 registry.k8s.io/<pause>（Google 制品库，
+    # 内网代理到不了）——给 registry.k8s.io 配 aliyun 映射，改写后的拉取也落到可达仓库
+    plugin_key='io.containerd.grpc.v1.cri'
+    grep -q 'io.containerd.cri.v1.images' /etc/containerd/config.toml && plugin_key='io.containerd.cri.v1.images'
+    grep -q 'registry.mirrors."registry.k8s.io"' /etc/containerd/config.toml || cat >> /etc/containerd/config.toml <<EOF
+
+[plugins."$plugin_key".registry.mirrors."registry.k8s.io"]
+  endpoint = ["https://registry.aliyuncs.com/google_containers"]
+EOF
+
+    # 再把 kubeadm 版本对应的 pause 镜像预拉 + 双注册成 registry.k8s.io 引用名：
+    # 本地命中后，kubeadm 改写 sandbox_image 也完全不碰网络。
+    # ctr 的拉取需要代理环境变量（containerd 进程有 drop-in，但 ctr 是独立进程）
+    if command -v kubeadm >/dev/null 2>&1 && command -v ctr >/dev/null 2>&1; then
+        p=$(kubeadm config images list --image-repository registry.k8s.io 2>/dev/null \
+            | grep '/pause:' | head -n1)
+        src=$(echo "$p" | sed 's#^registry.k8s.io#registry.aliyuncs.com/google_containers#')
+        if [ -n "$p" ] && [ -n "$src" ]; then
+            pp=$(apt-config dump 2>/dev/null \
+                | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+            [ -n "$pp" ] && export http_proxy="$pp" https_proxy="$pp"
+            ctr -n k8s.io images inspect "$src" >/dev/null 2>&1 || \
+                ctr -n k8s.io images pull "$src" >/dev/null 2>&1 || true
+            ctr -n k8s.io images tag "$src" "$p" 2>/dev/null \
+                && echo "[ok] pause pre-pulled and tagged: $p"
+        fi
+    fi
+
+    # 容器镜像拉取走 containerd(CRI)，不认 apt 的代理——有代理时注入 systemd
+    # drop-in（EnvironmentFile 引用 /etc/environment，见 setup-rhel.sh 同款注释），
+    # 否则 kubeadm init 拉控制面镜像会 i/o timeout。
+    # deb 的代理源是 apt 配置：先把代理写进 /etc/environment 供 EnvironmentFile 用
+    local p
+    p=$(apt-config dump 2>/dev/null \
+        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    if [ -n "$p" ]; then
+        mkdir -p /etc/systemd/system/containerd.service.d
+        touch /etc/environment
+        grep -Eq '^https_proxy=' /etc/environment || \
+            printf 'http_proxy="%s"\nhttps_proxy="%s"\n' "$p" "$p" >> /etc/environment
+        cat > /etc/systemd/system/containerd.service.d/proxy.conf <<EOF
+[Service]
+EnvironmentFile=-/etc/environment
+EOF
+        systemctl daemon-reload
+        echo "[ok] containerd proxy -> /etc/systemd/system/containerd.service.d/proxy.conf (from /etc/environment)"
+    fi
 
     systemctl restart containerd
     if systemctl is-active --quiet docker; then
@@ -562,11 +610,62 @@ do_node_prep() {
     if [ "$disable_swap" -eq 1 ]; then
         disable_swap_permanent
     fi
+    # join preflight 硬性要求 ip_forward=1 + bridge-nf-call（与 master init 同款内核前置）
+    k8s_kernel_sysctl
+    # CNI 插件二进制（新版 flannel 清单不再自带 install-cni，缺失会让所有
+    # 非 hostNetwork Pod 卡在 ContainerCreating）
+    cni_binaries
+}
+
+# ---------- 集群内地址豁免代理（kubeadm/kubectl 专用） ----------
+# kubeadm/kubectl 是 Go 工具，会读 http(s)_proxy 环境变量；集群网段/节点地址
+# 走外网代理必然失败（代理路由不回内网）。SSH 会话的环境是连接建立时注入的，
+# 之后改 /etc/environment 不会刷新——这里直接 export，不依赖会话状态。
+# CIDR 写法 Go 系原生支持。
+export_kube_noproxy() {
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+    export no_proxy="$np" NO_PROXY="$np"
+}
+
+# ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
+
+# k8s 内核前置：overlay/br_netfilter 模块 + ip_forward/bridge-nf-call（join preflight
+# 硬性要求 ip_forward=1，worker 侧 node-prep 与 master 侧 init 共用）
+k8s_kernel_sysctl() {
+    modprobe overlay 2>/dev/null || true
+    modprobe br_netfilter 2>/dev/null || true
+    cat > /etc/sysctl.d/k8s.conf <<EOF
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+    sysctl --system >/dev/null 2>&1 || true
+    echo "[ok] kernel prep: overlay/br_netfilter modules + ip_forward=1 + bridge-nf-call (join preflight ready)"
+}
+
+# CNI 插件二进制（loopback/bridge/portmap/host-local...）部署到 /opt/cni/bin：
+# 新版 flannel 清单移除了 install-cni 头容器，缺失会让所有非 hostNetwork Pod
+# 卡在 ContainerCreating（loopback plugin not found）
+cni_binaries() {
+    local dir="${CNI_BIN_DIR:-/opt/cni/bin}"
+    mkdir -p "$dir"
+    if [ -e "$dir/loopback" ]; then
+        echo "[ok] cni binaries already in $dir"
+        return 0
+    fi
+    apt-get install -y kubernetes-cni >/dev/null
+    if [ -e "$dir/loopback" ]; then
+        echo "[ok] cni binaries installed -> $dir"
+    else
+        echo "[warn] cni binaries not found in $dir (loopback missing)"
+    fi
+    return 0
 }
 
 # ---------- init: 初始化控制平面 ----------
 do_init() {
     need_root "$@"
+    export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
     local advertise="" cidr="10.244.0.0/16" disable_swap=0 hostname=""
     while [ $# -gt 0 ]; do
@@ -592,14 +691,10 @@ do_init() {
         fi
     fi
 
-    modprobe overlay 2>/dev/null || true
-    modprobe br_netfilter 2>/dev/null || true
-    cat > /etc/sysctl.d/k8s.conf <<EOF
-net.bridge.bridge-nf-call-iptables  = 1
-net.bridge.bridge-nf-call-ip6tables = 1
-net.ipv4.ip_forward                 = 1
-EOF
-    sysctl --system >/dev/null 2>&1 || true
+    # 内核前置（与 node-prep 同款 helper：overlay/br_netfilter + ip_forward 等）
+    k8s_kernel_sysctl
+    # CNI 插件二进制（同 node-prep；缺失会让所有非 hostNetwork Pod 卡 ContainerCreating）
+    cni_binaries
 
     local extra=()
     [ -n "$advertise" ] && extra+=(--apiserver-advertise-address "$advertise")
@@ -642,6 +737,7 @@ cluster_pod_cidr() {
 
 do_cni() {
     need_root "$@"
+    export_kube_noproxy
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
     local plugin="flannel" cidr=""
     while [ $# -gt 0 ]; do
@@ -668,13 +764,44 @@ do_cni() {
 
     use_apt_proxy
     local f
+
+    # 插件兜底：init 中途夭折后恢复的集群可能缺 CoreDNS/kube-proxy
+    # （完整成功的 init 自带 addon 阶段；这里幂等补齐，确保 CNI 生效的基础在）
+    if ! kubectl -n kube-system get ds kube-proxy >/dev/null 2>&1; then
+        echo "[fix] kube-proxy 缺失 → kubeadm init phase addon all 补齐"
+        command -v kubeadm >/dev/null 2>&1 && kubeadm init phase addon all >/dev/null 2>&1 || true
+    fi
+
     if [ "$plugin" = "flannel" ]; then
         f=/tmp/kube-flannel.yml
-        curl --connect-timeout 5 --max-time 60 -fsSL "$CNI_URL" -o "$f" \
-            || die "download failed: $CNI_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
+        # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
+        # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
+        local urls=(
+            "https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+            "https://gitee.com/mirrors/flannel/raw/master/Documentation/kube-flannel.yml"
+            "https://ghfast.top/https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+        )
+        local ok="" u
+        rm -f "$f"
+        for u in "${urls[@]}"; do
+            echo "download try: $u"
+            if curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" 2>/dev/null \
+                && grep -q '"Network"' "$f"; then
+                ok=1
+                echo "[ok] downloaded from: $u"
+                break
+            fi
+        done
+        [ -n "$ok" ] || die "download failed: all flannel manifest sources unreachable (proxy? check apt proxy config)"
         sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
         grep -Fq "\"Network\": \"${cidr}\"" "$f" \
             || die "flannel CIDR patch failed (manifest layout changed?)"
+        # 镜像换国内源：官方清单的 flannel 镜像历经 docker hub(rancher/mirrored-*)
+        # 与 ghcr.io/flannel-io 两代；flannelcn 是社区维护的国内同名 tag 镜像
+        sed -i -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannelcn/flannel|g' \
+               -e 's|ghcr.io/flannel-io/flannel|docker.io/flannelcn/flannel|g' "$f"
+        grep -Fq "docker.io/flannelcn/flannel" "$f" \
+            || echo "[warn] flannel image mirror sed missed (manifest layout changed?)"
         kubectl apply -f "$f"
         echo ""
         echo "[ok] flannel applied (pod CIDR $cidr). Check readiness:"
@@ -705,6 +832,7 @@ do_cni() {
 # ---------- join: 打印 worker 加入命令 ----------
 do_join() {
     need_root "$@"
+    export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     echo "Run this ON EACH WORKER node (workers need: docker + k8s + runtime first):"
     kubeadm token create --print-join-command
@@ -712,6 +840,7 @@ do_join() {
 
 # ---------- status ----------
 do_status() {
+    export_kube_noproxy
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
     systemctl is-active --quiet kubelet && echo "kubelet: running" || echo "kubelet: NOT running"
     kubectl get nodes -o wide 2>/dev/null || echo "kubectl: cluster not reachable (init done?)"
@@ -720,6 +849,7 @@ do_status() {
 # ---------- reset: 清空集群 ----------
 do_reset() {
     need_root "$@"
+    export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     local assume=0
     while [ $# -gt 0 ]; do
