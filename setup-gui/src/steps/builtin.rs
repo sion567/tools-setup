@@ -26,11 +26,11 @@ pub fn step_groups() -> Vec<StepGroupDef> {
         StepGroupDef { id: GROUP_DOCKER.into(), title: "Docker".into(), order: 30, hint: String::new() },
         StepGroupDef {
             id: GROUP_K8S.into(), title: "K8s 集群".into(), order: 40,
-            hint: "join 编排链在组内：init → cni → join-worker；worker 侧前置缺口见设计文档 §3.4".into(),
+            hint: "单机安装：kubelet/kubeadm/kubectl + containerd；集群初始化/加入/升级在「K8s 管理」页".into(),
         },
         StepGroupDef {
             id: GROUP_K8S_OPS.into(), title: "K8s 运维".into(), order: 45,
-            hint: "集群已运行后的 day-2 操作；含 etcd 恢复/删除资源等危险步骤".into(),
+            hint: "集群已运行后的 day-2 巡检/etcd/证书/排障；升级与排水在「K8s 管理」页".into(),
         },
         StepGroupDef {
             id: GROUP_KVM.into(), title: "KVM 虚拟化".into(), order: 50,
@@ -82,6 +82,29 @@ pub const KVM_WIZARD_STEPS: [&str; 4] = ["kvm-check", "kvm-oslist", "kvm-osdb-up
 /// 步骤 id 是否属于 KVM 基础三步（向导/批量页与 KVM 管理页用它划分归属）
 pub fn is_kvm_basic_step(id: &str) -> bool {
     KVM_WIZARD_STEPS.contains(&id)
+}
+
+/// K8s 集群级步骤：归属「K8s 管理」页（按组=集群编排），装机向导隐藏。
+/// 划界原则 = 作用对象：这些动作作用于集群（init 一次、join 依赖 init、
+/// 升级有官方顺序），不是单机动作；装包/容器运行时留在向导（见 GROUP_K8S）。
+/// 升级五步原先在 GROUP_K8S_OPS，排水/解除排水是升级伴生动作一起迁移。
+pub const K8S_MGMT_STEPS: [&str; 11] = [
+    "k8s-node-prep",
+    "init",
+    "cni",
+    "join-cp",
+    NATIVE_JOIN_WORKER,
+    "reset",
+    "kops-upgrade-plan",
+    "kops-upgrade-control",
+    "kops-drain",
+    "kops-uncordon",
+    "kops-upgrade-node",
+];
+
+/// 步骤 id 是否属于「K8s 管理」页（向导/批量页用它隐藏，K8s 管理页用它取步骤）
+pub fn is_k8s_mgmt_step(id: &str) -> bool {
+    K8S_MGMT_STEPS.contains(&id)
 }
 
 // ---------- 探测 / 体检命令 ----------
@@ -888,6 +911,32 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             description: "SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）".into(),
             native: false,
         },
+        // ---- node-prep（K8s 管理页·节点准备：worker 侧 hostname/swap；控制面由 init 覆盖） ----
+        StepDef {
+            id: "k8s-node-prep".into(),
+            group: GROUP_K8S.into(),
+            title: "节点准备 (hostname/swap)".into(),
+            order: 45,
+            families: both.clone(),
+            roles: vec![],
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} node-prep {hostname} {disable_swap}".into(),
+            params: vec![
+                ParamDef::text("hostname", "主机名 (Node 名)", "", Some("-n"), false)
+                    .with_help("各节点必须唯一——云镜像默认全同名，不设则 worker join 撞 Node 名；留空不改名"),
+                ParamDef::checkbox("disable_swap", "关闭 swap", true, "--disable-swap")
+                    .with_help("kubelet 预检要求；含 fstab 注释与 zram-generator 处理，重启不复活"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "worker 加入前的前置：唯一主机名（k8s Node 名）+ 关闭 swap（含 zram）；\
+                控制面的同名事项在「初始化控制面」卡片里".into(),
+            native: false,
+        },
         // ---- init ----
         StepDef {
             id: "init".into(),
@@ -977,25 +1026,6 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             suggest_skip_if_direct: false,
             description: "执行所属组控制面抓到的 join 命令（先在控制面跑「生成 join 命令」）".into(),
             native: true,
-        },
-        // ---- status ----
-        StepDef {
-            id: "status".into(),
-            group: GROUP_K8S.into(),
-            title: "查看集群状态".into(),
-            order: 100,
-            families: both.clone(),
-            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-            template: "bash {script} status".into(),
-            params: vec![],
-            needs_root: false,
-            pty: false,
-            confirm_token: None,
-            danger: Danger::Normal,
-            caps: CapFlags::default(),
-            suggest_skip_if_direct: false,
-            description: "kubelet 状态 + kubectl get nodes".into(),
-            native: false,
         },
         // ---- reset ----
         StepDef {

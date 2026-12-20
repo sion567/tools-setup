@@ -4,6 +4,8 @@ use crate::app::App;
 #[allow(unused_imports)]
 use crate::ssh::SshBackend as _;
 
+use crate::ui::machine_combo::machine_combo;
+
 #[derive(Default)]
 pub struct BackupState {
     pub machine_sel: String,
@@ -24,25 +26,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 .map(|m| m.id.clone())
                 .unwrap_or_default();
         }
-        let names: Vec<(String, String)> = app
-            .state
-            .machines
-            .iter()
-            .map(|m| (m.id.clone(), m.name.clone()))
-            .collect();
-        egui::ComboBox::from_id_salt("backup_machine")
-            .selected_text(
-                names
-                    .iter()
-                    .find(|(id, _)| *id == app.backup.machine_sel)
-                    .map(|(_, n)| n.as_str())
-                    .unwrap_or("选择…"),
-            )
-            .show_ui(ui, |ui| {
-                for (id, name) in &names {
-                    ui.selectable_value(&mut app.backup.machine_sel, id.clone(), name);
-                }
-            });
+        machine_combo(ui, "backup_machine", &app.state.machines, &mut app.backup.machine_sel);
         ui.label(egui::RichText::new("源机：gen/check/export；汇总机：import 四种模式").weak());
         if ui.small_button("images.txt 编辑").clicked() {
             fetch_images_txt(app);

@@ -56,7 +56,7 @@ fn machine_label(machines: &[Machine], sel: &str) -> String {
 }
 
 /// 按 id 建森林：父机不在列表、成环、链触顶的机器都作为根，保证每台机器都可见可选。
-fn machine_parents(machines: &[Machine]) -> BTreeMap<String, Option<String>> {
+pub(crate) fn machine_parents(machines: &[Machine]) -> BTreeMap<String, Option<String>> {
     let ids: HashSet<&str> = machines.iter().map(|m| m.id.as_str()).collect();
     let by_id: BTreeMap<&str, &Machine> =
         machines.iter().map(|m| (m.id.as_str(), m)).collect();

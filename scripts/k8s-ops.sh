@@ -172,9 +172,17 @@ resolve_series_version() {
 # apt 用 pkg=full 钉版（装完重新 hold）；dnf/yum 用 pkg-full + 绕过 repo 的 exclude。
 # dnf5（Fedora 41+/RHEL 10+）删了 --disableexcludes 旗标，等价配置走 setopt
 dnf_excl() {
-    local gen
-    gen=$("$PKG" --version 2>/dev/null | head -n1 | grep -oE '^[0-9]+' || echo 4)
-    if [ "$PKG" = dnf ] && [ "$gen" -ge 5 ]; then
+    # dnf4: "4.20.0"；dnf5: "dnf5 version 5.4.3.0"（本地化横幅也带 version 字样）。
+    # 旧写法只认行首数字，dnf5 会误判成 dnf4 并发出不可用的 --disableexcludes。
+    local line gen=4
+    line=$(LC_ALL=C "$PKG" --version 2>/dev/null | head -n1) || true
+    if [[ $line =~ [Vv]ersion[[:space:]]+([0-9]+) ]]; then
+        gen=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^[[:space:]]*([0-9]+) ]]; then
+        gen=${BASH_REMATCH[1]}
+    fi
+    # Fedora 41+ 的 yum 也是 dnf5 的别名，按检测到的代际分派而非命令名
+    if [ "$gen" -ge 5 ]; then
         echo "--setopt=disable_excludes=kubernetes"
     else
         echo "--disableexcludes=kubernetes"
@@ -807,4 +815,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

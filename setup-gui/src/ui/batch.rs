@@ -1,4 +1,5 @@
-//! 分组批量页：并行执行每台机器各自勾选的步骤 + join 编排。
+//! 分组批量页：并行执行每台机器各自勾选的步骤 + 结果矩阵。
+//! （join 编排已迁去「K8s 管理」页——集群是独立实体，不再按组下发）
 
 use crate::app::App;
 use std::collections::BTreeSet;
@@ -7,12 +8,11 @@ use std::collections::BTreeSet;
 pub struct BatchState {
     pub group_sel: i32, // -1 = 未选择
     pub include: BTreeSet<String>,
-    pub join_preview: String,
 }
 
 /// 组数可能在本帧内因"删除空组"变为 0（或索引越界）；
 /// `i32::clamp(0, -1)` 会 panic（闪退），这里统一返回安全索引
-fn safe_group_idx(group_sel: i32, len: usize) -> usize {
+pub(crate) fn safe_group_idx(group_sel: i32, len: usize) -> usize {
     if len == 0 {
         0
     } else {
@@ -25,7 +25,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
             ui.label("还没有分组。在「添加/编辑机器」里点 +新组 即可创建。");
-            ui.label(egui::RichText::new("典型用法：1 控制面 + N worker 一组；批量页并行跑「换源→Docker→K8s→containerd」，然后一键 join").weak());
+            ui.label(egui::RichText::new("典型用法：把一个项目的机器编成一组，批量页并行跑「换源→Docker→K8s→containerd」；建 K8s 集群去「K8s 管理」页").weak());
         });
         return;
     }
@@ -195,17 +195,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                 app.begin_batch("batch");
                 let mut launched = 0;
                 for m in &included {
+                    // 与向导同一可见性谓词：KVM 基础步随批量执行，备份/K8s 集群级步骤在各自页
                     let order: Vec<String> = reg
                         .iter()
                         .filter(|s| {
-                            // KVM 基础三步属于向导流水线，随批量执行；其余 kvm-* 与备份在各自页
-                            (!s.id.starts_with("kvm-")
-                                || crate::steps::builtin::is_kvm_basic_step(&s.id))
-                                && !s.id.starts_with("bk-")
-                                && s.applies_to(m.distro.as_ref(), m.role)
+                            crate::ui::wizard::wizard_step_visible(s, m)
+                                && m.enabled_steps.contains(&s.id)
                         })
                         .map(|s| s.id.clone())
-                        .filter(|sid| m.enabled_steps.contains(sid))
                         .collect();
                     if !order.is_empty() {
                         app.start_run_queue(&m.id, order);
@@ -223,65 +220,6 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     });
 
     result_matrix(app, ui, &included);
-
-    ui.separator();
-
-    // ---- join 编排 ----
-    ui.heading("Join 编排");
-    let has_cp = included
-        .iter()
-        .any(|m| m.role == crate::model::Role::ControlPlane);
-    let workers: Vec<_> = included
-        .iter()
-        .filter(|m| m.role == crate::model::Role::Worker)
-        .collect();
-    let stored = app.state.join_commands.get(&group.id).cloned();
-
-    ui.horizontal(|ui| {
-        if ui
-            .button("① 从控制面获取 join 命令")
-            .on_hover_text("在勾选的控制面机器上执行 kubeadm token create --print-join-command")
-            .clicked()
-        {
-            let cp = included
-                .iter()
-                .find(|m| m.role == crate::model::Role::ControlPlane);
-            match cp {
-                Some(m) => app.launch_step(&m.id, "join-cp"),
-                None => app.toast("勾选的机器里没有控制面（把某台的角色设为控制面）"),
-            }
-        }
-        if ui
-            .button(format!("② 一键 join 所有 worker ({})", workers.len()))
-            .clicked()
-        {
-            if stored.is_none() {
-                app.toast("还没有 join 命令，先执行 ①");
-            } else if workers.is_empty() {
-                app.toast("勾选的机器里没有 worker");
-            } else {
-                for w in &workers {
-                    app.launch_step(&w.id, crate::steps::builtin::NATIVE_JOIN_WORKER);
-                }
-                app.toast(format!("已对 {} 台 worker 下发 join", workers.len()));
-            }
-        }
-    });
-    match &stored {
-        Some(cmd) => {
-            crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
-            if app.batch.join_preview != *cmd {
-                app.batch.join_preview = cmd.clone();
-            }
-            if ui.small_button("复制 join 命令").clicked() {
-                ui.ctx().copy_text(cmd.clone());
-            }
-        }
-        None => {
-            ui.label(egui::RichText::new("（该组还没有存储的 join 命令）").weak());
-        }
-    }
-    let _ = has_cp;
 }
 
 // ---------- 执行结果矩阵（机器 × 步骤，数据来自每台机器的 step_states） ----------
@@ -295,10 +233,7 @@ fn result_matrix(app: &mut App, ui: &mut egui::Ui, included: &[crate::model::Mac
     let mut cols: Vec<String> = Vec::new();
     for m in included {
         for s in &reg {
-            if s.id.starts_with("kvm-") && !crate::steps::builtin::is_kvm_basic_step(&s.id) {
-                continue;
-            }
-            if s.id.starts_with("bk-") {
+            if !crate::ui::wizard::wizard_step_visible(s, m) {
                 continue;
             }
             if m.enabled_steps.contains(&s.id) && !cols.contains(&s.id) {

@@ -281,6 +281,11 @@ pub struct Machine {
     /// 登录用户即 root（免 sudo）
     pub is_root: bool,
     pub group_id: Option<String>,
+    /// 所属 K8s 集群（Cluster.id）；None = 未入集群。与分组（项目维度）平行的
+    /// 技术维度：一台机器可以既属于某项目组、又是某集群成员。
+    /// 旧 state.json 无此字段 → None
+    #[serde(default)]
+    pub cluster_id: Option<String>,
     pub role: Role,
     pub distro: Option<DistroInfo>,
     pub health: Option<HealthReport>,
@@ -322,6 +327,7 @@ impl Machine {
             auth: AuthMethod::Password { password: String::new() },
             is_root: true,
             group_id: None,
+            cluster_id: None,
             role: Role::Standalone,
             distro: None,
             health: None,
@@ -360,6 +366,15 @@ impl Machine {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Group {
+    pub id: String,
+    pub name: String,
+}
+
+/// K8s 集群：与分组平行的技术维度（分组=项目/资产，集群=一套 K8s）。
+/// 成员记在 Machine.cluster_id（一台机器至多属一个集群），join 命令按集群 id
+/// 缓存在 AppState.join_commands。旧 state.json 无 clusters → 空表。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Cluster {
     pub id: String,
     pub name: String,
 }
@@ -410,8 +425,10 @@ pub struct AppState {
     pub version: u32,
     pub machines: Vec<Machine>,
     pub groups: Vec<Group>,
+    /// K8s 集群列表（见 Cluster；旧 state.json 无此字段 → 空）
+    pub clusters: Vec<Cluster>,
     pub settings: crate::settings::Settings,
-    /// 组 -> 控制面抓到的 join 命令
+    /// 集群 id -> 控制面抓到的 join 命令
     pub join_commands: BTreeMap<String, String>,
     /// kvm-create 时的账号密码（宿主机 machine_id + VM 名 -> 凭据）
     pub vm_created_creds: Vec<VmCreatedCred>,
@@ -630,6 +647,47 @@ mod tests {
         // 没勾「记住密码」的机器：密码不落盘，取回后也仍是空
         assert_eq!(reloaded.machines[1].login_password(), Some(""));
         assert!(!reloaded.machines[1].password_in_keychain);
+    }
+
+    // 旧版 state.json（无 clusters / Machine.cluster_id 字段）加载不炸，取默认值
+    #[test]
+    fn pre_cluster_state_json_loads_with_defaults() {
+        // 手写一份集群字段出现之前的 state.json 形状（含一台机器的完整字段）
+        let old = serde_json::json!({
+            "version": 3,
+            "machines": [{
+                "id": "m1",
+                "name": "master",
+                "host": "10.0.0.1",
+                "port": 22,
+                "username": "root",
+                "auth": {"kind": "password", "password": "pw"},
+                "is_root": true,
+                "group_id": null,
+                "role": "control_plane",
+                "distro": null,
+                "health": null,
+                "step_states": {},
+                "enabled_steps": [],
+                "params": {},
+                "jump_via": null,
+                "remember_password": true,
+                "notes": "",
+                "created_at": "2026-01-01 00:00:00"
+            }],
+            "groups": [],
+            "settings": {},
+            "join_commands": {"old-group-id": "kubeadm join 10.0.0.1:6443 --token xx"},
+            "vm_created_creds": [],
+            "patrol": {"enabled": false, "interval_min": 30}
+        }).to_string();
+        let st: AppState = serde_json::from_str(&old).unwrap();
+        assert!(st.clusters.is_empty(), "无 clusters 字段 → 空表");
+        assert_eq!(st.machines[0].cluster_id, None, "无 cluster_id 字段 → None");
+        // 存回再读，roundtrip 不丢
+        let json = serde_json::to_string(&st).unwrap();
+        let again: AppState = serde_json::from_str(&json).unwrap();
+        assert_eq!(again.machines[0].id, "m1");
     }
 
     // 取消「记住密码」：明文剔除，钥匙串里的旧条目一并清掉

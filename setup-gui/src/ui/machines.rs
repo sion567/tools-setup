@@ -305,7 +305,11 @@ fn machine_row(
             );
         }
         if ui.small_button("编辑").clicked() {
-            app.machine_edit = Some(crate::app::MachineEdit::from_machine(m, &app.state.groups));
+            app.machine_edit = Some(crate::app::MachineEdit::from_machine(
+                m,
+                &app.state.groups,
+                &app.state.clusters,
+            ));
         }
         if ui.small_button("删除").clicked() {
             app.confirm = Some(crate::app::ConfirmDialog {

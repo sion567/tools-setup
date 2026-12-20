@@ -14,6 +14,11 @@
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
+# Git Bash 下 mktemp 返回 C:\... 形式的路径，冒号会把 PATH 切开、桩命令找不到；
+# 转成 /c/... 的 POSIX 路径（真 Linux 上没有 cygpath，保持原样）。
+if command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -u "$TMP_DIR")"
+fi
 # 桩命令是独立进程，要通过环境变量才能拿到桩目录与日志位置
 export TMP_DIR
 STUB_DIR="$TMP_DIR/stubs"

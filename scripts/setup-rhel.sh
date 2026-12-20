@@ -70,8 +70,17 @@ PKG() {
 }
 
 # dnf 代际（4=dnf4，5+=dnf5）：Fedora 41+/RHEL 10 是 dnf5，Rocky/Alma 8/9 是 dnf4
+# dnf4 首行是裸版本号（4.20.0）；dnf5 首行是 "dnf5 version 5.4.3.0"。
+# 不能只认行首数字——dnf5 首行以工具名开头，旧写法 grep '^[0-9]+' 会误判成 dnf4。
 dnf_major() {
-    "$(PKG)" --version 2>/dev/null | head -n1 | grep -oE '^[0-9]+' || echo 4
+    local line major=4
+    line=$(LC_ALL=C "$(PKG)" --version 2>/dev/null | head -n1) || true
+    if [[ $line =~ [Vv]ersion[[:space:]]+([0-9]+) ]]; then
+        major=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^[[:space:]]*([0-9]+) ]]; then
+        major=${BASH_REMATCH[1]}
+    fi
+    echo "$major"
 }
 
 # 绕过 repo 文件里 exclude=kubelet kubeadm kubectl 的版本锁（装卸都要显式绕）：
@@ -235,6 +244,21 @@ do_mirror() {
     echo "[ok] mirror applied. Test with: $(PKG) repolist"
 }
 
+# docker-ce.repo 的 URL：官方 /linux/<dir>/，镜像站 /docker-ce/linux/<dir>/。
+# RHEL 系统一挂 centos 路径（Rocky/Alma 二进制兼容）；Fedora 走 fedora 路径——
+# centos 路径下没有 fedora 的 $releasever 目录（44 等），直接套会 404。
+# GUI 的"官方源"选项(4)会把 download.docker.com 当自定义域名传过来，特判回官方布局。
+docker_ce_repo_url() {
+    local dl_dir="centos"
+    [ "${DIST:-}" = "fedora" ] && dl_dir="fedora"
+    case ${MIRROR:-} in
+        ""|download.docker.com)
+            echo "https://download.docker.com/linux/${dl_dir}/docker-ce.repo" ;;
+        *)
+            echo "https://${MIRROR}/docker-ce/linux/${dl_dir}/docker-ce.repo" ;;
+    esac
+}
+
 # ---------- docker ----------
 do_docker() {
     need_root "$@"
@@ -249,23 +273,8 @@ do_docker() {
     done
     pick_mirror "$arg"
 
-    # RHEL 系的 docker-ce 仓库统一挂在 centos 路径下(Rocky/Alma 二进制兼容)；
-    # Fedora 用官方 fedora 路径——centos 路径下没有 fedora 的 $releasever 目录(44 等)，
-    # 直接套会 404。官方与国内三大镜像站均有 linux/fedora/docker-ce.repo。
-    # 两种 URL 布局: 官方是 /linux/<dir>/，镜像站是 /docker-ce/linux/<dir>/。
-    # GUI 的"官方源"选项(4)对 rhel 家族会把 download.docker.com 当自定义镜像域名传过来，
-    # 必须特判回官方布局（download.docker.com/docker-ce/... 实测 404）
-    local dl_dir="centos"
-    [ "$DIST" = "fedora" ] && dl_dir="fedora"
     local repo_url
-    case $MIRROR in
-        ""|download.docker.com)
-            repo_url="https://download.docker.com/linux/${dl_dir}/docker-ce.repo"
-            ;;
-        *)
-            repo_url="https://${MIRROR}/docker-ce/linux/${dl_dir}/docker-ce.repo"
-            ;;
-    esac
+    repo_url=$(docker_ce_repo_url)
 
     echo "Fetching docker-ce repo: $repo_url"
     use_env_proxy
@@ -431,10 +440,38 @@ do_k8s_update() {
     echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
 }
 
+# containerd 缺失时自动补齐：K8s 组按设计不强制依赖 Docker 组，
+# 先试发行版自带的 containerd 包，缺包再退到 docker-ce 源的 containerd.io。
+ensure_containerd() {
+    command -v containerd >/dev/null 2>&1 && return 0
+
+    echo "containerd not found; installing it ..."
+    if "$(PKG)" install -y containerd >/dev/null 2>&1 \
+        && command -v containerd >/dev/null 2>&1; then
+        echo "[ok] installed containerd from distro repo"
+        return 0
+    fi
+
+    MIRROR="${MIRROR:-mirrors.aliyun.com}"
+    local repo_url
+    repo_url=$(docker_ce_repo_url)
+    echo "Fetching docker-ce repo for containerd.io: $repo_url"
+    use_env_proxy
+    curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
+        -o /etc/yum.repos.d/docker-ce.repo \
+        || die "download failed (proxy needed? check /etc/environment)"
+    "$(PKG)" makecache
+    "$(PKG)" install -y containerd.io
+    command -v containerd >/dev/null 2>&1 \
+        || die "containerd still not found after installing containerd.io"
+    echo "[ok] installed containerd.io from docker-ce repo"
+}
+
 # ---------- runtime: containerd 配置 ----------
 do_runtime() {
     need_root "$@"
-    command -v containerd >/dev/null 2>&1 || die "containerd not found - run: sudo bash $0 docker"
+    detect_distro
+    ensure_containerd
 
     mkdir -p /etc/containerd
     containerd config default > /etc/containerd/config.toml
@@ -448,6 +485,60 @@ do_runtime() {
     fi
     echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
     echo "Next: sudo bash $0 init"
+}
+
+# ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
+
+# 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
+# k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
+set_hostname() {
+    local hostname="$1"
+    [ -n "$hostname" ] || return 0
+    [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+        || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
+    if [ "$(hostname)" = "$hostname" ]; then
+        echo "hostname already '$hostname', unchanged"
+    else
+        hostnamectl set-hostname "$hostname"
+        echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
+    fi
+}
+
+# 关 swap：本次 swapoff + fstab 注释；Fedora 等默认用 zram-generator 造 /dev/zram0
+# （不在 fstab 里），swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
+disable_swap_permanent() {
+    if [ -z "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
+        echo "swap already off"
+        return 0
+    fi
+    swapoff -a
+    cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
+    sed -i '/\sswap\s/s/^/#/' /etc/fstab
+    if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
+        systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
+        mkdir -p /etc/systemd
+        : > /etc/systemd/zram-generator.conf
+        echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
+    fi
+    echo "[ok] swap disabled (backup: /etc/fstab.k8s-bak)"
+}
+
+# ---------- node-prep: worker/次节点前置（hostname + swap），控制面由 init 覆盖 ----------
+do_node_prep() {
+    need_root "$@"
+    local hostname="" disable_swap=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -n|--hostname) hostname=$2; shift ;;
+            --disable-swap) disable_swap=1 ;;
+            *) die "node-prep: unknown option $1 (supported: -n NAME, --disable-swap)" ;;
+        esac
+        shift
+    done
+    set_hostname "$hostname"
+    if [ "$disable_swap" -eq 1 ]; then
+        disable_swap_permanent
+    fi
 }
 
 # ---------- init: 初始化控制平面 ----------
@@ -469,18 +560,8 @@ do_init() {
         shift
     done
 
-    # 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
-    # k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
-    if [ -n "$hostname" ]; then
-        [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
-            || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
-        if [ "$(hostname)" = "$hostname" ]; then
-            echo "hostname already '$hostname', unchanged"
-        else
-            hostnamectl set-hostname "$hostname"
-            echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
-        fi
-    fi
+    # 节点名即 k8s Node 名（幂等，见 set_hostname）
+    set_hostname "$hostname"
 
     # RHEL 系特有: firewalld 默认开启，会拦 6443/10250 等端口
     if systemctl is-active --quiet firewalld 2>/dev/null; then
@@ -503,21 +584,10 @@ do_init() {
         fi
     fi
 
-    # swap: 与 apt 系相同的处理
+    # swap: 复用公共函数（swapoff + fstab + zram-generator）
     if [ -n "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
         if [ "$disable_swap" -eq 1 ]; then
-            swapoff -a
-            cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
-            sed -i '/\sswap\s/s/^/#/' /etc/fstab
-            # Fedora 等默认用 zram-generator 造 /dev/zram0（不在 fstab 里）：
-            # swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
-            if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
-                systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
-                mkdir -p /etc/systemd
-                : > /etc/systemd/zram-generator.conf
-                echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
-            fi
-            echo "[ok] swap disabled (backup: /etc/fstab.k8s-bak)"
+            disable_swap_permanent
         else
             die "swap is ON. Re-run with --disable-swap"
         fi
@@ -683,7 +753,8 @@ Usage: sudo bash setup-rhel.sh <action> [options]
   kernel-update        upgrade the kernel packages (REBOOT required)
   docker-update        upgrade Docker CE packages to latest
   k8s-update [-k 1.34] upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
-  runtime              configure containerd (SystemdCgroup + China pause image)
+  runtime              configure containerd (installs it if missing; SystemdCgroup + China pause image)
+  node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
   init [-a IP] [-c CIDR] [--hostname N] [--disable-swap] [--disable-firewall] [--selinux-permissive]
   cni [flannel|calico]  apply CNI (default flannel; calico = NetworkPolicy; pod CIDR auto-read)
   join                 print worker join command
@@ -708,6 +779,7 @@ main() {
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;
+        node-prep) do_node_prep "$@" ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;
         join)    do_join ;;
@@ -719,4 +791,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

@@ -433,8 +433,25 @@ pub(crate) fn param_dynamic_default(
             .as_ref()
             .map(|p| p.primary_iface.trim().to_string())
             .filter(|s| !s.is_empty()),
+        // k8s Node 名（=主机名）默认取机器名：合法 DNS 名才预填（中文/空格名不猜）
+        ("k8s-node-prep", "hostname") | ("init", "hostname") => app
+            .state
+            .machine(machine_id)
+            .map(|m| m.name.trim().to_lowercase())
+            .filter(is_valid_node_name),
         _ => None,
     }
+}
+
+/// 与脚本 set_hostname 同规则的轻量校验：小写 DNS 名（字母/数字/点/连字符），
+/// 首尾字母数字、≤63 段长。仅用于预填判断，最终以脚本侧校验为准
+fn is_valid_node_name(name: &String) -> bool {
+    let n = name.as_str();
+    !n.is_empty()
+        && n.len() <= 63
+        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars().last().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
 }
 
 /// 下发清单刷新作业：上传 kvm-setup.sh 并执行 inventory（与普通步骤同一套上传机制）

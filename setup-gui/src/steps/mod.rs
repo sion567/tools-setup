@@ -151,9 +151,9 @@ mod tests {
         for g in &groups {
             assert!(!g.title.is_empty(), "组 {} 缺标题", g.id);
         }
-        // 组提示必须指向真实存在的步骤/语义，不能引用未实现的「主机名」
+        // 组提示必须与页面归属一致：集群编排指路「K8s 管理」页，且不引用未实现的「主机名」
         let k8s = groups.iter().find(|g| g.id == builtin::GROUP_K8S).unwrap();
-        assert!(k8s.hint.contains("join-worker"));
+        assert!(k8s.hint.contains("K8s 管理"));
         assert!(!k8s.hint.contains("主机名"));
     }
 
@@ -166,8 +166,8 @@ mod tests {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
                 "mirror" | "index-update" | "sys-update" | "kernel-update" => builtin::GROUP_MIRROR,
                 "docker" | "docker-update" => builtin::GROUP_DOCKER,
-                "k8s" | "runtime" | "init" | "cni" | "join-cp" | "join-worker"
-                | "status" | "reset" | "k8s-update" => builtin::GROUP_K8S,
+                "k8s" | "runtime" | "k8s-node-prep" | "init" | "cni" | "join-cp" | "join-worker"
+                | "reset" | "k8s-update" => builtin::GROUP_K8S,
                 "kops-status" | "kops-etcd-backup" | "kops-etcd-restore"
                 | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"
                 | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"
@@ -181,6 +181,20 @@ mod tests {
         for s in &reg {
             assert_eq!(s.group, expected(&s.id), "步骤 {} 分组错误", s.id);
         }
+    }
+
+    #[test]
+    fn k8s_mgmt_steps_all_exist_in_registry() {
+        let reg = builtin::builtin_steps();
+        for id in builtin::K8S_MGMT_STEPS {
+            assert!(
+                reg.iter().any(|s| s.id == id),
+                "K8S_MGMT_STEPS 里的 {id} 在内置注册表中不存在（id 写错或步骤被删）"
+            );
+        }
+        // 反向：注册表里被判为集群级的步骤数 = 清单长度，防止清单漏收
+        let mgmt = reg.iter().filter(|s| builtin::is_k8s_mgmt_step(&s.id)).count();
+        assert_eq!(mgmt, builtin::K8S_MGMT_STEPS.len());
     }
 
     #[test]

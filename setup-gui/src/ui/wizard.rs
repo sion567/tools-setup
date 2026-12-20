@@ -26,6 +26,22 @@ fn chip_window_start(sel_idx: usize, len: usize, window: usize) -> usize {
     sel_idx.saturating_sub(window - 1).min(len - window)
 }
 
+/// 向导可见性谓词，三处共用（分组导航 / 全局连跑 / 批量页并行与结果矩阵）：
+/// bk-* 归镜像备份页、非基础 kvm-* 归 KVM 管理页、集群级 K8s 步骤归「K8s 管理」页，
+/// 剩余步骤再按发行版/角色过滤。连跑与卡片显示同一清单，隐藏步骤不进队列。
+pub(crate) fn wizard_step_visible(s: &StepDef, m: &Machine) -> bool {
+    if s.id.starts_with("bk-") {
+        return false;
+    }
+    if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
+        return false;
+    }
+    if builtin::is_k8s_mgmt_step(&s.id) {
+        return false;
+    }
+    s.applies_to(m.distro.as_ref(), m.role)
+}
+
 /// 单步状态归约：卡片徽标与 chip 聚合共用同一判定，避免两处漂移。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeKind {
@@ -196,12 +212,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut app.continue_on_fail, "失败继续");
         if ui.button("连跑勾选步骤").clicked() {
-            let reg_order: Vec<String> = app.registry.iter().map(|s| s.id.clone()).collect();
             let m2 = app.state.machine(&machine_id).cloned();
             if let Some(m2) = m2 {
-                let steps: Vec<String> = reg_order
-                    .into_iter()
-                    .filter(|sid| m2.enabled_steps.contains(sid))
+                // 与分组导航同一可见性谓词：本页隐藏的步骤（备份/KVM/K8s管理）不进队列
+                let steps: Vec<String> = app
+                    .registry
+                    .iter()
+                    .filter(|s| wizard_step_visible(s, &m2) && m2.enabled_steps.contains(&s.id))
+                    .map(|s| s.id.clone())
                     .collect();
                 if steps.is_empty() {
                     app.toast("没有勾选任何步骤");
@@ -229,15 +247,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- 分组导航 + 单组视图 ----
     let registry = app.registry.clone();
-    // 过滤规则统一在这里执行；隐藏步骤（bk-*/非基础 kvm-*）不进 chip
+    // 过滤规则统一在 wizard_step_visible 执行；隐藏步骤（bk-*/非基础 kvm-*/集群级 K8s）不进 chip
     let grouped: Vec<(String, Vec<String>)> = grouped_step_ids(&registry, &app.step_groups, |s| {
-        if s.id.starts_with("bk-") {
-            return false;
-        }
-        if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
-            return false;
-        }
-        s.applies_to(m.distro.as_ref(), m.role)
+        wizard_step_visible(s, &m)
     })
     .into_iter()
     .filter(|(_, ids)| !ids.is_empty())
@@ -782,10 +794,10 @@ fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
         }
         if step.id == builtin::NATIVE_JOIN_WORKER {
             return m
-                .group_id
+                .cluster_id
                 .as_ref()
-                .and_then(|g| app.state.join_commands.get(g).cloned())
-                .unwrap_or_else(|| "<所属组尚无 join 命令>".into());
+                .and_then(|c| app.state.join_commands.get(c).cloned())
+                .unwrap_or_else(|| "<所属集群尚无 join 命令>".into());
         }
         return String::new();
     }
@@ -952,21 +964,22 @@ mod tests {
         };
         let reg = builtin::builtin_steps();
         let groups = builtin::step_groups();
-        let grouped = grouped_step_ids(&reg, &groups, |s| {
-            if s.id.starts_with("bk-") {
-                return false;
-            }
-            if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
-                return false;
-            }
-            s.applies_to(Some(&distro), Role::Worker)
-        });
+        let m = Machine {
+            distro: Some(distro),
+            role: Role::Worker,
+            ..Machine::new("t", "127.0.0.1")
+        };
+        let grouped = grouped_step_ids(&reg, &groups, |s| wizard_step_visible(s, &m));
         let ids: Vec<String> = grouped.into_iter().flat_map(|(_, ids)| ids).collect();
         assert!(!ids.iter().any(|id| id == "init"), "init 仅控制面");
         assert!(!ids.iter().any(|id| id == "join-cp"), "join-cp 仅控制面");
         assert!(!ids.iter().any(|id| id == "kops-etcd-restore"), "etcd 恢复仅控制面");
-        assert!(ids.iter().any(|id| id == "join-worker"), "worker 需要 join-worker");
-        assert!(ids.iter().any(|id| id == "kops-upgrade-node"), "upgrade-node 全角色");
+        // 集群级步骤已迁去「K8s 管理」页，worker 的向导里不再出现
+        assert!(!ids.iter().any(|id| id == "join-worker"), "join-worker 在 K8s 管理页");
+        assert!(!ids.iter().any(|id| id == "kops-upgrade-node"), "升级节点在 K8s 管理页");
+        // 单机安装步骤仍在向导
+        assert!(ids.iter().any(|id| id == "k8s"), "装包仍在向导");
+        assert!(ids.iter().any(|id| id == "runtime"), "containerd 仍在向导");
     }
 
     #[test]

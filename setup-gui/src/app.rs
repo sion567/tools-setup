@@ -173,6 +173,7 @@ pub(crate) enum Tab {
     Wizard,
     Batch,
     Kvm,
+    K8sMgmt,
     Ops,
     Backup,
     History,
@@ -195,6 +196,7 @@ pub(crate) struct MachineEdit {
     pub is_root: bool,
     pub role: Role,
     pub group_idx: i32, // -1 = 无组
+    pub cluster_idx: i32, // -1 = 未入集群
     pub jump_via: String, // 空 = 直连；否则为跳板机 machine_id
     pub remember_password: bool,
     pub notes: String,
@@ -215,13 +217,18 @@ impl MachineEdit {
             is_root: true,
             role: Role::Standalone,
             group_idx: -1,
+            cluster_idx: -1,
             jump_via: String::new(),
             remember_password: false,
             notes: String::new(),
         }
     }
 
-    pub fn from_machine(m: &Machine, groups: &[crate::model::Group]) -> Self {
+    pub fn from_machine(
+        m: &Machine,
+        groups: &[crate::model::Group],
+        clusters: &[crate::model::Cluster],
+    ) -> Self {
         let (auth_kind, password, key_path, key_passphrase) = match &m.auth {
             AuthMethod::Password { password } => {
                 (0u8, password.clone(), String::new(), String::new())
@@ -249,6 +256,11 @@ impl MachineEdit {
                 .group_id
                 .as_ref()
                 .and_then(|g| groups.iter().position(|x| &x.id == g).map(|i| i as i32))
+                .unwrap_or(-1),
+            cluster_idx: m
+                .cluster_id
+                .as_ref()
+                .and_then(|c| clusters.iter().position(|x| &x.id == c).map(|i| i as i32))
                 .unwrap_or(-1),
             jump_via: m.jump_via.clone().unwrap_or_default(),
             remember_password: m.remember_password,
@@ -359,6 +371,8 @@ pub(crate) struct App {
     pub pending_step: Option<(String, String)>,
 
     pub wizard: ui::wizard::WizardState,
+    /// 「K8s 管理」页（按组=集群编排）：运行时状态，重启清空
+    pub k8sm: ui::k8s_mgmt::K8sMgmtState,
     pub ops: ui::ops::OpsState,
     /// 定时巡检
     pub patrol_last_run: Instant,
@@ -586,6 +600,7 @@ impl App {
             first_cfg: None,
             pending_step: None,
             wizard: Default::default(),
+            k8sm: Default::default(),
             ops: Default::default(),
             patrol_last_run: Instant::now(),
             patrol_pending: 0,
@@ -835,10 +850,10 @@ impl App {
                 builtin::health_cmd(&self.state.settings.health_url, &self.state.settings.proxy)
             )
         } else if step.id == builtin::NATIVE_JOIN_WORKER {
-            match m.group_id.as_ref().and_then(|g| self.state.join_commands.get(g).cloned()) {
+            match m.cluster_id.as_ref().and_then(|c| self.state.join_commands.get(c).cloned()) {
                 Some(jc) => jc,
                 None => {
-                    self.toast("所属组还没有 join 命令：先在控制面执行「生成 worker join 命令」");
+                    self.toast("所属集群还没有 join 命令：先在「K8s 管理」页控制面执行「生成 join 命令」");
                     return;
                 }
             }
@@ -2084,16 +2099,16 @@ impl App {
             self.toast("未在输出中找到 kubeadm join 命令");
             return;
         };
-        let gid = self.state.machine(machine_id).and_then(|m| m.group_id.clone());
-        match gid {
-            Some(g) => {
-                self.state.join_commands.insert(g, jc.clone());
+        let cid = self.state.machine(machine_id).and_then(|m| m.cluster_id.clone());
+        match cid {
+            Some(c) => {
+                self.state.join_commands.insert(c, jc.clone());
                 self.mark_dirty();
-                self.toast("已捕获 join 命令并存入所属组（批量页可一键下发 worker）");
+                self.toast("已捕获 join 命令并存入所属集群（K8s 管理页可一键下发 worker）");
                 self.push_log(machine_id, &format!("[ok] join 命令: {jc}\n"));
             }
             None => {
-                self.toast("机器未分组，join 命令无法保存（先给它分组）");
+                self.toast("机器未加入集群，join 命令无法保存（在「K8s 管理」页把它加进集群）");
             }
         }
     }

@@ -510,6 +510,60 @@ do_runtime() {
     echo "Next: sudo bash $0 init"
 }
 
+# ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
+
+# 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
+# k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
+set_hostname() {
+    local hostname="$1"
+    [ -n "$hostname" ] || return 0
+    [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+        || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
+    if [ "$(hostname)" = "$hostname" ]; then
+        echo "hostname already '$hostname', unchanged"
+    else
+        hostnamectl set-hostname "$hostname"
+        echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
+    fi
+}
+
+# 关 swap：本次 swapoff + fstab 注释；桌面版 Ubuntu/Fedora 系会用 zram-generator 造
+# /dev/zram0（不在 fstab 里），swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
+disable_swap_permanent() {
+    if [ -z "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
+        echo "swap already off"
+        return 0
+    fi
+    swapoff -a
+    cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
+    sed -i '/\sswap\s/s/^/#/' /etc/fstab
+    if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
+        systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
+        mkdir -p /etc/systemd
+        : > /etc/systemd/zram-generator.conf
+        echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
+    fi
+    echo "[ok] swap disabled now and in /etc/fstab (backup: /etc/fstab.k8s-bak)"
+}
+
+# ---------- node-prep: worker/次节点前置（hostname + swap），控制面由 init 覆盖 ----------
+do_node_prep() {
+    need_root "$@"
+    local hostname="" disable_swap=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -n|--hostname) hostname=$2; shift ;;
+            --disable-swap) disable_swap=1 ;;
+            *) die "node-prep: unknown option $1 (supported: -n NAME, --disable-swap)" ;;
+        esac
+        shift
+    done
+    set_hostname "$hostname"
+    if [ "$disable_swap" -eq 1 ]; then
+        disable_swap_permanent
+    fi
+}
+
 # ---------- init: 初始化控制平面 ----------
 do_init() {
     need_root "$@"
@@ -526,34 +580,13 @@ do_init() {
         shift
     done
 
-    # 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
-    # k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
-    if [ -n "$hostname" ]; then
-        [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
-            || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
-        if [ "$(hostname)" = "$hostname" ]; then
-            echo "hostname already '$hostname', unchanged"
-        else
-            hostnamectl set-hostname "$hostname"
-            echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
-        fi
-    fi
+    # 节点名即 k8s Node 名（幂等，见 set_hostname）
+    set_hostname "$hostname"
 
     # swap: kubeadm 硬要求关闭；默认不自动动系统，需显式授权
     if [ -n "$(LC_ALL=C swapon --show 2>/dev/null)" ]; then
         if [ "$disable_swap" -eq 1 ]; then
-            swapoff -a
-            cp -a /etc/fstab /etc/fstab.k8s-bak 2>/dev/null || true
-            sed -i '/\sswap\s/s/^/#/' /etc/fstab
-            # 桌面版 Ubuntu/Fedora 系会用 zram-generator 造 /dev/zram0（不在 fstab 里）：
-            # swapoff 只管本次开机，清空生成器配置 + 关它的 unit，重启后 swap 才不复活
-            if LC_ALL=C swapon --show=NAME,TYPE 2>/dev/null | awk '{print $2}' | grep -qx zram; then
-                systemctl disable --now systemd-zram-setup@zram0.service 2>/dev/null || true
-                mkdir -p /etc/systemd
-                : > /etc/systemd/zram-generator.conf
-                echo "[ok] zram swap disabled (generator config emptied; survives reboot)"
-            fi
-            echo "[ok] swap disabled now and in /etc/fstab (backup: /etc/fstab.k8s-bak)"
+            disable_swap_permanent
         else
             die "swap is ON - kubeadm refuses to run. Re-run with --disable-swap"
         fi
@@ -726,6 +759,7 @@ Usage: sudo bash setup-deb.sh <action> [options]
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
   k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
   runtime                configure containerd (SystemdCgroup + China pause image)
+  node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
   init [-a IP] [-c CIDR] [--hostname N] [--disable-swap]   initialize the control plane
   cni [flannel|calico]   apply CNI (default flannel; calico = NetworkPolicy)
   join                   print worker join command
@@ -752,6 +786,7 @@ main() {
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
         runtime) do_runtime "$@" ;;
+        node-prep) do_node_prep "$@" ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;
         join)    do_join ;;

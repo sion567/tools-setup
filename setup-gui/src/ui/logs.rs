@@ -24,7 +24,7 @@ pub(crate) fn bottom_panel(app: &mut App, root: &mut egui::Ui) {
     // 历史 / 脚本中心 / 设置页不显示，把底部空间还给内容
     if !matches!(
         app.tab,
-        Tab::Wizard | Tab::Batch | Tab::Kvm | Tab::Ops | Tab::Backup
+        Tab::Wizard | Tab::K8sMgmt | Tab::Batch | Tab::Kvm | Tab::Ops | Tab::Backup
     ) {
         return;
     }

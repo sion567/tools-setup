@@ -4,6 +4,7 @@ pub mod backup;
 pub mod batch;
 pub mod highlight;
 pub mod history;
+pub mod k8s_mgmt;
 pub mod ops;
 pub mod kvm;
 pub mod logs;
@@ -26,6 +27,7 @@ pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
                 (Tab::Wizard, "装机向导"),
                 (Tab::Batch, "分组批量"),
                 (Tab::Kvm, "KVM 管理"),
+                (Tab::K8sMgmt, "K8s管理"),
                 (Tab::Ops, "运维台"),
                 (Tab::Backup, "镜像备份"),
                 (Tab::History, "任务历史"),
@@ -409,6 +411,7 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
 pub(crate) fn draw_central(app: &mut App, root: &mut egui::Ui) {
     egui::CentralPanel::default().show(root, |ui| match app.tab {
         Tab::Wizard => wizard::render(app, ui),
+        Tab::K8sMgmt => k8s_mgmt::render(app, ui),
         Tab::Batch => batch::render(app, ui),
         Tab::Kvm => kvm::render(app, ui),
         Tab::Ops => ops::render(app, ui),
@@ -421,11 +424,11 @@ pub(crate) fn draw_central(app: &mut App, root: &mut egui::Ui) {
 
 /// 右侧属性窗口（参考 IDE 的属性面板）：展示选中机器的硬件/系统/网络属性。
 /// 内容来自探测采集（多为固定不变的属性，随机器持久化，探测一次长期有效），
-/// 只读、文本可选中复制，随选中机器切换；机器型页面（向导/KVM/运维/备份）显示。
+/// 只读、文本可选中复制，随选中机器切换；机器型页面（向导/K8s管理/KVM/运维/备份）显示。
 pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
     if !matches!(
         app.tab,
-        Tab::Wizard | Tab::Kvm | Tab::Ops | Tab::Backup
+        Tab::Wizard | Tab::K8sMgmt | Tab::Kvm | Tab::Ops | Tab::Backup
     ) {
         return;
     }
@@ -687,6 +690,24 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                     });
                     ui.end_row();
 
+                    ui.label("K8s 集群");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut e.cluster_idx, -1, "不入集群");
+                        let clusters = app.state.clusters.clone();
+                        for (i, c) in clusters.iter().enumerate() {
+                            ui.radio_value(&mut e.cluster_idx, i as i32, c.name.as_str());
+                        }
+                        if ui.small_button("+ 新集群").clicked() {
+                            let n = app.state.clusters.len() + 1;
+                            app.state.clusters.push(crate::model::Cluster {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                name: format!("集群{n}"),
+                            });
+                            app.mark_dirty();
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("跳板机");
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -813,6 +834,11 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
     } else {
         None
     };
+    let cluster_id = if e.cluster_idx >= 0 && (e.cluster_idx as usize) < app.state.clusters.len() {
+        Some(app.state.clusters[e.cluster_idx as usize].id.clone())
+    } else {
+        None
+    };
 
     match &e.id {
         Some(id) => {
@@ -825,6 +851,7 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
                 m.is_root = e.is_root;
                 m.role = e.role;
                 m.group_id = group_id;
+                m.cluster_id = cluster_id;
                 m.jump_via = if e.jump_via.is_empty() { None } else { Some(e.jump_via.clone()) };
                 m.remember_password = e.remember_password;
                 m.notes = e.notes.clone();
@@ -841,6 +868,7 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
             m.is_root = e.is_root;
             m.role = e.role;
             m.group_id = group_id;
+            m.cluster_id = cluster_id;
             m.jump_via = if e.jump_via.is_empty() { None } else { Some(e.jump_via.clone()) };
             m.remember_password = e.remember_password;
             m.notes = e.notes.clone();
