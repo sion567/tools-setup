@@ -406,7 +406,7 @@ do_smoke_test() {
     nodes=$(kubectl get nodes --no-headers 2>/dev/null | wc -l)
     [ "$nodes" -ge 1 ] || die "no nodes in cluster"
     echo "[1/5] nodes: $nodes"
-    kubectl create deployment k8s-smoke-hello --image=nginx:alpine --replicas=2 >/dev/null
+    kubectl create deployment k8s-smoke-hello --image=nginx:1.31-alpine --replicas=2 >/dev/null
     kubectl expose deployment k8s-smoke-hello --port=80 --type=NodePort >/dev/null
 
     # 2. 等 Pod Ready
@@ -418,6 +418,21 @@ do_smoke_test() {
         kubectl get nodes -o wide 2>&1 | head -6 || true
         kubectl get pods -A 2>&1 | grep -viE 'Running|Completed' | head -10 || true
         kubectl describe deployment k8s-smoke-hello 2>/dev/null | tail -5 || true
+        echo "--- flannel 实际镜像 ---"
+        kubectl -n kube-flannel get ds kube-flannel-ds \
+            -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}: {.image}{"\n"}{end}{range .spec.template.spec.containers[*]}{.name}: {.image}{"\n"}{end}' 2>/dev/null || true
+        echo ""
+        echo "--- 未就绪 Pod 事件（定位 ImagePullBackOff/调度失败）---"
+        local ns pod
+        for ns in kube-flannel kube-system default; do
+            while read -r pod; do
+                [ -n "$pod" ] || continue
+                echo "--- describe ${ns}/${pod} ---"
+                kubectl -n "$ns" describe pod "$pod" 2>/dev/null \
+                    | sed -n '/Events:/,$p' | tail -n 12 || true
+            done < <(kubectl -n "$ns" get pods --no-headers 2>/dev/null \
+                | awk '$3 !~ /^(Running|Completed|Succeeded)$/ {print $1}' | head -n 2)
+        done
         echo "--- 常见原因: 节点 NotReady（CNI/镜像未就绪）/ ImagePullBackOff（镜像源不可达）---"
         smoke_cleanup
         die "pods not ready in 120s"

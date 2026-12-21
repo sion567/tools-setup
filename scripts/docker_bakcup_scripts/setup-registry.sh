@@ -15,6 +15,8 @@ fi
 #   - 探活/看目录的 curl 全部加 --noproxy '*'：机器配置了 http_proxy 时，
 #     localhost/内网地址被代理劫持必 502（实测），导致部署后 wait 误报、
 #     test 误判不可达；no_proxy 的 CIDR 写法大多数 curl 不认，只能显式绕开
+#   - host 实例加 REGISTRY_STORAGE_DELETE_ENABLED=true：不开的话 DELETE
+#     manifest 返回 405，GUI 私服面板的"删 tag"不可用（registry 默认禁删）
 # 用途: 解决"每台机器重复从公网拉同一批镜像"—— 一台机器拉一次，全内网共享
 #
 #   ./setup-registry.sh host [端口]        # registry 托管实例（存镜像，可 push）
@@ -137,8 +139,9 @@ deploy_host() {
   ensure_no_container "registry"
   ensure_image
   mkdir -p "$REGISTRY_DATA_DIR"
-  info_run "docker run -d --restart=always -p ${port}:5000 -v ${REGISTRY_DATA_DIR}:/var/lib/registry --name registry $REGISTRY_IMAGE"
+  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_STORAGE_DELETE_ENABLED=true -v ${REGISTRY_DATA_DIR}:/var/lib/registry --name registry $REGISTRY_IMAGE"
   if ! docker run -d --restart=always -p "${port}:5000" \
+      -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
       -v "$REGISTRY_DATA_DIR:/var/lib/registry" \
       --name registry "$REGISTRY_IMAGE"; then
     err "registry 容器启动失败，看 docker logs registry"; exit 1

@@ -21,6 +21,7 @@ pub enum OpsSub {
     Adhoc,
     K8s,
     Docker,
+    Registry,
     Maint,
     Files,
     Patrol,
@@ -105,6 +106,39 @@ pub struct DockerData {
     pub images: Vec<ImgRow>,
 }
 
+// ---------- 私服数据 ----------
+#[derive(Clone, Debug)]
+pub struct RegCtr {
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub ports: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegDu {
+    pub dir: String,
+    pub size: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegRepo {
+    pub name: String,
+    /// 空格分隔的 tag 列表
+    pub tags: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RegistryData {
+    pub containers: Vec<RegCtr>,
+    pub dus: Vec<RegDu>,
+    pub repos: Vec<RegRepo>,
+    /// host 实例 :5000 无响应时的提示
+    pub down: Option<String>,
+    /// cache 实例 :5001 是否在跑
+    pub cache_up: bool,
+}
+
 // ---------- 状态 ----------
 #[derive(Default)]
 pub struct OpsState {
@@ -136,6 +170,10 @@ pub struct OpsState {
     pub docker_sel: String,
     pub docker_data: BTreeMap<String, DockerData>,
     pub docker_loading: BTreeSet<String>,
+    pub registry_sel: String,
+    pub registry_data: BTreeMap<String, RegistryData>,
+    /// "mid:status" / "mid:del:<repo>:<tag>"
+    pub registry_loading: BTreeSet<String>,
     pub files_push_local: String,
     pub files_push_remote: String,
     pub files_pull_remote: String,
@@ -174,6 +212,25 @@ pub const DOCKER_PS_CMD: &str =
     "echo '---OPS:DOCKER-PS---'; docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}' 2>&1";
 pub const DOCKER_IMAGES_CMD: &str =
     "echo '---OPS:DOCKER-IMAGES---'; docker images --format '{{.Repository}}:{{.Tag}}|{{.Size}}|{{.CreatedSince}}' 2>&1";
+/// 私服面板状态拉取：容器、数据目录占用、仓库→tags、缓存实例。全部自包含
+/// （不依赖上传脚本）；curl 一律 --noproxy '*'（代理机器上 localhost 会被
+/// 代理劫持成 502）。行格式见 parse_registry_status。
+pub const REG_STATUS_CMD: &str = concat!(
+    "echo '---OPS:REG-STATUS---'; ",
+    "docker ps -a --filter name=registry --format '{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}' 2>&1; ",
+    "for d in /data/registry /data/registry-cache; ",
+    "do [ -d \"$d\" ] && echo \"DU|$d|$(du -sh \"$d\" 2>/dev/null | cut -f1)\"; done; ",
+    "cat=$(curl --noproxy '*' -s --max-time 3 http://127.0.0.1:5000/v2/_catalog 2>/dev/null); ",
+    "if printf '%s' \"$cat\" | grep -q repositories; then ",
+    "printf '%s' \"$cat\" | tr ',' '\\n' | tr -d '[]{}\"' | sed -E 's/^repositories://' ",
+    "| grep -v '^[[:space:]]*$' | while read -r r; do ",
+    "t=$(curl --noproxy '*' -s --max-time 3 \"http://127.0.0.1:5000/v2/$r/tags/list\" ",
+    "| tr -d '[]{}\"' | sed -E 's/.*tags://' | tr ',' ' '); ",
+    "echo \"REPO|$r|$t\"; done; ",
+    "else echo 'REGDOWN|:5000 /v2/ 无响应（私服没起？防火墙放行 5000 了？）'; fi; ",
+    "if curl --noproxy '*' -s -o /dev/null --max-time 3 http://127.0.0.1:5001/v2/; ",
+    "then echo 'CACHEUP|5001'; fi"
+);
 pub const CERT_CHECK_CMD: &str =
     "echo '---OPS:CERT---'; kubeadm certs check-expiration 2>&1";
 pub const ETCD_SNAPSHOT_CMD: &str = concat!(
@@ -403,6 +460,53 @@ pub fn parse_docker_images(out: &str) -> Vec<ImgRow> {
         .collect()
 }
 
+/// 解析 REG_STATUS_CMD 的输出。行格式：
+///   容器 `name|image|status|ports`（docker ps 原生格式）
+///   `DU|目录|大小`  `REPO|仓库名|空格分隔 tags`  `REGDOWN|提示`  `CACHEUP|5001`
+pub fn parse_registry_status(out: &str) -> RegistryData {
+    let mut d = RegistryData::default();
+    for l in extract_after(out, "---OPS:REG-STATUS---").lines() {
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("DU|") {
+            let p: Vec<&str> = rest.splitn(2, '|').collect();
+            if p.len() == 2 {
+                d.dus.push(RegDu { dir: p[0].into(), size: p[1].into() });
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("REPO|") {
+            let p: Vec<&str> = rest.splitn(2, '|').collect();
+            if p.len() == 2 {
+                d.repos.push(RegRepo { name: p[0].into(), tags: p[1].trim().into() });
+            }
+            continue;
+        }
+        if let Some(m) = t.strip_prefix("REGDOWN|") {
+            d.down = Some(m.trim().into());
+            continue;
+        }
+        if t.starts_with("CACHEUP|") {
+            d.cache_up = true;
+            continue;
+        }
+        if t.contains('|') {
+            let p: Vec<&str> = t.splitn(4, '|').collect();
+            if p.len() == 4 {
+                d.containers.push(RegCtr {
+                    name: p[0].trim().into(),
+                    image: p[1].trim().into(),
+                    status: p[2].trim().into(),
+                    ports: p[3].trim().into(),
+                });
+            }
+        }
+    }
+    d
+}
+
 // ---------- 作业完成处理（handle_finished 里 ops- 前缀统一入口） ----------
 
 pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: bool) {
@@ -426,6 +530,18 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
             app.ops.docker_loading.remove(&format!("{mid}:images"));
             let d = app.ops.docker_data.entry(mid.to_string()).or_default();
             d.images = parse_docker_images(out);
+        }
+        "ops-reg-status" => {
+            app.ops.registry_loading.remove(&format!("{mid}:status"));
+            let d = parse_registry_status(out);
+            app.ops.registry_data.insert(mid.to_string(), d);
+        }
+        "ops-reg-del" => {
+            // 删完自动重拉一次状态：catalog 立即少一个 tag（磁盘释放要等 GC）
+            if app.ops.registry_loading.remove(&format!("{mid}:del")) {
+                app.ops.registry_loading.insert(format!("{mid}:status"));
+                run_ops_cmd(app, mid, "私服状态", REG_STATUS_CMD, "ops-reg-status", 60);
+            }
         }
         "ops-file" => { /* 结果已写日志 */ }
         _ => {}
@@ -839,6 +955,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             (OpsSub::Charts, "实时图表"),
             (OpsSub::K8s, "K8s 运维"),
             (OpsSub::Docker, "Docker 运维"),
+            (OpsSub::Registry, "私服运维"),
             (OpsSub::Maint, "集群维护"),
             (OpsSub::Files, "文件分发/采集"),
             (OpsSub::Patrol, "定时巡检"),
@@ -859,6 +976,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         OpsSub::Charts => render_charts(app, ui),
         OpsSub::K8s => render_k8s(app, ui),
         OpsSub::Docker => render_docker(app, ui),
+        OpsSub::Registry => render_registry(app, ui),
         OpsSub::Maint => render_maint(app, ui),
         OpsSub::Files => render_files(app, ui),
         OpsSub::Patrol => render_patrol(app, ui),
@@ -1108,8 +1226,20 @@ fn k8s_pull(app: &mut App, mid: &str, what: &str) {
 }
 
 fn k8s_action(app: &mut App, mid: &str, title: &str, cmd: &str, confirm: Option<(String, String)>) {
+    k8s_action_tagged(app, mid, title, cmd, "ops-act", confirm);
+}
+
+/// 同 k8s_action，但指定完成分发 tag（如 registry 删 tag 用 "ops-reg-del" 触发自动刷新）
+fn k8s_action_tagged(
+    app: &mut App,
+    mid: &str,
+    title: &str,
+    cmd: &str,
+    tag: &str,
+    confirm: Option<(String, String)>,
+) {
     match confirm {
-        None => run_ops_cmd(app, mid, title, cmd, "ops-act", 120),
+        None => run_ops_cmd(app, mid, title, cmd, tag, 120),
         Some((dtitle, body)) => {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: dtitle,
@@ -1119,6 +1249,7 @@ fn k8s_action(app: &mut App, mid: &str, title: &str, cmd: &str, confirm: Option<
                     machine_id: mid.to_string(),
                     title: title.to_string(),
                     command: cmd.to_string(),
+                    tag: tag.to_string(),
                 },
             });
         }
@@ -1993,6 +2124,184 @@ fn bar_chart(ui: &mut egui::Ui, title: &str, data: &[f32], y_max: f32, color: eg
     }
 }
 
+// ---- 私服运维 ----
+
+fn render_registry(app: &mut App, ui: &mut egui::Ui) {
+    if app.ops.registry_sel.is_empty() {
+        app.ops.registry_sel = app.selected.clone().unwrap_or_default();
+    }
+    // 提到布局闭包外：下拉切换后本帧按钮/表格即用新选中的机器
+    let mid = app.ops.registry_sel.clone();
+    ui.horizontal(|ui| {
+        ui.heading("私服运维");
+        ui.label("机器：");
+        machine_combo(ui, "registry_panel_machine", &app.state.machines, &mut app.ops.registry_sel);
+        let loading = app.ops.registry_loading.contains(&format!("{mid}:status"));
+        if ui.add_enabled(!loading, if loading { egui::Button::new("拉取中…") } else { egui::Button::new("刷新状态") }).clicked() {
+            app.ops.registry_loading.insert(format!("{mid}:status"));
+            run_ops_cmd(app, &mid, "私服状态", REG_STATUS_CMD, "ops-reg-status", 60);
+        }
+        if ui
+            .small_button("连通性测试")
+            .on_hover_text("curl --noproxy 直连 :5000 与 :5001 的 /v2/，打印 HTTP 响应码")
+            .clicked()
+        {
+            run_ops_cmd(
+                app, &mid, "私服连通性测试",
+                concat!(
+                    "echo '---OPS:REG-TEST---'; ",
+                    "curl --noproxy '*' -s -o /dev/null -w ':5000 /v2/ => HTTP %{http_code}\\n' --max-time 3 http://127.0.0.1:5000/v2/; ",
+                    "curl --noproxy '*' -s -o /dev/null -w ':5001 /v2/ => HTTP %{http_code}\\n' --max-time 3 http://127.0.0.1:5001/v2/ || true"
+                ),
+                "ops-act", 30,
+            );
+        }
+        if ui
+            .small_button("重启 registry")
+            .on_hover_text("docker restart registry（host 实例；缓存实例去 Docker 运维页重启 registry-cache）")
+            .clicked()
+        {
+            k8s_action(
+                app, &mid, "重启 registry", "docker restart registry 2>&1",
+                Some(("重启 registry".into(), "将 docker restart registry，进行中的 push/pull 会中断。确认？".into())),
+            );
+        }
+        if ui
+            .small_button("GC 回收空间")
+            .on_hover_text("停 registry → garbage-collect 回收无引用 blob → 拉起；先删 tag 才有空间可回收，期间短暂停服")
+            .clicked()
+        {
+            let gc = concat!(
+                "img=$(docker inspect -f '{{.Config.Image}}' registry 2>/dev/null); ",
+                "src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/registry\"}}{{.Source}}{{end}}{{end}}' registry 2>/dev/null); ",
+                "if [ -z \"$img\" ] || [ -z \"$src\" ]; then echo '未找到 registry 容器或数据挂载（本机没部署私服？）'; exit 1; fi; ",
+                "echo \"GC：容器=$img 数据=$src（停服 → 回收 → 拉起）\"; ",
+                "docker stop registry >/dev/null; ",
+                "docker run --rm -v \"$src\":/var/lib/registry \"$img\" registry garbage-collect /etc/distribution/config.yml 2>&1; ",
+                "rc=$?; docker start registry >/dev/null; ",
+                "echo \"GC 退出码=$rc（registry 已拉起）\""
+            );
+            k8s_action(
+                app, &mid, "registry GC 回收", gc,
+                Some((
+                    "registry GC 回收".into(),
+                    "将停止 registry → 运行 garbage-collect 回收无引用 blob → 重新拉起（约十几秒停服）。\n\
+                     注意：只有先删除 tag，GC 才有空间可回收；正在进行的 push/pull 会中断。确认？".into(),
+                )),
+            );
+        }
+        ui.label(egui::RichText::new("删 tag 需部署时开了 DELETE 开关（setup-registry.sh 默认已开）").weak().small());
+    });
+    ui.separator();
+
+    let Some(data) = app.ops.registry_data.get(&mid).cloned() else {
+        ui.label(egui::RichText::new("点「刷新状态」拉取私服运行情况（容器 / 数据目录占用 / 仓库目录）").weak());
+        return;
+    };
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+
+        if !data.containers.is_empty() {
+            ui.label(egui::RichText::new("实例").strong());
+            egui::Grid::new(("reg_ctrs", mid.as_str())).num_columns(5).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in ["容器", "镜像", "状态", "端口", ""] {
+                    ui.label(egui::RichText::new(h).weak());
+                }
+                ui.end_row();
+                for c in &data.containers {
+                    let up = c.status.starts_with("Up");
+                    ui.label(c.name.as_str());
+                    ui.label(egui::RichText::new(c.image.as_str()).weak().small());
+                    ui.label(
+                        egui::RichText::new(c.status.as_str()).color(if up {
+                            egui::Color32::from_rgb(70, 180, 100)
+                        } else {
+                            egui::Color32::GRAY
+                        }),
+                    );
+                    ui.label(egui::RichText::new(c.ports.as_str()).small());
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+        }
+        if !data.dus.is_empty() {
+            for d in &data.dus {
+                ui.label(format!("数据目录 {}：{}", d.dir, d.size));
+            }
+            ui.separator();
+        }
+        if let Some(m) = &data.down {
+            ui.label(
+                egui::RichText::new(format!("⚠ host 实例{m}")).color(egui::Color32::from_rgb(220, 90, 90)),
+            );
+        } else if data.cache_up {
+            ui.label(
+                egui::RichText::new("缓存实例 :5001 在跑（客户端 daemon.json 的 --mirror 可指它）")
+                    .color(egui::Color32::from_rgb(70, 180, 100))
+                    .small(),
+            );
+        }
+
+        ui.label(
+            egui::RichText::new(format!(
+                "仓库目录（{} 个仓库；点 tag 可删除——只摘引用，磁盘要等「GC 回收空间」才释放）",
+                data.repos.len()
+            ))
+            .strong(),
+        );
+        egui::Grid::new(("reg_repos", mid.as_str())).num_columns(3).spacing([10.0, 3.0]).show(ui, |ui| {
+            for h in ["仓库", "tags", ""] {
+                ui.label(egui::RichText::new(h).weak());
+            }
+            ui.end_row();
+            for r in &data.repos {
+                ui.label(r.name.as_str());
+                ui.horizontal(|ui| {
+                    let tags = r.tags.trim();
+                    if tags.is_empty() || tags == "null" {
+                        ui.label(egui::RichText::new("(无 tag)").weak().small());
+                    } else {
+                        for tag in tags.split_whitespace() {
+                            let del_key = format!("{mid}:del:{}:{tag}", r.name);
+                            let busy = app.ops.registry_loading.contains(&del_key);
+                            let label = if busy { format!("{tag} …") } else { format!("{tag} ×") };
+                            if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(label).small()))
+                                .on_hover_text(format!("删除 {}/{}（摘除引用；磁盘等 GC 释放）", r.name, tag))
+                                .clicked()
+                            {
+                                let cmd = format!(
+                                    concat!(
+                                        "d=$(curl --noproxy '*' -sI -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' ",
+                                        "\"http://127.0.0.1:5000/v2/{repo}/manifests/{tag}\" ",
+                                        "| grep -i '^docker-content-digest' | tr -d '\\r' | awk '{{print $2}}'); ",
+                                        "if [ -n \"$d\" ]; then ",
+                                        "curl --noproxy '*' -s -o /dev/null -w 'HTTP %{{http_code}}\\n' -X DELETE ",
+                                        "\"http://127.0.0.1:5000/v2/{repo}/manifests/$d\"; echo \"digest=$d\"; ",
+                                        "else echo '未取到 digest（tag 不存在或仓库不可达？）'; fi"
+                                    ),
+                                    repo = r.name,
+                                    tag = tag,
+                                );
+                                app.ops.registry_loading.insert(del_key);
+                                k8s_action_tagged(
+                                    app, &mid, &format!("删除 {}/{}", r.name, tag), &cmd, "ops-reg-del",
+                                    Some((
+                                        format!("删除 tag {}/{}", r.name, tag),
+                                        format!("将 DELETE {}/{} 的 manifest（摘除引用，客户端立即拉不到它）。\n\
+                                         磁盘空间要等「GC 回收空间」才释放；镜像本体还在数据目录里，重新 push 即恢复。确认？", r.name, tag),
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    });
+}
+
 // ---- 文件分发/采集 ----
 
 fn render_files(app: &mut App, ui: &mut egui::Ui) {
@@ -2216,6 +2525,35 @@ fn render_patrol(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // REG_STATUS_CMD 的行格式：容器原生管道行 + DU/REPO/REGDOWN/CACHEUP 标记行
+    #[test]
+    fn parse_registry_status_basic() {
+        let out = "junk\n---OPS:REG-STATUS---\nregistry|registry:3.1.4|Up 10 minutes|0.0.0.0:5000->5000/tcp\n\
+                   registry-cache|registry:3.1.4|Up 10 minutes|0.0.0.0:5001->5000/tcp\n\
+                   DU|/data/registry|1.2G\nDU|/data/registry-cache|300M\n\
+                   REPO|redis|7-alpine 6-alpine\nREPO|nginx|1.25\nREPO|empty|\nCACHEUP|5001\n\n";
+        let d = parse_registry_status(out);
+        assert_eq!(d.containers.len(), 2);
+        assert_eq!(d.containers[0].name, "registry");
+        assert_eq!(d.containers[0].image, "registry:3.1.4");
+        assert_eq!(d.dus.len(), 2);
+        assert_eq!(d.dus[1].size, "300M");
+        assert_eq!(d.repos.len(), 3);
+        assert_eq!(d.repos[0].tags, "7-alpine 6-alpine");
+        assert_eq!(d.repos[2].tags, "", "空 tags 保留为空串（UI 显示 无 tag）");
+        assert!(d.down.is_none());
+        assert!(d.cache_up);
+    }
+
+    #[test]
+    fn parse_registry_status_down() {
+        let out = "---OPS:REG-STATUS---\nREGDOWN|:5000 /v2/ 无响应（私服没起？防火墙放行 5000 了？）\n";
+        let d = parse_registry_status(out);
+        assert!(d.containers.is_empty());
+        assert_eq!(d.down.as_deref(), Some(":5000 /v2/ 无响应（私服没起？防火墙放行 5000 了？）"));
+        assert!(!d.cache_up);
+    }
 
     #[test]
     fn parse_docker_ps_basic() {

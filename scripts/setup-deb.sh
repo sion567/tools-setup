@@ -648,6 +648,45 @@ fix_containerd_v3_mirror_conflict() {
     ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
 }
 
+# Docker Hub（docker.io）在中国常被墙/代理拦截：flannel、冒烟测试的 nginx/busybox 都来自
+# docker.io。探测可直连的国内镜像站，把前两个可用地址写入 registry.mirrors."docker.io"。
+# 候选可用 DOCKER_HUB_MIRRORS（空格分隔）覆盖。
+configure_docker_hub_mirror() {
+    local cfg="$1" plugin_key="$2"
+    grep -q 'registry.mirrors."docker.io"' "$cfg" && return 0
+    local m code chosen=()
+    for m in ${DOCKER_HUB_MIRRORS:-https://docker.xuanyuan.me https://docker.1ms.run https://docker.m.daocloud.io https://hub.rat.dev}; do
+        code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 3 --max-time 6 "${m%/}/v2/" 2>/dev/null || true)
+        case "$code" in
+            200|401)
+                chosen+=("$m")
+                echo "[ok] docker.io mirror reachable: $m (HTTP $code)"
+                ;;
+            *)
+                echo "[skip] docker.io mirror unreachable: $m (HTTP ${code:-none})"
+                ;;
+        esac
+        [ "${#chosen[@]}" -ge 2 ] && break
+    done
+    if [ "${#chosen[@]}" -gt 0 ]; then
+        {
+            echo ""
+            echo "[plugins.\"$plugin_key\".registry.mirrors.\"docker.io\"]"
+            printf '  endpoint = ['
+            local first=1
+            for m in "${chosen[@]}"; do
+                [ "$first" -eq 1 ] && first=0 || printf ', '
+                printf '"%s"' "${m%/}"
+            done
+            printf ']\n'
+        } >> "$cfg"
+        echo "[ok] docker.io mirror -> ${chosen[*]}"
+    else
+        echo "[warn] no docker.io mirror reachable (flannel/nginx/busybox may fail to pull)" >&2
+    fi
+}
+
 # 校验 CRI v1 runtime API 确实可用：kubeadm preflight 会通过 runtime.v1.RuntimeService
 # 连接 containerd，版本过旧（<1.6 只有 v1alpha2）、插件被禁用或加载失败都会报
 # "unknown service runtime.v1.RuntimeService"。优先用 crictl 直接打 CRI（与 kubeadm 同路径），
@@ -740,6 +779,7 @@ do_runtime() {
 [plugins."$plugin_key".registry.mirrors."registry.k8s.io"]
   endpoint = ["https://registry.aliyuncs.com/google_containers"]
 EOF
+    configure_docker_hub_mirror /etc/containerd/config.toml "$plugin_key"
 
     # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
     # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。

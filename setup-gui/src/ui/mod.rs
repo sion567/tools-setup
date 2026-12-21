@@ -1177,8 +1177,8 @@ fn run_confirm(app: &mut App, action: ConfirmAction) {
             app.end_batch();
             app.toast(format!("已先打快照 {tag}，成功后自动销毁 {vm}"));
         }
-        ConfirmAction::RunRawCmd { machine_id, title, command } => {
-            crate::ui::ops::run_ops_cmd(app, &machine_id, &title, &command, "ops-act", 300);
+        ConfirmAction::RunRawCmd { machine_id, title, command, tag } => {
+            crate::ui::ops::run_ops_cmd(app, &machine_id, &title, &command, &tag, 300);
         }
     }
 }

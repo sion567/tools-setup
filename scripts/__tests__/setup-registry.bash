@@ -87,6 +87,7 @@ t_deploy_host_ok() {
     local log; log="$(cat "$DOCKER_LOG")"
     assert_contains "run -d --restart=always -p 6000:5000" "$log" "端口映射"
     assert_contains "$REGISTRY_DATA_DIR:/var/lib/registry" "$log" "数据目录挂载"
+    assert_contains "-e REGISTRY_STORAGE_DELETE_ENABLED=true" "$log" "DELETE 开关（删 tag 必需）"
     assert_contains "--name registry registry:3.1.4" "$log" "默认镜像版本"
     assert_contains "setup-registry-client.sh" "$OUT" "客户端接入提示"
     # 探活 curl 必须显式绕开代理：机器配了 http_proxy 时 localhost 也可能被劫持成 502

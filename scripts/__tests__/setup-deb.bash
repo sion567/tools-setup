@@ -269,4 +269,41 @@ EOF
     assert_eq "$before" "$(cat "$cfg")" "legacy config unchanged"
 }
 
+t_configure_docker_hub_mirror_picks_reachable() {
+    local cfg="$TMP_DIR/docker-mirror.toml"
+    : > "$cfg"
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *xuanyuan.me*) printf 000 ;;
+    *1ms.run*) printf 401 ;;
+    *daocloud.io*) printf 200 ;;
+    *) printf 000 ;;
+esac
+EOF
+    DOCKER_HUB_MIRRORS="https://docker.xuanyuan.me https://docker.1ms.run https://docker.m.daocloud.io" \
+        run_fn configure_docker_hub_mirror "$cfg" 'io.containerd.cri.v1.images'
+    assert_eq 0 "$RC" "docker hub mirror rc 0"
+    local body
+    body=$(cat "$cfg")
+    assert_contains '[plugins."io.containerd.cri.v1.images".registry.mirrors."docker.io"]' "$body" "writes docker.io mirror section"
+    assert_contains '"https://docker.1ms.run"' "$body" "includes reachable 401 mirror"
+    assert_contains '"https://docker.m.daocloud.io"' "$body" "includes reachable 200 mirror"
+    assert_eq 0 "$(grep -c 'xuanyuan.me' "$cfg" || true)" "skips unreachable mirror"
+}
+
+t_configure_docker_hub_mirror_none_reachable() {
+    local cfg="$TMP_DIR/docker-mirror-none.toml"
+    : > "$cfg"
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+printf 000
+EOF
+    DOCKER_HUB_MIRRORS="https://docker.xuanyuan.me https://docker.1ms.run" \
+        run_fn configure_docker_hub_mirror "$cfg" 'io.containerd.grpc.v1.cri'
+    assert_eq 0 "$RC" "no reachable mirror -> rc 0"
+    assert_contains "no docker.io mirror reachable" "$ERR" "warns about unavailable mirrors"
+    assert_eq "" "$(cat "$cfg")" "no mirror section written"
+}
+
 finish

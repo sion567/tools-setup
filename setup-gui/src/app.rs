@@ -270,8 +270,8 @@ impl MachineEdit {
 }
 
 pub(crate) enum ConfirmAction {
-    /// 运维台任意命令（带确认的写操作）
-    RunRawCmd { machine_id: String, title: String, command: String },
+    /// 运维台任意命令（带确认的写操作）；tag 用于完成后的分发（默认 "ops-act"）
+    RunRawCmd { machine_id: String, title: String, command: String, tag: String },
     DeleteMachine(String),
     /// 清理 netplan 残留后继续执行 pending_step
     CleanThenRun,
