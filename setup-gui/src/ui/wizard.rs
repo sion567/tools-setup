@@ -13,22 +13,10 @@ pub struct WizardState {
     pub expanded: BTreeSet<(String, String)>,
     /// 用户手动点过标题的步骤：本次会话内不再按状态自动改它的展开状态
     pub manual_toggled: BTreeSet<(String, String)>,
-    /// 可搜索下拉的过滤词，键 = (machine_id, step_id, param key)
-    pub combo_filters: BTreeMap<(String, String, String), String>,
+    /// 可搜索下拉的过滤状态（词 + 弹层开合），键 = (machine_id, step_id, param key)。
+    /// 过滤词只在弹层开着时有意义，开合检测与清理由 searchable_combo 负责
+    pub combo_filters: BTreeMap<(String, String, String), crate::ui::searchable_combo::SearchFilter>,
     pub preview: Option<(String, String)>,
-    /// None = 自动选第一个未完成组；手动点选后记住，组不再可见时回退自动
-    pub group_sel: Option<String>,
-}
-
-/// chip 条单行最多显示几组；`<` `>` 切换当前组时窗口跟随移动。
-const CHIP_WINDOW: usize = 5;
-
-/// 单行滑动窗口的起点：保证选中组始终在窗口内，且尽量少滚动。
-fn chip_window_start(sel_idx: usize, len: usize, window: usize) -> usize {
-    if len <= window {
-        return 0;
-    }
-    sel_idx.saturating_sub(window - 1).min(len - window)
 }
 
 /// 向导可见性谓词，三处共用（分组导航 / 全局连跑 / 批量页并行与结果矩阵）：
@@ -47,7 +35,7 @@ pub(crate) fn wizard_step_visible(s: &StepDef, m: &Machine) -> bool {
     s.applies_to(m.distro.as_ref(), m.role)
 }
 
-/// 单步状态归约：卡片徽标与 chip 聚合共用同一判定，避免两处漂移。
+/// 单步状态归约：卡片徽标与分组聚合共用同一判定，避免两处漂移。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BadgeKind {
     Done,
@@ -123,7 +111,7 @@ fn group_progress(m: &Machine, step_ids: &[String]) -> GroupProgress {
     p
 }
 
-/// chip 徽标优先级：运行中 > 有失败 > 全完成 > 探测满足 > 未开始。
+/// 分组徽标优先级：运行中 > 有失败 > 全完成 > 探测满足 > 未开始。
 fn group_badge(p: GroupProgress) -> (String, egui::Color32) {
     if p.total == 0 {
         return ("—".into(), egui::Color32::GRAY);
@@ -143,14 +131,32 @@ fn group_badge(p: GroupProgress) -> (String, egui::Color32) {
     ("未开始".into(), egui::Color32::GRAY)
 }
 
-/// 校验手动分组选择：组在当前机器可见集合里就保留，否则回退自动。
-/// 切机器、改角色、探测后家族过滤变化都会自然触发这里的回退。
-fn validated_group_sel(
-    group_sel: Option<&str>,
-    grouped: &[(String, Vec<String>)],
-) -> Option<String> {
-    let gid = group_sel?;
-    grouped.iter().any(|(g, _)| g.as_str() == gid).then(|| gid.to_string())
+/// 分组大框（fieldset）：装机向导 / KVM 管理 / K8s 管理共用的视觉样式。
+/// 调用方在闭包里自行摆放标题行、说明与内容（标题行 → 可选 separator → 内容）。
+pub(crate) fn fieldset(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let fill = ui.visuals().faint_bg_color;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(10))
+        .outer_margin(egui::Margin::symmetric(0, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+/// 分组头进度摘要：供 KVM / K8s 管理页的字段集复用
+/// 返回 (完成数, 总数, 徽标文本, 徽标颜色)，口径与装机向导分组一致
+pub(crate) fn group_summary(
+    m: &Machine,
+    step_ids: &[String],
+) -> (usize, usize, String, egui::Color32) {
+    let p = group_progress(m, step_ids);
+    let (badge, color) = group_badge(p);
+    (p.done, p.total, badge, color)
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
@@ -250,9 +256,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.separator();
 
-    // ---- 分组导航 + 单组视图 ----
+    // ---- 分组 fieldset：一页纵向展示全部可见组，每组一个带边框的大框 ----
     let registry = app.registry.clone();
-    // 过滤规则统一在 wizard_step_visible 执行；隐藏步骤（bk-*/非基础 kvm-*/集群级 K8s）不进 chip
+    // 过滤规则统一在 wizard_step_visible 执行；隐藏步骤（bk-*/非基础 kvm-*/集群级 K8s）不显示
     let grouped: Vec<(String, Vec<String>)> = grouped_step_ids(&registry, &app.step_groups, |s| {
         wizard_step_visible(s, &m)
     })
@@ -260,94 +266,23 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     .filter(|(_, ids)| !ids.is_empty())
     .collect();
 
-    // 校验手动选择：切机器/改角色/探测后组不可见则回退自动
-    if app.wizard.group_sel.is_some() {
-        app.wizard.group_sel =
-            validated_group_sel(app.wizard.group_sel.as_deref(), &grouped);
-    }
-
-    // 手动选择优先；自动 = 第一个未完成组；全完成则退回第一组
-    let selected_group: Option<String> = match app.wizard.group_sel.clone() {
-        Some(gid) => Some(gid),
-        None => grouped
-            .iter()
-            .find(|(_, ids)| {
-                let p = group_progress(&m, ids);
-                p.done < p.total
-            })
-            .or_else(|| grouped.first())
-            .map(|(g, _)| g.clone()),
-    };
-
-    // chip 条：单行滑动窗口 + 两端 < > 切换当前组（窗口跟随选中组移动，永不换行）
-    let sel_idx = grouped
-        .iter()
-        .position(|(g, _)| selected_group.as_deref() == Some(g.as_str()))
-        .unwrap_or(0);
-    let start = chip_window_start(sel_idx, grouped.len(), CHIP_WINDOW);
-    let end = (start + CHIP_WINDOW).min(grouped.len());
-    let prev_gid = sel_idx.checked_sub(1).and_then(|i| grouped.get(i)).map(|(g, _)| g.clone());
-    let next_gid = grouped.get(sel_idx + 1).map(|(g, _)| g.clone());
-
-    ui.horizontal(|ui| {
-        // < > 直接切换当前组；到边界时禁用
-        let prev_enabled = ui.add_enabled(prev_gid.is_some(), egui::Button::new("<"));
-        if prev_enabled.clicked() {
-            if let Some(gid) = &prev_gid {
-                app.wizard.group_sel = Some(gid.clone());
-            }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if grouped.is_empty() {
+            ui.label("没有适合本机的步骤");
+            return;
         }
-        for (gid, ids) in &grouped[start..end] {
+        let failed_color = egui::Color32::from_rgb(220, 80, 80);
+        let running_color = egui::Color32::from_rgb(90, 170, 250);
+
+        for (gid, ids) in &grouped {
             let p = group_progress(&m, ids);
-            let (badge, color) = group_badge(p);
-            let title = app
+            let (title, hint) = app
                 .step_groups
                 .iter()
                 .find(|g| g.id.as_str() == gid.as_str())
-                .map(|g| g.title.clone())
-                .unwrap_or_else(|| gid.clone());
-            let selected = selected_group.as_deref() == Some(gid.as_str());
-            let text = egui::RichText::new(format!("{title} {}/{} {badge}", p.done, p.total)).color(color);
-            let resp = ui.selectable_label(selected, text);
-            if resp.clicked() {
-                app.wizard.group_sel = Some(gid.clone());
-            }
-            resp.on_hover_text(format!(
-                "{}/{} 完成 · {} 失败 · {} 运行中 · {} 探测满足 · {} 未执行/跳过/取消（点击只看本组）",
-                p.done, p.total, p.failed, p.running, p.probe,
-                p.total.saturating_sub(p.done + p.failed + p.running),
-            ));
-        }
-        let next_enabled = ui.add_enabled(next_gid.is_some(), egui::Button::new(">"));
-        if next_enabled.clicked() {
-            if let Some(gid) = &next_gid {
-                app.wizard.group_sel = Some(gid.clone());
-            }
-        }
-        ui.label(format!("{}/{}", sel_idx + 1, grouped.len()))
-            .on_hover_text("当前组 / 总组数；用 < > 切换，或点 chip 直接选中");
-    });
-    ui.separator();
-
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let Some((gid, ids)) = grouped
-            .iter()
-            .find(|(g, _)| selected_group.as_deref() == Some(g.as_str()))
-        else {
-            ui.label("没有适合本机的步骤");
-            return;
-        };
-        let p = group_progress(&m, ids);
-        let (title, hint) = app
-            .step_groups
-            .iter()
-            .find(|g| g.id.as_str() == gid.as_str())
-            .map(|g| (g.title.clone(), g.hint.clone()))
-            .unwrap_or_else(|| (gid.clone(), String::new()));
-
-        ui.horizontal(|ui| {
-            ui.heading(title.as_str());
-            ui.label(format!("{}/{} 完成 · {} 失败", p.done, p.total, p.failed));
+                .map(|g| (g.title.clone(), g.hint.clone()))
+                .unwrap_or_else(|| (gid.clone(), String::new()));
+            let (badge, color) = group_badge(p);
             let enabled_in_group: Vec<String> = ids
                 .iter()
                 .filter(|sid| m.enabled_steps.contains(*sid))
@@ -364,26 +299,60 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 "只连跑本组已勾选步骤（队列按全局 order），与全局连跑同一入口"
             };
-            if ui.button("连跑本组").on_hover_text(hover).clicked() {
-                if enabled_in_group.is_empty() {
-                    app.toast("本组没有勾选任何步骤");
-                } else {
-                    // start_run_queue 按传入顺序排队；ids 已由 grouped_step_ids 按全局 order 排好
-                    app.start_run_queue(&machine_id, enabled_in_group);
-                }
-            }
-        });
-        if !hint.is_empty() {
-            ui.label(egui::RichText::new(hint.as_str()).weak().small());
-        }
-        ui.separator();
 
-        for sid in ids {
-            if let Some(step) = find_step(&registry, sid) {
-                step_card(app, ui, &machine_id, step);
-                ui.add_space(4.0);
-            }
+            fieldset(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(title.as_str()).strong().size(16.0));
+                    ui.label(
+                        egui::RichText::new(format!("{}/{} 完成", p.done, p.total))
+                            .color(color)
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(format!("（{badge}）")).color(color));
+                    if p.failed > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{} 失败", p.failed))
+                                .color(failed_color),
+                        );
+                    }
+                    if p.running > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{} 运行中", p.running))
+                                .color(running_color),
+                        );
+                    }
+                    if p.probe > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{} 探测满足", p.probe))
+                                .color(running_color),
+                        );
+                    }
+                    if ui
+                        .small_button("连跑本组")
+                        .on_hover_text(hover)
+                        .clicked()
+                    {
+                        if enabled_in_group.is_empty() {
+                            app.toast("本组没有勾选任何步骤");
+                        } else {
+                            // start_run_queue 按传入顺序排队；ids 已由 grouped_step_ids 按全局 order 排好
+                            app.start_run_queue(&machine_id, enabled_in_group.clone());
+                        }
+                    }
+                });
+                if !hint.is_empty() {
+                    ui.label(egui::RichText::new(hint.as_str()).weak().small());
+                }
+                ui.separator();
+                for sid in ids {
+                    if let Some(step) = find_step(&registry, sid) {
+                        step_card(app, ui, &machine_id, step);
+                        ui.add_space(4.0);
+                    }
+                }
+            });
         }
+        ui.add_space(4.0);
     });
 }
 
@@ -439,6 +408,20 @@ fn status_badge(
 
 /// 渲染一个步骤卡片（向导 / KVM / K8s 管理 / 备份页共用）
 pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step: &StepDef) {
+    step_card_batched(app, ui, machine_id, step, true, "");
+}
+
+/// 带连跑约束的步骤卡片：batchable=false 时左侧复选框置灰并悬停说明原因
+/// （KVM/K8s 管理页只允许白名单步骤进入「连跑勾选步骤」队列，
+/// 其余步骤仍需在卡片上单步执行；向导/批量页传 true，行为不变）
+pub(crate) fn step_card_batched(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    machine_id: &str,
+    step: &StepDef,
+    batchable: bool,
+    disabled_reason: &str,
+) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
     let enabled = m.enabled_steps.contains(&step.id);
     let state = m.step_states.get(&step.id);
@@ -457,8 +440,18 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
         .num_columns(3)
         .spacing([6.0, 2.0])
         .show(ui, |ui| {
-            if ui.checkbox(&mut enabled2, "").changed() {
-                changed = true;
+            if batchable {
+                if ui
+                    .checkbox(&mut enabled2, "")
+                    .on_hover_text("勾选 = 选入「连跑勾选步骤」队列（不影响单步执行）")
+                    .changed()
+                {
+                    changed = true;
+                }
+            } else {
+                let mut off = false;
+                ui.add_enabled(false, egui::Checkbox::new(&mut off, ""))
+                    .on_hover_text(disabled_reason);
             }
             status_badge(ui, state, running_now, &m, &step.id);
             // 标题行（点击标题展开/收起）
@@ -649,47 +642,91 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                     let dynamic = crate::ui::kvm::param_dynamic_options(
                                         app, machine_id, &step.id, &p.key,
                                     );
-                                    if let Some(mut opts) = dynamic {
-                                        // 已有手输值不在候选里时保留为第一项，避免丢配置
-                                        if !val.trim().is_empty() && !opts.iter().any(|(v, _)| *v == val) {
-                                            opts.insert(0, (val.clone(), format!("{val}（当前值）")));
-                                        }
-                                        let host = app
-                                            .state
-                                            .machine(machine_id)
-                                            .map(|m| m.name.clone())
-                                            .unwrap_or_else(|| machine_id.to_string());
-                                        let hover = format!(
+                                    let host = app
+                                        .state
+                                        .machine(machine_id)
+                                        .map(|m| m.name.clone())
+                                        .unwrap_or_else(|| machine_id.to_string());
+                                    let is_osvar = step.id == "kvm-create" && p.key == "osvar";
+                                    let hover = if is_osvar {
+                                        let saved_at = crate::ui::kvm::os_variants_saved_at(app, machine_id)
+                                            .map(|t| format!("，{t}"))
+                                            .unwrap_or_default();
+                                        format!(
+                                            "候选 {} 项，来自宿主机 {host} 跑「列出可用 os-variant」的结果{saved_at}；\
+                                            输入可实时过滤，选不到的值也允许手输（脚本会回落 generic）",
+                                            dynamic.as_ref().map(|o| o.len()).unwrap_or(0)
+                                        )
+                                    } else {
+                                        format!(
                                             "候选 {} 项，来自宿主机 {} 的探测/检测结果（未检测到候选时此参数是手输文本框）",
-                                            opts.len(), host
-                                        );
-                                        if step.id == "kvm-create" && p.key == "osvar" {
-                                            // os-variant 候选几十条，用可搜索下拉；过滤词跨帧保存
-                                            let filter_key = (
-                                                machine_id.to_string(),
-                                                step.id.clone(),
-                                                p.key.clone(),
-                                            );
-                                            let filter =
-                                                app.wizard.combo_filters.entry(filter_key).or_default();
-                                            crate::ui::searchable_combo::searchable_combo(
-                                                ui,
-                                                (
-                                                    "param_dyn_search",
+                                            dynamic.as_ref().map(|o| o.len()).unwrap_or(0), host
+                                        )
+                                    };
+                                    if is_osvar {
+                                        // 下拉与「刷新候选」并排放进同一个格（Grid 里格子内
+                                        // 多控件必须包 horizontal，否则会串到下一列）
+                                        ui.horizontal(|ui| {
+                                            // os-variant 候选几十条，用可搜索下拉；过滤状态跨帧保存。
+                                            // 当前值不往候选列表里插“xxx（当前值）”——那是陈旧默认值时
+                                            // 它永远占着列表第一行当默认项，喧宾夺主；按钮上已显示当前值，
+                                            // 弹层里改为弱提示，点任一候选即覆盖
+                                            if let Some(opts) = dynamic {
+                                                let filter_key = (
                                                     machine_id.to_string(),
                                                     step.id.clone(),
                                                     p.key.clone(),
-                                                ),
-                                                &opts,
-                                                &mut val,
-                                                filter,
-                                                "输入过滤 os-variant…",
-                                                240.0,
-                                            )
-                                            .on_hover_text(hover);
-                                        } else {
-                                            let shown = opts
-                                                .iter()
+                                                );
+                                                let filter = app
+                                                    .wizard
+                                                    .combo_filters
+                                                    .entry(filter_key)
+                                                    .or_default();
+                                                crate::ui::searchable_combo::searchable_combo(
+                                                    ui,
+                                                    (
+                                                        "param_dyn_search",
+                                                        machine_id.to_string(),
+                                                        step.id.clone(),
+                                                        p.key.clone(),
+                                                    ),
+                                                    &opts,
+                                                    &mut val,
+                                                    filter,
+                                                    "输入过滤 os-variant…",
+                                                    200.0,
+                                                )
+                                                .on_hover_text(&hover);
+                                            } else {
+                                                let fe = egui::TextEdit::singleline(&mut val)
+                                                    .desired_width(200.0)
+                                                    .hint_text("如 ubuntu24.04；跑一次 oslist 后变下拉");
+                                                ui.add(fe).on_hover_text(&hover);
+                                            }
+                                            // 顺手刷新候选：不用再跑回装机向导找「列出可用 os-variant」
+                                            if ui
+                                                .small_button("刷新候选")
+                                                .on_hover_text(
+                                                    "重跑「列出可用 os-variant」刷新候选；\
+                                                    结果保存到本机（state.json），重启后无需重跑",
+                                                )
+                                                .clicked()
+                                            {
+                                                crate::ui::kvm::refresh_oslist(app, machine_id);
+                                            }
+                                        });
+                                    } else if let Some(mut opts) = dynamic {
+                                        // 已有手输值不在候选里时保留为第一项，避免丢配置
+                                        // （普通下拉没有搜索，列表里看不到当前值会以为丢了）
+                                        if !val.trim().is_empty() && !opts.iter().any(|(v, _)| *v == val) {
+                                            opts.insert(0, (val.clone(), format!("{val}（当前值）")));
+                                        }
+                                        egui::ComboBox::from_id_salt((
+                                            "param_dyn", machine_id.to_string(),
+                                            step.id.clone(), p.key.clone(),
+                                        ))
+                                        .selected_text(
+                                            opts.iter()
                                                 .find(|(v, _)| *v == val)
                                                 .map(|(_, l)| l.clone())
                                                 .unwrap_or_else(|| {
@@ -698,20 +735,15 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                                     } else {
                                                         val.clone()
                                                     }
-                                                });
-                                            egui::ComboBox::from_id_salt((
-                                                "param_dyn", machine_id.to_string(),
-                                                step.id.clone(), p.key.clone(),
-                                            ))
-                                            .selected_text(shown)
-                                            .show_ui(ui, |ui| {
-                                                for (v, l) in &opts {
-                                                    ui.selectable_value(&mut val, v.clone(), l);
-                                                }
-                                            })
-                                            .response
-                                            .on_hover_text(hover);
-                                        }
+                                                }),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (v, l) in &opts {
+                                                ui.selectable_value(&mut val, v.clone(), l);
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(hover);
                                     } else {
                                         let mut fe = egui::TextEdit::singleline(&mut val)
                                             .desired_width(240.0);
@@ -1043,30 +1075,5 @@ mod tests {
         // 单机安装步骤仍在向导
         assert!(ids.iter().any(|id| id == "k8s"), "装包仍在向导");
         assert!(ids.iter().any(|id| id == "runtime"), "containerd 仍在向导");
-    }
-
-    #[test]
-    fn chip_window_keeps_selection_visible() {
-        // 组数不超过窗口：始终从 0 开始
-        assert_eq!(chip_window_start(0, 5, 5), 0);
-        assert_eq!(chip_window_start(4, 5, 5), 0);
-        // 7 组 / 窗口 5：起点 0 覆盖索引 0–4，选中第 5 组（索引 4）仍可见、不滚动
-        assert_eq!(chip_window_start(0, 7, 5), 0);
-        assert_eq!(chip_window_start(4, 7, 5), 0);
-        assert_eq!(chip_window_start(5, 7, 5), 1);
-        assert_eq!(chip_window_start(6, 7, 5), 2);
-        // 窗口右端不越界
-        assert_eq!(chip_window_start(6, 7, 5) + 5, 7);
-    }
-
-    #[test]
-    fn group_sel_validation() {
-        let grouped = grouped_step_ids(&builtin::builtin_steps(), &builtin::step_groups(), |_| true);
-        // 组仍可见：保留（切机器后组仍存在也走这条）
-        assert_eq!(validated_group_sel(Some("k8s"), &grouped).as_deref(), Some("k8s"));
-        // 组不可见（切机器/角色变化/步骤被过滤）：回退自动
-        assert_eq!(validated_group_sel(Some("no-such"), &grouped), None);
-        // 自动模式
-        assert_eq!(validated_group_sel(None, &grouped), None);
     }
 }

@@ -424,6 +424,18 @@ fn render_machine_child(
             app.log_view_machine = Some(c.id.clone());
             crate::ui::kvm::sync_host_from_selected(app);
         }
+        if ui
+            .small_button("删除")
+            .on_hover_text("从本工具机器列表移除（不影响远程机器本身）")
+            .clicked()
+        {
+            app.confirm = Some(crate::app::ConfirmDialog {
+                title: format!("删除机器 {}", c.name),
+                body: format!("将从列表移除 {}（不影响远程机器本身）。", c.display()),
+                yes_label: "删除".into(),
+                action: crate::app::ConfirmAction::DeleteMachine(c.id.clone()),
+            });
+        }
     });
     if has_grand && app.kvm.tree_expanded.contains(&c.id) {
         for g in &grand {

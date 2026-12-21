@@ -357,7 +357,8 @@ t_cloud_img_unmapped_versions() {
 
 # ---------- os-variant ----------
 
-# oslist 末尾的机器可读块: 人读列表筛出哪些行，块里就是哪些短 ID（表格取 | 之前，旧格式去掉冒号）
+# oslist 末尾的机器可读块: 人读列表筛出哪些行，块里就是哪些短 ID
+# （表格取 | 之前，旧格式去掉冒号，4.x 别名格式按逗号拆开）
 t_emit_osids_block() {
     run_fn emit_osids $'  almalinux9           | AlmaLinux 9 | 9\n  ubuntu24.04          | Ubuntu 24.04 LTS | 24.04\n  sles15               | SUSE Linux Enterprise Server 15 | 15'
     assert_eq "---OSIDS---
@@ -365,6 +366,19 @@ almalinux9
 ubuntu24.04
 sles15
 ---END---" "$OUT" "one short id per line between the markers"
+
+    # virt-install 4.x 没装 osinfo-tools 时的输出: "id, 别名, 别名"（真机 91-log 踩过的坑:
+    # 旧实现只取行首字段，ubuntu 系列全拖着尾逗号被 GUI 挡掉）
+    run_fn emit_osids $'ubuntu-lts-latest, ubuntu-stable-latest, ubuntu26.04, ubunturesolute\nubuntu25.10, ubuntuquesting\nalmalinux10'
+    assert_eq "---OSIDS---
+ubuntu-lts-latest
+ubuntu-stable-latest
+ubuntu26.04
+ubunturesolute
+ubuntu25.10
+ubuntuquesting
+almalinux10
+---END---" "$OUT" "alias lists are split on commas, ids emitted clean"
 
     run_fn emit_osids ""
     assert_eq "---OSIDS---
@@ -412,6 +426,24 @@ EOF
 debian12
 fedora44
 ---END---" "$OUT" "virt-install --osinfo list: one id per line"
+
+    # 4.x 的另一种行格式: "id, 别名"（Ubuntu 宿主机上每行都带别名，见 91-log）
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "--osinfo list")  printf '%s\n' "almalinux10" "ubuntu-lts-latest, ubuntu-stable-latest, ubuntu26.04" "ubuntu25.10, ubuntuquesting" ;;
+  *) exit 2 ;;
+esac
+EOF
+    run_fn do_oslist
+    assert_contains "---OSIDS---
+almalinux10
+ubuntu-lts-latest
+ubuntu-stable-latest
+ubuntu26.04
+ubuntu25.10
+ubuntuquesting
+---END---" "$OUT" "alias lists: every comma-separated id reaches the block"
 
     # virt-install 2.x 的 --os-variant list: "id : Name"
     stub virt-install <<'EOF'
@@ -584,6 +616,131 @@ EOF
     run_fn osvar_known "almalinux9 |"; assert_eq 1 "$RC" "table decoration is not part of the id"
     FAKE_ONLY=""
     FAKE_CMDS=""
+}
+
+# virt-install 4.x 没装 osinfo-tools 时 --osinfo list 每行是 "id, 别名"（91-log 真机）:
+# 旧实现只取行首字段，ubuntu24.04 拖着尾逗号被误判 unknown，白回落 generic
+t_osvar_known_parses_virt_install_comma_aliases() {
+    stub virt-install <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "--osinfo list")
+    printf '%s\n' "ubuntu-lts-latest, ubuntu-stable-latest, ubuntu26.04, ubunturesolute" \
+                  "ubuntu24.04, ubuntunoble" "almalinux10" ;;
+  *) exit 2 ;;
+esac
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="virt-install"
+    run_fn osvar_known ubuntu24.04;      assert_eq 0 "$RC" "id before comma is known"
+    run_fn osvar_known ubuntunoble;      assert_eq 0 "$RC" "alias after comma is known (valid -o value)"
+    run_fn osvar_known ubuntu-lts-latest; assert_eq 0 "$RC" "first token in an alias list is known"
+    run_fn osvar_known "ubuntu24.04,";   assert_eq 1 "$RC" "trailing comma is not part of the id"
+    run_fn osvar_known ubuntu99.04;      assert_eq 1 "$RC" "unlisted variant is still unknown"
+    FAKE_ONLY=""
+    FAKE_CMDS=""
+}
+
+# 大镜像下载期间必须有心跳输出: 全程静默会被 GUI 的"无输出超时"（默认 180s）误杀
+t_wget_quiet_progress_heartbeat() {
+    stub wget <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -O) out=$2; shift 2 ;;
+        *)  shift ;;
+    esac
+done
+printf 'partial' > "$out"
+sleep 0.25
+[ -z "${WGET_FAIL:-}" ] || exit 2
+printf 'complete' > "$out"
+EOF
+    export KVM_DOWNLOAD_HEARTBEAT_SECS=0.05
+    unset WGET_FAIL
+    run_fn wget_quiet_progress https://cloud-images.ubuntu.com/x.img "$TMP_DIR/dl.img"
+    assert_eq 0 "$RC" "successful download exits 0"
+    assert_contains "[info] downloading cloud image..." "$OUT" "start line still printed"
+    assert_contains "[info] still downloading..." "$OUT" "heartbeat line keeps the GUI watchdog alive"
+    assert_contains "[ok] download complete: dl.img" "$OUT" "completion line"
+    assert_eq "complete" "$(cat "$TMP_DIR/dl.img")" "output file holds the downloaded content"
+
+    export WGET_FAIL=1
+    run_fn wget_quiet_progress https://cloud-images.ubuntu.com/x.img "$TMP_DIR/dl-part.img"
+    assert_eq 1 "$RC" "failed download exits 1"
+    assert_contains "download failed" "$ERR" "failure names the URL"
+    assert_eq "absent" "$([ -e "$TMP_DIR/dl-part.img" ] && echo present || echo absent)" \
+        "failed download removes the partial file"
+    unset WGET_FAIL KVM_DOWNLOAD_HEARTBEAT_SECS
+}
+
+# 国内镜像路线探测: 先直连，直连不通且有代理环境变量时再走代理
+# （纯代理内网没有直接出口，旧实现只试直连 → 永远落慢的官方源）
+_route_test() {
+    probe_url_route "$1"
+    local rc=$?
+    echo "rc=$rc route=${URL_FETCH_ROUTE:-}"
+    return 0
+}
+_use_route() {
+    URL_FETCH_ROUTE=$1
+    shift
+    wget_for_url "$1" -q
+}
+t_probe_url_route_direct_then_proxy() {
+    stub wget <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TMP_DIR/wget-calls.log"
+has_noproxy=0
+for a in "$@"; do [ "$a" = "--no-proxy" ] && has_noproxy=1; done
+if [ "$has_noproxy" = 1 ]; then
+    [ -n "${WGET_DIRECT_OK:-}" ] || exit 1
+else
+    [ -n "${WGET_PROXY_OK:-}" ] && [ -n "${http_proxy:-}" ] || exit 1
+fi
+exit 0
+EOF
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    local cn="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
+
+    # 1) 有直连出口: 直连成功，不走代理
+    export WGET_DIRECT_OK=1
+    unset WGET_PROXY_OK
+    run_fn _route_test "$cn"
+    assert_eq "rc=0 route=direct" "$OUT" "direct reachable: direct route wins"
+
+    # 2) 纯代理内网: 直连失败、会话有代理环境变量 → 退到代理路线
+    unset WGET_DIRECT_OK
+    export WGET_PROXY_OK=1 http_proxy=http://192.168.40.198:8888
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _route_test "$cn"
+    assert_eq "rc=0 route=proxy" "$OUT" "direct fail + proxy env: proxy route"
+    assert_eq 2 "$(wc -l < "$TMP_DIR/wget-calls.log" | tr -d ' ')" "tries direct first, then proxy"
+    assert_eq 1 "$(sed -n 1p "$TMP_DIR/wget-calls.log" | grep -c -- '--no-proxy')" "first probe is direct"
+    assert_eq 0 "$(sed -n 2p "$TMP_DIR/wget-calls.log" | grep -c -- '--no-proxy')" "second probe goes via proxy"
+
+    # 3) 没有代理环境变量: 只试直连一次，不重复直连
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _route_test "$cn"
+    assert_eq "rc=1 route=" "$OUT" "unreachable without proxy: reports failure"
+    assert_eq 1 "$(wc -l < "$TMP_DIR/wget-calls.log" | tr -d ' ')" "no proxy env: direct probe only"
+
+    # 4) 官方源: 走环境默认，不强制 --no-proxy
+    export WGET_PROXY_OK=1 http_proxy=http://192.168.40.198:8888
+    run_fn _route_test "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+    assert_eq "rc=0 route=env" "$OUT" "official URL: environment default route"
+
+    # 5) 下载器遵守探测出来的路线
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _use_route proxy "$cn"
+    assert_eq 0 "$(grep -c -- '--no-proxy' "$TMP_DIR/wget-calls.log")" "proxy route drops --no-proxy"
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _use_route direct "$cn"
+    assert_eq 1 "$(grep -c -- '--no-proxy' "$TMP_DIR/wget-calls.log")" "direct route forces --no-proxy"
+
+    unset WGET_DIRECT_OK WGET_PROXY_OK http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 }
 
 # ---------- 桥接 ----------
@@ -786,6 +943,42 @@ t_cloud_img_versionless_variant_refuses() {
 t_ip_helpers_roundtrip() {
     run_fn int2ip "$(ip2int 10.1.2.3)"
     assert_eq "10.1.2.3" "$OUT" "ip2int/int2ip roundtrip"
+}
+
+# 换源后仍复用已下载的缓存: Ubuntu 国内源与官方源文件名不同
+# （noble-server-cloudimg-amd64.img vs ubuntu-24.04-server-cloudimg-amd64.img），
+# 缓存按 URL basename 命名，旧实现只认当前 URL 名字 → 换源后必然重下 580MB
+t_cached_cloud_image_for_finds_cache_across_mirror_and_official() {
+    export FAKE_ARCH=x86_64
+    rm -rf "$VM_DIR"; mkdir -p "$VM_DIR"
+    run_fn cached_cloud_image_for ubuntu24.04
+    assert_eq "" "$OUT" "empty cache dir: no cache"
+
+    printf 'img' > "$VM_DIR/.cache-ubuntu-24.04-server-cloudimg-amd64.img"
+    run_fn cached_cloud_image_for ubuntu24.04
+    assert_eq "$VM_DIR/.cache-ubuntu-24.04-server-cloudimg-amd64.img" "$OUT" \
+        "official-URL cache is found even when the CN mirror is the default source"
+
+    rm -f "$VM_DIR/.cache-ubuntu-24.04-server-cloudimg-amd64.img"
+    printf 'img' > "$VM_DIR/.cache-noble-server-cloudimg-amd64.img"
+    run_fn cached_cloud_image_for ubuntu24.04
+    assert_eq "$VM_DIR/.cache-noble-server-cloudimg-amd64.img" "$OUT" \
+        "mirror-URL cache is found"
+
+    # 别的版本/架构不能顶包
+    rm -f "$VM_DIR/.cache-noble-server-cloudimg-amd64.img"
+    printf 'img' > "$VM_DIR/.cache-jammy-server-cloudimg-amd64.img"
+    printf 'img' > "$VM_DIR/.cache-noble-server-cloudimg-arm64.img"
+    run_fn cached_cloud_image_for ubuntu24.04
+    assert_eq "" "$OUT" "cache for another Ubuntu release or arch is not reused"
+
+    # 0 字节的残留不算命中（下载到一半/失败）
+    : > "$VM_DIR/.cache-ubuntu-24.04-server-cloudimg-amd64.img"
+    run_fn cached_cloud_image_for ubuntu24.04
+    assert_eq "" "$OUT" "empty cache file is ignored"
+
+    rm -rf "$VM_DIR"; mkdir -p "$VM_DIR"
+    unset FAKE_ARCH
 }
 
 finish

@@ -281,6 +281,8 @@ pub(crate) enum ConfirmAction {
     RunStep { machine_id: String, step_id: String },
     /// 删除 VM 前先打快照（快照失败则不动原 VM）
     SnapshotThenDestroy { machine_id: String, vm: String, tag: String },
+    /// 清理指定宿主机上已不存在的 VM 机器登记（早期删除 VM 遗留）
+    CleanupStaleVmMachines(String),
 }
 
 pub(crate) struct ConfirmDialog {
@@ -1502,13 +1504,30 @@ impl App {
                 return;
             }
             let n = vms.len();
+            let stale_names: Vec<String> = {
+                let ids = crate::ui::kvm::stale_vm_machine_ids(&self.state.machines, &mid, &vms);
+                self.state
+                    .machines
+                    .iter()
+                    .filter(|m| ids.iter().any(|id| id == &m.id))
+                    .map(|m| m.name.clone())
+                    .collect()
+            };
             self.kvm.inventory.insert(mid.clone(), vms);
             self.kvm.inventory_at.insert(mid.clone(), crate::util::now_unix_secs());
             let storage = crate::ui::kvm::parse_storage(&out_text);
             if !storage.is_empty() {
                 self.kvm.storage.insert(mid.clone(), storage);
             }
-            self.toast(format!("虚拟机清单已更新（{n} 台）"));
+            self.toast(if stale_names.is_empty() {
+                format!("虚拟机清单已更新（{n} 台）")
+            } else {
+                format!(
+                    "虚拟机清单已更新（{n} 台）；发现 {} 台已不存在的 VM 登记（{}），可在清单上方「清理失效登记」移除",
+                    stale_names.len(),
+                    stale_names.join("、")
+                )
+            });
             self.push_log(&mid, &format!("[ok] 虚拟机清单：{n} 台\n"));
             return;
         }
@@ -1561,7 +1580,25 @@ impl App {
                 "static-ip" => self.apply_host_update(&mid),
                 "join-cp" => self.apply_join_capture(&mid, &out_text),
                 "kvm-create" => self.apply_vm_pass(&mid, &out_text, &results),
-                // os-variant 列表按宿主机解析保存：创建虚拟机的 osvar 参数据此变下拉
+                // VM 删除成功：联动清理机器树里登记过的 Machine（及其 K8s 集群归属）
+                "kvm-destroy" => self.apply_vm_destroyed(&mid),
+                // 集群生命周期状态联动：init 开始新集群 → 旧进度作废；
+                // reset 清空本机数据 → 初始化/加入/升级进度作废（成员表徽章同步）
+                "init" => {
+                    if let Some(m) = self.state.machine_mut(&mid) {
+                        crate::ui::k8s_mgmt::clear_progress_before_init(m);
+                    }
+                    self.mark_dirty();
+                }
+                "reset" => self.apply_reset_result(&mid),
+                builtin::NATIVE_JOIN_WORKER => {
+                    if let Some(m) = self.state.machine_mut(&mid) {
+                        m.step_states.remove("reset");
+                    }
+                    self.mark_dirty();
+                }
+                // os-variant 列表按宿主机解析保存：创建虚拟机的 osvar 参数据此变下拉。
+                // 候选随 state.json 落盘，重启后仍有效，不必每次先重跑 oslist
                 "kvm-oslist" => {
                     let ids = crate::ui::kvm::parse_os_variants(&out_text);
                     if ids.is_empty() {
@@ -1573,9 +1610,10 @@ impl App {
                             .machine(&mid)
                             .map(|m| m.name.clone())
                             .unwrap_or_else(|| mid.clone());
-                        self.kvm.os_variants.insert(mid.clone(), ids);
+                        crate::ui::kvm::save_os_variants(self, &mid, ids);
                         self.toast(format!(
-                            "os-variant 已保存（{n} 个，宿主机 {host}）：创建虚拟机的 os-variant 下拉候选来自这台机器"
+                            "os-variant 已保存（{n} 个，宿主机 {host}，重启后仍有效）：\
+                            创建虚拟机的 os-variant 下拉候选来自这台机器"
                         ));
                     }
                 }
@@ -2137,6 +2175,42 @@ impl App {
             None => {
                 self.toast("机器未加入集群，join 命令无法保存（在「K8s 管理」页把它加进集群）");
             }
+        }
+    }
+
+    /// reset 成功收尾：该机的初始化/加入/升级进度状态作废（成员表徽章回到
+    /// 未执行/已重置）；控制面被 reset 时缓存的 join 命令一并清除（token 已失效）
+    fn apply_reset_result(&mut self, machine_id: &str) {
+        let cp_cluster = crate::ui::k8s_mgmt::apply_reset_progress(&mut self.state, machine_id);
+        if let Some(cid) = cp_cluster
+            && self.state.join_commands.remove(&cid).is_some()
+        {
+            self.toast("控制面已重置：缓存的 join 命令已清除，重新 init 后请重新生成");
+        }
+        self.mark_dirty();
+    }
+
+    /// kvm-destroy 成功收尾：把清单里这台 VM 在宿主机上登记过的 Machine（机器树
+    /// 子节点 + K8s 集群成员）一起移除，KVM/K8s 两页与机器树同步联动
+    fn apply_vm_destroyed(&mut self, host_machine_id: &str) {
+        let vm_name = self
+            .state
+            .machine(host_machine_id)
+            .and_then(|m| m.params.get("kvm-destroy"))
+            .and_then(|p| p.get("name"))
+            .cloned()
+            .unwrap_or_default();
+        let removed =
+            crate::ui::kvm::cleanup_after_vm_destroy(self, host_machine_id, &vm_name);
+        if !removed.is_empty() {
+            self.toast(format!(
+                "VM「{vm_name}」已删除，并同步移除登记机器：{}（K8s 成员已联动）",
+                removed.join("、")
+            ));
+            self.push_log(
+                host_machine_id,
+                &format!("[ok] 已联动移除登记机器：{}\n", removed.join("、")),
+            );
         }
     }
 

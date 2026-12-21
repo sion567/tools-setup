@@ -73,7 +73,7 @@ t_ensure_containerd_installs_from_distro() {
     stub dnf <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = "install" ]; then
-    printf '#!/usr/bin/env bash\nexit 0\n' > "${TMP_DIR}/stubs/containerd"
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v2.1.4 abc"\n' > "${TMP_DIR}/stubs/containerd"
     chmod +x "${TMP_DIR}/stubs/containerd"
 fi
 exit 0
@@ -85,14 +85,48 @@ EOF
     stub_dnf_version
 }
 
+t_containerd_version_ok_boundaries() {
+    local saved_fake_only="$FAKE_ONLY"
+    FAKE_ONLY=""
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v1.5.11 abc"\n' > "$STUB_DIR/containerd"
+    chmod +x "$STUB_DIR/containerd"
+    run_fn containerd_version_ok
+    assert_eq 1 "$RC" "1.5 is too old for CRI v1"
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v1.6.33 abc"\n' > "$STUB_DIR/containerd"
+    run_fn containerd_version_ok
+    assert_eq 1 "$RC" "1.6 is rejected (need >= 1.7)"
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v1.7.29 abc"\n' > "$STUB_DIR/containerd"
+    run_fn containerd_version_ok
+    assert_eq 0 "$RC" "1.7.29 accepted"
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v2.1.4 abc"\n' > "$STUB_DIR/containerd"
+    run_fn containerd_version_ok
+    assert_eq 0 "$RC" "2.1.4 accepted"
+    rm -f "$STUB_DIR/containerd"
+    FAKE_ONLY="$saved_fake_only"
+}
+
 t_ensure_containerd_noop_when_present() {
     FAKE_ONLY=""
-    printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_DIR/containerd"
+    printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v2.1.4 abc"\n' > "$STUB_DIR/containerd"
     chmod +x "$STUB_DIR/containerd"
     run_fn ensure_containerd
     assert_eq 0 "$RC" "already-present containerd -> rc 0"
     assert_eq "" "$OUT" "already-present containerd -> no output"
     rm -f "$STUB_DIR/containerd"
+}
+
+t_fix_containerd_v3_mirror_conflict() {
+    local cfg="$TMP_DIR/config.toml"
+    cat > "$cfg" <<'EOF'
+version = 3
+[plugins]
+  [plugins.'io.containerd.cri.v1.images']
+    [plugins.'io.containerd.cri.v1.images'.registry]
+      config_path = '/etc/containerd/certs.d:/etc/docker/certs.d'
+EOF
+    run_fn fix_containerd_v3_mirror_conflict "$cfg"
+    assert_eq 0 "$RC" "v3 conflict fix rc 0"
+    assert_contains 'config_path = ""' "$(cat "$cfg")" "clears images registry config_path"
 }
 
 # ---------- 节点准备：set_hostname / disable_swap_permanent / node-prep ----------

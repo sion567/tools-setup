@@ -10,7 +10,7 @@
 #   sudo bash setup-deb.sh docker [1|2|3|4|域名] [--test]   # 装 Docker CE
 #        1)阿里 2)清华 3)中科大 4)download.docker.com(官方)
 #   sudo bash setup-deb.sh k8s [-k 1.34]            # 装 kubelet/kubeadm/kubectl
-#   sudo bash setup-deb.sh runtime                  # containerd 配置(必做!)
+#   sudo bash setup-deb.sh runtime                  # containerd 配置(必做! 缺失时自动补装)
 #   sudo bash setup-deb.sh init [-a IP] [-c CIDR] [--hostname NAME] [--disable-swap]
 #   sudo bash setup-deb.sh cni [flannel|calico] [-c CIDR] | join | status | reset [-y] | version | help
 #
@@ -82,17 +82,77 @@ detect_distro() {
     fi
 }
 
+# 取 apt 已配置的代理（优先 Acquire::http::Proxy，其次 https）。
+# 不能用 `awk ... exit` 提前关管道：apt-config dump 输出很大时上游会吃 SIGPIPE，
+# pipefail 下整条管道返回 141，会把脚本直接打挂。
+apt_proxy_url() {
+    { apt-config dump 2>/dev/null || true; } | awk '
+        $1 == "Acquire::http::Proxy" && http == "" {
+            v = $2; gsub(/[";]/, "", v); http = v
+        }
+        $1 == "Acquire::https::Proxy" && https == "" {
+            v = $2; gsub(/[";]/, "", v); https = v
+        }
+        END { print (http != "" ? http : https) }
+    '
+}
+
 # 复用 apt 已配置的代理（95proxy）: curl/wget 只认环境变量，sudo 会丢 export
 use_apt_proxy() {
     local p
-    p=$(apt-config dump 2>/dev/null \
-        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
-    [ -z "$p" ] && p=$(apt-config dump 2>/dev/null \
-        | awk '$1 ~ /^Acquire::https::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    p=$(apt_proxy_url)
     if [ -n "$p" ]; then
         export http_proxy="$p" https_proxy="$p"
         echo "Using apt-configured proxy for downloads: $p"
     fi
+}
+
+# 可能耗时的命令（apt 下载/安装）：后台执行 + 增量回显输出 + 周期性心跳。
+# GUI 看门狗在长时间无输出时会误判卡死并杀任务，静默的 apt 安装必须持续产出日志。
+HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
+run_with_heartbeat() { # $1=标签; 其余=命令
+    local label="$1"; shift
+    local log="/tmp/setup-deb-$$.log" start pid rc=0 lines=0 total now elapsed
+    : > "$log"
+    start=$(date +%s)
+    "$@" >"$log" 2>&1 </dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$HEARTBEAT_INTERVAL"
+        total=$(wc -l < "$log" 2>/dev/null || echo 0)
+        if [ "$total" -gt "$lines" ]; then
+            sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
+            lines=$total
+        fi
+        if kill -0 "$pid" 2>/dev/null; then
+            now=$(date +%s)
+            elapsed=$((now - start))
+            echo "[info] still running: $label (${elapsed}s)"
+        fi
+    done
+    wait "$pid" || rc=$?
+    total=$(wc -l < "$log" 2>/dev/null || echo 0)
+    if [ "$total" -gt "$lines" ]; then
+        sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ] && [ ! -s "$log" ]; then
+        echo "[warn] $label failed (exit=$rc, no output)"
+    fi
+    rm -f "$log"
+    return "$rc"
+}
+
+# apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
+# 等 dpkg 锁最多 120s，网络卡死时按超时重试而不是无限静默挂起。
+apt_install() {
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=120 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+                install -y "$@"
 }
 
 # ---------- mirror: apt 源换国内镜像 ----------
@@ -189,7 +249,52 @@ EOF
     apt-get update
 }
 
+# docker-ce apt 源路径（测试可通过环境变量重定向到临时目录）
+DOCKER_APT_KEYRING="${DOCKER_APT_KEYRING:-/etc/apt/keyrings/docker.asc}"
+DOCKER_APT_SOURCES="${DOCKER_APT_SOURCES:-/etc/apt/sources.list.d/docker.sources}"
+
 # ---------- docker: 安装 Docker CE ----------
+# 写入 docker-ce apt 源（keyring + sources），do_docker 与 ensure_containerd 共用。
+# 幂等：每次都重写同内容；缺发行版代号对应目录时回退 noble/bookworm。
+setup_docker_apt_repo() {
+    local mirror="${1:-${MIRROR:-mirrors.aliyun.com}}"
+    local repo_os="$DIST"
+    use_apt_proxy
+
+    echo "Installing prerequisites (ca-certificates curl gnupg) ..."
+    apt_install ca-certificates curl gnupg
+
+    mkdir -p "$(dirname "$DOCKER_APT_KEYRING")" "$(dirname "$DOCKER_APT_SOURCES")"
+
+    # 代号新旧回退: Ubuntu 回 noble、Debian 回 bookworm（镜像站同步滞后的通行做法）
+    local suite="$CODENAME" fallback="noble"
+    [ "$DIST" = "debian" ] && fallback="bookworm"
+    if command -v wget >/dev/null 2>&1; then
+        if ! wget -q --spider --tries=1 --timeout=8 \
+            "https://${mirror}/docker-ce/linux/${repo_os}/dists/${suite}/Release"; then
+            if [ "$suite" != "$fallback" ]; then
+                echo "WARNING: dists/${suite} not found on ${mirror}; falling back to ${fallback}"
+                suite="$fallback"
+            fi
+        fi
+    fi
+
+    curl --connect-timeout 5 --max-time 60 -fsSL \
+        "https://${mirror}/docker-ce/linux/${repo_os}/gpg" -o "$DOCKER_APT_KEYRING" \
+        || die "download failed: https://${mirror}/docker-ce/linux/${repo_os}/gpg (proxy? check apt proxy config)"
+    chmod a+r "$DOCKER_APT_KEYRING"
+
+    cat > "$DOCKER_APT_SOURCES" <<EOF
+Types: deb
+URIs: https://${mirror}/docker-ce/linux/${repo_os}
+Suites: ${suite}
+Components: stable
+Signed-By: ${DOCKER_APT_KEYRING}
+EOF
+    chmod 644 "$DOCKER_APT_SOURCES"
+    echo "Repo written: ${mirror} (suite: ${suite})"
+}
+
 do_docker() {
     need_root "$@"
     detect_distro
@@ -229,46 +334,12 @@ do_docker() {
         *) MIRROR="$arg" ;;
     esac
 
-    # docker-ce 仓库路径按发行版分支: linux/ubuntu 与 linux/debian
-    local repo_os="$DIST"
-
-    use_apt_proxy
-
-    echo "Installing prerequisites (ca-certificates curl gnupg) ..."
-    apt-get install -y ca-certificates curl gnupg
-
     local backup_dir="/var/backups/docker-config/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$backup_dir" /etc/apt/keyrings
-    [ -f /etc/apt/sources.list.d/docker.sources ] \
-        && cp -a /etc/apt/sources.list.d/docker.sources "$backup_dir/" || true
+    mkdir -p "$backup_dir"
+    [ -f "$DOCKER_APT_SOURCES" ] \
+        && cp -a "$DOCKER_APT_SOURCES" "$backup_dir/" || true
 
-    # 代号新旧回退: Ubuntu 回 noble、Debian 回 bookworm（镜像站同步滞后的通行做法）
-    local suite="$CODENAME" fallback="noble"
-    [ "$DIST" = "debian" ] && fallback="bookworm"
-    if command -v wget >/dev/null 2>&1; then
-        if ! wget -q --spider --tries=1 --timeout=8 \
-            "https://${MIRROR}/docker-ce/linux/${repo_os}/dists/${suite}/Release"; then
-            if [ "$suite" != "$fallback" ]; then
-                echo "WARNING: dists/${suite} not found on ${MIRROR}; falling back to ${fallback}"
-                suite="$fallback"
-            fi
-        fi
-    fi
-
-    local keyring=/etc/apt/keyrings/docker.asc
-    curl --connect-timeout 5 --max-time 60 -fsSL \
-        "https://${MIRROR}/docker-ce/linux/${repo_os}/gpg" -o "$keyring"
-    chmod a+r "$keyring"
-
-    cat > /etc/apt/sources.list.d/docker.sources <<EOF
-Types: deb
-URIs: https://${MIRROR}/docker-ce/linux/${repo_os}
-Suites: ${suite}
-Components: stable
-Signed-By: ${keyring}
-EOF
-    chmod 644 /etc/apt/sources.list.d/docker.sources
-    echo "Repo written: $MIRROR (suite: $suite)"
+    setup_docker_apt_repo "$MIRROR"
 
     apt-get update
     apt-get install -y docker-ce docker-ce-cli containerd.io \
@@ -281,8 +352,7 @@ EOF
 
     # 守护进程代理: docker pull 不走 apt 也不走 shell 环境变量，必须单独配
     local p
-    p=$(apt-config dump 2>/dev/null \
-        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    p=$(apt_proxy_url)
     if [ -n "$p" ]; then
         mkdir -p /etc/systemd/system/docker.service.d
         cat > /etc/systemd/system/docker.service.d/proxy.conf <<EOF
@@ -485,10 +555,153 @@ do_k8s_update() {
     echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
 }
 
+# containerd 版本号（如 1.7.29 / 2.1.4），解析失败输出空
+containerd_version() {
+    command -v containerd >/dev/null 2>&1 || return 0
+    containerd --version 2>/dev/null | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                v = $i
+                sub(/^v/, "", v)
+                if (!found && v ~ /^[0-9]+\.[0-9]+/) { ver = v; found = 1 }
+            }
+        }
+        END { if (found) print ver }
+    '
+}
+
+# kubeadm 需要 CRI v1 runtime API（老发行版仓库里 containerd 1.4/1.5 只有 v1alpha2，
+# 会报 unknown service runtime.v1.RuntimeService）；这里要求 >= 1.7 更稳。
+containerd_version_ok() {
+    local v major minor
+    v=$(containerd_version)
+    [ -n "$v" ] || return 1
+    major=${v%%.*}
+    minor=${v#*.}; minor=${minor%%.*}
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+    (( major > 1 || (major == 1 && minor >= 7) ))
+}
+
+# containerd 缺失或版本过旧时自动补齐：K8s 组按设计不强制依赖 Docker 组，
+# 先试发行版自带的 containerd 包（要求版本达标），缺包/过旧再退到 docker-ce 源的
+# containerd.io（只装 containerd，不装 Docker）。
+ensure_containerd() {
+    if command -v containerd >/dev/null 2>&1; then
+        if containerd_version_ok; then
+            return 0
+        fi
+        echo "containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+    else
+        echo "containerd not found; installing it ..."
+        use_apt_proxy
+        if run_with_heartbeat "containerd (distro repo)" apt_install containerd \
+            && command -v containerd >/dev/null 2>&1 \
+            && containerd_version_ok; then
+            echo "[ok] installed containerd from distro repo ($(containerd_version))"
+            return 0
+        fi
+        if command -v containerd >/dev/null 2>&1; then
+            echo "distro containerd $(containerd_version) is too old for CRI v1 (need >= 1.7)"
+        fi
+        echo "distro containerd unavailable; trying containerd.io from docker-ce repo ..."
+    fi
+
+    # 回退/升级 docker-ce 源：do_runtime 不负责探测发行版，缺 DIST/CODENAME 时这里补一次
+    if [ -z "${DIST:-}" ] || [ -z "${CODENAME:-}" ]; then
+        detect_distro
+    fi
+    setup_docker_apt_repo "${MIRROR:-mirrors.aliyun.com}"
+    run_with_heartbeat "apt-get update" apt-get update \
+        || die "apt-get update failed (proxy? check apt proxy config)"
+    # 老发行版的 containerd/runc 包与 containerd.io 冲突：先移除旧包
+    if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
+        echo "Removing old distro containerd/runc before installing containerd.io ..."
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get remove -y containerd runc \
+            >/dev/null 2>&1 || true
+    fi
+    run_with_heartbeat "containerd.io (docker-ce repo)" apt_install containerd.io \
+        || die "failed to install containerd.io from docker-ce repo (proxy? check apt proxy config)"
+    command -v containerd >/dev/null 2>&1 \
+        || die "containerd still not found after installing containerd.io"
+    containerd_version_ok \
+        || die "containerd $(containerd_version) is still too old for CRI v1 (need >= 1.7)"
+    echo "[ok] installed containerd.io from docker-ce repo ($(containerd_version))"
+}
+
+# containerd 2.x（config version 3）的默认配置在 io.containerd.cri.v1.images.registry
+# 里带 config_path；它与 do_runtime 追加的 registry.mirrors 互斥，会报
+#   invalid cri image config: `mirrors` cannot be set when `config_path` is provided
+# 使 images 插件 error，进而 io.containerd.grpc.v1.cri 也 error（runtime 插件却仍 ok），
+# 表现为 unknown service runtime.v1.RuntimeService。这里把该段 config_path 清空。
+fix_containerd_v3_mirror_conflict() {
+    local cfg="$1"
+    grep -q 'io.containerd.cri.v1.images' "$cfg" || return 0
+    awk '
+        /^[[:space:]]*\[.*io\.containerd\.cri\.v1\.images.*\.registry\][[:space:]]*$/ { in_reg = 1; print; next }
+        in_reg && /^[[:space:]]*\[/ { in_reg = 0 }
+        in_reg && /^[[:space:]]*config_path[[:space:]]*=/ {
+            match($0, /^[[:space:]]*/)
+            print substr($0, RSTART, RLENGTH) "config_path = \"\""
+            next
+        }
+        { print }
+    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+}
+
+# 校验 CRI v1 runtime API 确实可用：kubeadm preflight 会通过 runtime.v1.RuntimeService
+# 连接 containerd，版本过旧（<1.6 只有 v1alpha2）、插件被禁用或加载失败都会报
+# "unknown service runtime.v1.RuntimeService"。优先用 crictl 直接打 CRI（与 kubeadm 同路径），
+# 没装 cri-tools 时退回 ctr 插件表（且只认 runtime 插件，不能拿 images 插件当通过）。
+verify_containerd_cri() {
+    local endpoint="unix:///var/run/containerd/containerd.sock"
+    local i out=""
+    if command -v crictl >/dev/null 2>&1; then
+        local cri_err=""
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            if cri_err=$(crictl --runtime-endpoint "$endpoint" info 2>&1 >/dev/null); then
+                echo "[ok] containerd CRI plugin active ($(containerd_version))"
+                return 0
+            fi
+            sleep 1
+        done
+        echo "[ERROR] CRI v1 API not usable at $endpoint (kubeadm would fail with unknown service runtime.v1.RuntimeService)" >&2
+        printf '%s\n' "$cri_err" | tail -n 5 >&2 || true
+    else
+        command -v ctr >/dev/null 2>&1 || return 0
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            out=$(ctr plugins ls 2>/dev/null || true)
+            if printf '%s\n' "$out" | awk '
+                $1 == "io.containerd.cri.v1" && $2 == "runtime" && $NF == "ok" { ok = 1 }
+                $1 == "io.containerd.grpc.v1" && $2 == "cri" && $NF == "ok" { ok = 1 }
+                END { exit(ok ? 0 : 1) }
+            '; then
+                echo "[ok] containerd CRI plugin active ($(containerd_version))"
+                return 0
+            fi
+            sleep 1
+        done
+        echo "[ERROR] containerd CRI runtime plugin is not active (kubeadm would fail with unknown service runtime.v1.RuntimeService)" >&2
+    fi
+    if command -v ctr >/dev/null 2>&1; then
+        echo "--- ctr plugins ls (cri) ---" >&2
+        ctr plugins ls 2>&1 | grep -i 'cri' >&2 || true
+    fi
+    if [ -f /etc/containerd/config.toml ]; then
+        echo "--- /etc/containerd/config.toml (disabled_plugins/cri) ---" >&2
+        grep -nE 'disabled_plugins|cri' /etc/containerd/config.toml >&2 | head -n 20 || true
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        echo "--- journalctl -u containerd (cri/errors) ---" >&2
+        journalctl -u containerd -n 100 --no-pager 2>/dev/null \
+            | grep -iE 'failed to load plugin|cri|level=(error|fatal)' | tail -n 10 >&2 || true
+    fi
+    return 1
+}
+
 # ---------- runtime: containerd 配置 ----------
 do_runtime() {
     need_root "$@"
-    command -v containerd >/dev/null 2>&1 || die "containerd not found - run: sudo bash $0 docker"
+    ensure_containerd
 
     local backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$backup_dir"
@@ -498,6 +711,9 @@ do_runtime() {
     #   SystemdCgroup=true -> 与 kubelet 的 cgroup 驱动一致(kubeadm 硬要求)
     #   sandbox_image      -> 指向国内仓库，pause 组件免代理直拉
     containerd config default > /etc/containerd/config.toml
+    # 某些发行版/旧模板会显式禁用 CRI 插件（disabled_plugins = ["cri"]），
+    # 会让 kubeadm 报 unknown service runtime.v1.RuntimeService；强制清空禁用列表
+    sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' /etc/containerd/config.toml
     sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
     sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
 
@@ -505,6 +721,7 @@ do_runtime() {
     # 内网代理到不了）——给 registry.k8s.io 配 aliyun 映射，改写后的拉取也落到可达仓库
     plugin_key='io.containerd.grpc.v1.cri'
     grep -q 'io.containerd.cri.v1.images' /etc/containerd/config.toml && plugin_key='io.containerd.cri.v1.images'
+    fix_containerd_v3_mirror_conflict /etc/containerd/config.toml
     grep -q 'registry.mirrors."registry.k8s.io"' /etc/containerd/config.toml || cat >> /etc/containerd/config.toml <<EOF
 
 [plugins."$plugin_key".registry.mirrors."registry.k8s.io"]
@@ -519,8 +736,7 @@ EOF
             | grep '/pause:' | head -n1)
         src=$(echo "$p" | sed 's#^registry.k8s.io#registry.aliyuncs.com/google_containers#')
         if [ -n "$p" ] && [ -n "$src" ]; then
-            pp=$(apt-config dump 2>/dev/null \
-                | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+            pp=$(apt_proxy_url)
             [ -n "$pp" ] && export http_proxy="$pp" https_proxy="$pp"
             ctr -n k8s.io images inspect "$src" >/dev/null 2>&1 || \
                 ctr -n k8s.io images pull "$src" >/dev/null 2>&1 || true
@@ -534,8 +750,7 @@ EOF
     # 否则 kubeadm init 拉控制面镜像会 i/o timeout。
     # deb 的代理源是 apt 配置：先把代理写进 /etc/environment 供 EnvironmentFile 用
     local p
-    p=$(apt-config dump 2>/dev/null \
-        | awk '$1 ~ /^Acquire::http::Proxy$/ {gsub(/[";]/, "", $2); print $2; exit}')
+    p=$(apt_proxy_url)
     if [ -n "$p" ]; then
         mkdir -p /etc/systemd/system/containerd.service.d
         touch /etc/environment
@@ -549,11 +764,14 @@ EOF
         echo "[ok] containerd proxy -> /etc/systemd/system/containerd.service.d/proxy.conf (from /etc/environment)"
     fi
 
+    systemctl daemon-reload || true
+    systemctl enable containerd >/dev/null 2>&1 || true
     systemctl restart containerd
     if systemctl is-active --quiet docker; then
         systemctl restart docker
         echo "(docker restarted to re-attach to containerd)"
     fi
+    verify_containerd_cri || exit 1
     echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
     echo "Next: sudo bash $0 init"
 }
@@ -667,6 +885,7 @@ do_init() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
+    verify_containerd_cri || die "containerd CRI is not ready - run: sudo bash $0 runtime first"
     local advertise="" cidr="10.244.0.0/16" disable_swap=0 hostname=""
     while [ $# -gt 0 ]; do
         case $1 in
@@ -719,7 +938,7 @@ do_init() {
     echo "[ok] control plane initialized. Next:"
     echo "  1) sudo bash $0 cni        (install CNI: flannel | calico)"
     echo "  2) kubectl get nodes       (Ready after CNI is up)"
-    echo "  3) workers: run docker + k8s + runtime on them, then: sudo bash $0 join"
+    echo "  3) workers: run k8s + runtime on them (docker optional), then: sudo bash $0 join"
 }
 
 # ---------- cni: 网络插件（flannel 默认 / calico 生产可选） ----------
@@ -834,7 +1053,7 @@ do_join() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
-    echo "Run this ON EACH WORKER node (workers need: docker + k8s + runtime first):"
+    echo "Run this ON EACH WORKER node (workers need: k8s + runtime first; docker optional):"
     kubeadm token create --print-join-command
 }
 
@@ -888,7 +1107,7 @@ Usage: sudo bash setup-deb.sh <action> [options]
   kernel-update          upgrade the kernel meta packages (REBOOT required)
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
   k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
-  runtime                configure containerd (SystemdCgroup + China pause image)
+  runtime                install containerd if missing + configure it (SystemdCgroup + China pause image)
   node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
   init [-a IP] [-c CIDR] [--hostname N] [--disable-swap]   initialize the control plane
   cni [flannel|calico]   apply CNI (default flannel; calico = NetworkPolicy)
@@ -899,7 +1118,7 @@ Usage: sudo bash setup-deb.sh <action> [options]
 
 Supported: Ubuntu 18.04+ / Debian 11+ (apt family)
 Typical single-node flow:
-  mirror -> docker -> k8s -> runtime -> init -> cni -> status
+  mirror -> k8s -> runtime -> init -> cni -> status   (add docker only if you need Docker)
 EOF
 }
 
@@ -928,4 +1147,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

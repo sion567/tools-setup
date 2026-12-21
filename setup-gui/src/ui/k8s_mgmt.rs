@@ -33,11 +33,100 @@ impl Default for K8sMgmtState {
 
 /// 控制面侧的步骤，按执行顺序：init → cni → join-cp（抓取 join 命令存入集群）
 const CP_INIT_STEPS: [&str; 3] = ["init", "cni", "join-cp"];
+/// 与"这台机器在集群里做到哪一步"绑定的进度步骤：reset 成功或移出集群后全部作废，
+/// 否则成员表的「初始化/加入/升级节点」徽章还亮着旧 ✓，看起来像操作没生效
+const CLUSTER_PROGRESS_STEPS: [&str; 11] = [
+    "init",
+    "cni",
+    "join-cp",
+    builtin::NATIVE_JOIN_WORKER,
+    "kops-upgrade-plan",
+    "kops-upgrade-control",
+    "kops-drain",
+    "kops-uncordon",
+    "kops-upgrade-node",
+    "kops-workload-on",
+    "kops-workload-off",
+];
 /// 控制面侧的升级步骤：先只读 plan，再升控制面；drain/uncordon 是升级伴生动作
 const CP_UPGRADE_STEPS: [&str; 4] =
     ["kops-upgrade-plan", "kops-upgrade-control", "kops-drain", "kops-uncordon"];
 /// worker 侧升级：kubeadm upgrade node（控制面必须先升）
 const WORKER_UPGRADE_STEPS: [&str; 1] = ["kops-upgrade-node"];
+/// worker 侧本机连跑步骤（按顺序）：节点准备 → 加入集群
+const WORKER_PREP_JOIN_STEPS: [&str; 2] = ["k8s-node-prep", builtin::NATIVE_JOIN_WORKER];
+
+/// 当前角色可「连跑勾选步骤」的步骤（按执行顺序）：控制面 init → cni → join-cp，
+/// worker 节点准备 → join。升级/运维/重置等仍按提示单步执行。
+pub(crate) fn k8s_batch_steps_for_role(role: Role) -> &'static [&'static str] {
+    match role {
+        Role::ControlPlane => &CP_INIT_STEPS,
+        Role::Worker => &WORKER_PREP_JOIN_STEPS,
+        Role::Standalone => &[],
+    }
+}
+
+/// 不可连跑的原因（可连跑返回 None），用于置灰复选框的悬停提示
+pub(crate) fn k8s_batch_disabled_reason(step_id: &str, has_join_cmd: bool) -> Option<&'static str> {
+    match step_id {
+        "init" | "cni" | "join-cp" | "k8s-node-prep" => None,
+        builtin::NATIVE_JOIN_WORKER if has_join_cmd => None,
+        builtin::NATIVE_JOIN_WORKER => {
+            Some("所属集群还没有 join 命令：先在控制面执行「生成 worker join 命令」，再连跑节点准备+加入")
+        }
+        "reset" => Some("重置会清空本机集群数据：必须单步执行并确认，不能连跑"),
+        "kops-upgrade-node"
+        | "kops-upgrade-plan"
+        | "kops-upgrade-control"
+        | "kops-drain"
+        | "kops-uncordon" => Some("升级步骤有官方顺序与人工检查点：当前请按提示单步执行"),
+        _ => Some("该步骤暂不参与本机连跑：请单步执行"),
+    }
+}
+
+/// 当前操作目标已勾选且允许连跑的步骤（按固定顺序）
+pub(crate) fn k8s_selected_batch_steps(m: &Machine, has_join_cmd: bool) -> Vec<String> {
+    k8s_batch_steps_for_role(m.role)
+        .iter()
+        .filter(|sid| k8s_batch_disabled_reason(sid, has_join_cmd).is_none())
+        .filter(|sid| m.enabled_steps.contains(**sid))
+        .map(|sid| sid.to_string())
+        .collect()
+}
+
+/// 当前角色的标准连跑链（忽略勾选）：控制面 init→cni→join-cp；worker 节点准备→join
+pub(crate) fn k8s_standard_batch_steps(role: Role) -> Vec<String> {
+    k8s_batch_steps_for_role(role).iter().map(|sid| sid.to_string()).collect()
+}
+
+/// 清掉一台机器的集群生命周期进度（reset 成功 / 移出或转入别的集群后调用）。
+/// 保留 reset 自身的完成状态（成员表据此显示「已重置」），重新 init 时再清掉。
+pub(crate) fn clear_cluster_progress(m: &mut Machine) {
+    for sid in CLUSTER_PROGRESS_STEPS {
+        m.step_states.remove(sid);
+    }
+}
+
+/// init 成功 = 这台控制面开始建新集群：上一轮的 CNI/join/升级/销毁记录都作废
+pub(crate) fn clear_progress_before_init(m: &mut Machine) {
+    clear_cluster_progress(m);
+    m.step_states.remove("reset");
+}
+
+/// reset 成功后的状态联动（纯数据层）：清掉该机的集群进度；若它曾是控制面，
+/// 返回所属集群 id（调用方据此清掉已失效的 join 命令缓存）。
+pub(crate) fn apply_reset_progress(
+    state: &mut crate::model::AppState,
+    machine_id: &str,
+) -> Option<String> {
+    let cp_cluster = state.machine(machine_id).and_then(|m| {
+        (m.role == Role::ControlPlane).then(|| m.cluster_id.clone()).flatten()
+    });
+    if let Some(m) = state.machine_mut(machine_id) {
+        clear_cluster_progress(m);
+    }
+    cp_cluster
+}
 
 /// 集群内成员：控制面在前（流水线从控制面开始），其余按名字排
 fn members_ordered(machines: &[Machine], cluster_id: &str) -> Vec<Machine> {
@@ -100,6 +189,10 @@ fn apply_membership(machines: &mut [Machine], cluster_id: &str, sel: &BTreeSet<S
         let want = sel.contains(&m.id);
         let cur = m.cluster_id.as_deref() == Some(cluster_id);
         if want != cur {
+            // 离开原集群（移出/转入别的集群）：原集群的初始化/加入/升级进度作废
+            if m.cluster_id.is_some() {
+                clear_cluster_progress(m);
+            }
             m.cluster_id = if want { Some(cluster_id.to_string()) } else { None };
             changed += 1;
         }
@@ -138,7 +231,21 @@ fn import_candidates(groups: &[Group], machines: &[Machine]) -> Vec<(String, Str
 /// 步骤状态缩写徽章（成员表用）：取该机该步骤的 step_states
 fn state_badge(ui: &mut egui::Ui, m: &Machine, step_id: &str) {
     let Some(s) = m.step_states.get(step_id) else {
-        ui.label(egui::RichText::new("·").weak());
+        // 该步进度已被 reset 清掉，而 reset 本身成功过 → 明确显示「已重置」，
+        // 否则「初始化/加入」列只是变回 ·，用户会以为 reset 没生效
+        let reset_ok = m
+            .step_states
+            .get("reset")
+            .is_some_and(|r| matches!(r.status, StepStatus::Ok | StepStatus::Changed));
+        if reset_ok {
+            ui.label(
+                egui::RichText::new("已重置")
+                    .color(egui::Color32::from_rgb(230, 150, 60))
+                    .small(),
+            );
+        } else {
+            ui.label(egui::RichText::new("·").weak());
+        }
         return;
     };
     let (text, color) = match s.status {
@@ -171,10 +278,15 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     let candidates = import_candidates(&app.state.groups, &app.state.machines);
 
     if app.state.clusters.is_empty() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(30.0);
+        ui.add_space(10.0);
+        crate::ui::wizard::fieldset(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("K8s 集群").strong().size(15.0));
+            });
+            ui.separator();
             ui.label("还没有 K8s 集群。集群和分组是两回事：分组=项目/资产，集群=一套 K8s（成员从所有机器里勾选，可跨组）。");
-            ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("+ 新建集群").clicked() {
                     create_cluster_and_pick(app);
                 }
@@ -184,6 +296,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     import_from_groups(app, &candidates);
                 }
             });
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
                     "前置：先用装机向导给每台装好 kubelet/kubeadm/kubectl + containerd，\
@@ -214,8 +327,14 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
     } else {
         crate::ui::batch::safe_group_idx(app.k8sm.cluster_sel, app.state.clusters.len())
     };
-    ui.horizontal(|ui| {
-        ui.label("集群：");
+    crate::ui::wizard::fieldset(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("集群").strong().size(15.0));
+        ui.label(egui::RichText::new("选择 / 重命名 / 导入").weak().small());
+    });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("选择：");
         let sel_name = app
             .state
             .clusters
@@ -282,7 +401,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             None => ui.label(egui::RichText::new("join 命令：未生成").weak()),
         };
     });
-    ui.separator();
+    });
 
     let Some(cluster) = app.state.clusters.get(idx).cloned() else { return };
     // step_card 需要 &mut App，registry 先克隆出来（向导/KVM 页同款做法）
@@ -291,17 +410,19 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
     let stored = app.state.join_commands.get(&cluster.id).cloned();
 
     // ---- 成员与状态表 ----
+    crate::ui::wizard::fieldset(ui, |ui| {
     if members.is_empty() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("成员（0）").strong().size(15.0));
             ui.label("集群内还没有成员：点「成员管理」按树勾选（master 角色需为控制面、worker 为 Worker）");
-            if ui.small_button("成员管理…").clicked() {
+            if ui.button("成员管理…").clicked() {
                 app.k8sm.pick_sel.clear();
                 app.k8sm.pick_open = true;
             }
         });
     } else {
-        ui.horizontal(|ui| {
-            ui.heading(format!("成员（{}）", members.len()));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("成员（{}）", members.len())).strong().size(15.0));
             if ui
                 .small_button("成员管理…")
                 .on_hover_text("树形勾选成员（层级 = 跳板链）；确定后勾选清单就是整份成员名单")
@@ -312,6 +433,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 app.k8sm.pick_open = true;
             }
         });
+        ui.separator();
         egui::Grid::new("k8sm_members")
             .num_columns(9)
             .spacing([10.0, 3.0])
@@ -366,18 +488,19 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                         }
                         if ui
                             .small_button("reset")
-                            .on_hover_text("kubeadm reset：把本机移出集群并清空集群数据（确认词 reset）")
+                            .on_hover_text("kubeadm reset：清空本机集群数据，初始化/加入/升级进度随之作废（成员归属保留，可直接重装；确认词 reset）")
                             .clicked()
                         {
                             crate::ui::wizard::request_run(app, &m.id, "reset");
                         }
                         if ui
                             .small_button("移出")
-                            .on_hover_text("把本机移出集群（只改归属，不动远程机器）")
+                            .on_hover_text("把本机移出集群（只改归属，不动远程机器；本集群的初始化/加入进度一并清除）")
                             .clicked()
                         {
                             if let Some(mm) = app.state.machine_mut(&m.id) {
                                 mm.cluster_id = None;
+                                clear_cluster_progress(mm);
                             }
                             app.mark_dirty();
                         }
@@ -385,8 +508,8 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                     ui.end_row();
                 }
             });
-        ui.separator();
     }
+    });
 
     // 角色改动已在成员表里同步进 members，这里重算：集群动作区当帧即反映新角色
     let workers: Vec<&Machine> = members.iter().filter(|m| m.role == Role::Worker).collect();
@@ -394,8 +517,21 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
 
     // ---- 操作目标面板：成员表点选谁，下面就显示谁的卡片 ----
     // （100 台 worker 也不怕：卡片只按"选中的一台"渲染，集群级动作单独成条）
-    let Some(sel) = selected_member(&members, app.selected.as_deref()) else { return };
-    ui.heading(format!("操作目标：{}（{}）", sel.name, sel.role.label()));
+    let Some(sel) = selected_member(&members, app.selected.as_deref()) else {
+        // 空集群没有操作目标：仍要渲染成员管理弹窗，否则刚新建集群点「成员管理」
+        // /「+ 新建集群」打开的勾选窗会被这里的提前返回跳过，看起来像按钮没反应
+        member_pick_window(app, ui, &cluster.id);
+        return;
+    };
+    let has_join_cmd = stored.is_some();
+    crate::ui::wizard::fieldset(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("操作目标：{}（{}）", sel.name, sel.role.label()))
+                .strong()
+                .size(15.0),
+        );
+    });
     ui.label(
         egui::RichText::new(
             "流程：控制面 init → CNI → join-cp → 逐台 worker 节点准备 → join；\
@@ -404,235 +540,435 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
         .weak()
         .small(),
     );
-    match sel.role {
-        Role::ControlPlane => {
-            ui.label(
-                egui::RichText::new("① 初始化控制面（hostname 必须唯一，firewalld 激活要勾关闭）").strong(),
-            );
-            for sid in CP_INIT_STEPS {
-                if let Some(step) = find_step(&registry, sid) {
-                    crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                    ui.add_space(4.0);
-                }
-            }
-            // join 编排属控制面视角：join 命令展示 + 一键下发（放主控面板）
-            match &stored {
-                Some(cmd) => {
-                    ui.label(egui::RichText::new("已缓存的 join 命令：").weak());
-                    crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
-                    if ui.small_button("复制 join 命令").clicked() {
-                        ui.ctx().copy_text(cmd.clone());
-                    }
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new("（上面 join-cp 执行后，join 命令会自动存到这里）").weak(),
-                    );
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!("一键 join 全部 worker（{}台）", workers.len()))
-                    .on_hover_text(
-                        "join 前置：master Ready（kubectl get nodes）+ 每台 worker 已跑「节点准备」\
-                         （hostname/swap/ip_forward 全覆盖，worker 上也需装过 k8s 包与 containerd）",
-                    )
-                    .clicked()
-                {
-                    if stored.is_none() {
-                        app.toast("还没有 join 命令：先执行上面的「生成 join 命令」");
-                    } else if workers.is_empty() {
-                        app.toast("集群内没有 worker：把 worker 机器的角色设为 Worker 并加入集群");
-                    } else {
-                        for w in &workers {
-                            app.launch_step(&w.id, builtin::NATIVE_JOIN_WORKER);
-                        }
-                        app.toast(format!("已对 {} 台 worker 下发 join", workers.len()));
-                    }
-                }
-                ui.label(egui::RichText::new("单台 join 用成员表行「join」或 worker 面板的 join 卡").weak());
-            });
-            ui.separator();
-            ui.label(
-                egui::RichText::new(
-                    "③ 升级控制面（官方顺序：先 plan 只读，再逐系列小步走）",
-                )
-                .strong(),
-            );
-            for sid in CP_UPGRADE_STEPS {
-                if let Some(step) = find_step(&registry, sid) {
-                    crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                    ui.add_space(4.0);
-                }
-            }
-            ui.separator();
-            // 机器不够的经典玩法：单节点集群 / 小集群让 master 也调度业务 Pod
-            ui.label(egui::RichText::new("控制面兼跑业务（机器不够时）").strong());
-            ui.label(
-                egui::RichText::new(
-                    "kubeadm 默认给控制面打调度污点，业务 Pod 不会往上调；\
-                     「去污点」= master 兼当 worker（单节点集群即成，业务系统也跟着装 master 上）；\
-                     「重加污点」= 恢复纯控制面（已在跑的业务 Pod 不驱逐，重排时才挪走）",
-                )
-                .weak()
-                .small(),
-            );
-            for sid in ["kops-workload-on", "kops-workload-off"] {
-                if let Some(step) = find_step(&registry, sid) {
-                    crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                    ui.add_space(4.0);
-                }
-            }
-            ui.separator();
-            // 集群冒烟测试：一键验证 调度 / Service / DNS（自动创建+清理测试资源）
-            ui.label(egui::RichText::new("集群冒烟测试（部署测试应用自动验证，约 1-3 分钟）").strong());
-            ui.label(
-                egui::RichText::new(
-                    "部署 2 副本 nginx → 验证调度 → NodePort 连通 → 集群 DNS → 自动清理测试资源；\
-                     缺 kube-proxy/CoreDNS 插件时会自动补齐（恢复自夭折 init 的集群建议跑一次）",
-                )
-                .weak()
-                .small(),
-            );
-            if ui.button("部署测试应用并验证").clicked() {
-                crate::ui::ops::run_k8sops_smoke(app, &sel.id);
-            }
-        }
-        Role::Worker => {
-            ui.label(
-                egui::RichText::new(
-                    "节点准备（只有 worker 需要：唯一 hostname = k8s Node 名 + 关 swap + 内核前置；\
-                     控制面的这些在它自己的 init 卡片里）",
-                )
-                .strong(),
-            );
-            if let Some(step) = find_step(&registry, "k8s-node-prep") {
-                crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                ui.add_space(4.0);
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("加入集群（执行集群缓存的 join 命令；master Ready 后执行）").strong());
-            if let Some(step) = find_step(&registry, builtin::NATIVE_JOIN_WORKER) {
-                crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                ui.add_space(4.0);
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("升级本节点（控制面必须先升）").strong());
-            for sid in WORKER_UPGRADE_STEPS {
-                if let Some(step) = find_step(&registry, sid) {
-                    crate::ui::wizard::step_card(app, ui, &sel.id, step);
-                    ui.add_space(4.0);
-                }
-            }
-        }
-        Role::Standalone => {
-            ui.label(egui::RichText::new(
-                "这台还是「独立」角色：在成员表的角色下拉里设为 控制面 或 Worker，卡片才会出现",
-            ).weak());
-        }
-    }
     ui.separator();
-
-    // ---- 集群动作（跨成员；成员多时也不随台数膨胀） ----
-    ui.heading("集群动作");
-    if !has_cp {
-        ui.label(
-            egui::RichText::new(
-                "集群里还没有控制面：在成员表把 master 的角色设为「控制面」，再点选它做 init",
+    // ---- 本机连跑控制（不跨机：控制面只连跑 init→cni→join-cp，worker 只连跑节点准备→join）----
+    let batch_steps = k8s_selected_batch_steps(sel, has_join_cmd);
+    let batch_titles: Vec<String> = batch_steps
+        .iter()
+        .filter_map(|sid| find_step(&registry, sid).map(|s| s.title.clone()))
+        .collect();
+    let standard_steps = k8s_standard_batch_steps(sel.role);
+    let standard_block: Option<&str> = match sel.role {
+        Role::Worker if !has_join_cmd => {
+            Some("所属集群还没有 join 命令：先在控制面执行「生成 worker join 命令」，再连跑节点准备+加入")
+        }
+        _ => None,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut app.continue_on_fail, "失败继续");
+        let batch_hover = if batch_steps.is_empty() {
+            "先在下方步骤卡片左侧勾选可连跑步（控制面仅 init/CNI/join-cp；worker 仅节点准备/join；\
+             升级/重置等需单步执行）"
+                .to_string()
+        } else {
+            format!(
+                "按顺序连跑：{}（失败策略跟随「失败继续」）",
+                batch_titles.join(" → ")
             )
-            .weak(),
-        );
-    } else {
-        ui.label(
-            egui::RichText::new("join 编排（join 命令 / 一键 join）在上方控制面面板里").weak(),
-        );
-    }
-    ui.horizontal(|ui| {
+        };
         if ui
-            .button("查看节点状态")
-            .on_hover_text("在控制面上执行 kubectl get nodes -o wide（输出进日志面板）")
+            .add_enabled(
+                !batch_steps.is_empty(),
+                egui::Button::new(format!("连跑勾选步骤（{}）", batch_steps.len())),
+            )
+            .on_hover_text(batch_hover)
             .clicked()
         {
-            crate::ui::ops::run_ops_cmd(
-                app,
-                &sel.id,
-                "查看节点状态",
-                "kubectl get nodes -o wide",
-                "ops-nodes",
-                60,
-            );
+            app.start_run_queue(&sel.id, batch_steps.clone());
+        }
+        if !standard_steps.is_empty() {
+            let label = match sel.role {
+                Role::ControlPlane => format!("连跑初始化标准链（{} 步）", standard_steps.len()),
+                Role::Worker => format!("连跑节点准备+加入（{} 步）", standard_steps.len()),
+                _ => String::new(),
+            };
+            let hover = match standard_block {
+                Some(why) => why.to_string(),
+                None => match sel.role {
+                    Role::ControlPlane => {
+                        "按顺序连跑：初始化控制面 → 安装 CNI → 生成 worker join 命令（join-cp 成功后自动缓存命令）".into()
+                    }
+                    Role::Worker => {
+                        "按顺序连跑：节点准备 → 加入集群（需要集群已缓存 join 命令；master Ready 后执行）".into()
+                    }
+                    _ => String::new(),
+                },
+            };
+            if ui
+                .add_enabled(standard_block.is_none(), egui::Button::new(label))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                app.start_run_queue(&sel.id, standard_steps.clone());
+            }
+        }
+        let queued = app.run_queue.get(&sel.id).map(|q| q.len()).unwrap_or(0);
+        if queued > 0 {
+            ui.label(format!("队列 {queued} 步…"));
+            if ui.small_button("× 清空队列").clicked() {
+                app.run_queue.remove(&sel.id);
+                app.queue_nofail_remove(&sel.id);
+                app.finish_batch_if_idle();
+            }
+        }
+        let running = app.running.get(&sel.id).copied().unwrap_or(0);
+        if running > 0 && ui.small_button(format!("停止全部作业({running})")).clicked() {
+            app.jobs.cancel_all_for_machine(&sel.id);
         }
     });
+    if !batch_titles.is_empty() {
+        ui.label(
+            egui::RichText::new(format!("已勾连跑顺序：{}", batch_titles.join(" → ")))
+                .weak()
+                .small(),
+        );
+    }
     ui.label(
         egui::RichText::new(
-            "④ 销毁：成员表行「reset」按钮（确认词 reset），先逐台 worker 最后控制面；\
-             reset 只清本机集群数据，重装从操作目标重新开始",
+            "复选框=选入本机连跑队列；控制面可连跑 init/CNI/join-cp，worker 可连跑节点准备/join；\
+             升级/重置等需单步执行（跨机一键编排见 docs/ROADMAP.md）",
         )
-        .weak(),
+        .weak()
+        .small(),
     );
-
-    // ---- 成员管理弹窗：按跳板层级的树形勾选 ----
-    if app.k8sm.pick_open {
-        // 克隆成 owned：弹窗回调里要 machine_mut 落成员清单，不能持着 app 的借用
-        let machines: Vec<Machine> = app.state.machines.clone();
-        let parents = machine_parents(&machines);
-        let clusters = app.state.clusters.clone();
-        let mut open = app.k8sm.pick_open;
-        // 弹窗内按钮通过 action 传出结果；闭包里直接改 pick_open 会被下面
-        // `pick_open = open` 写回覆盖（曾导致确定/取消关不掉弹窗）
-        let mut action: Option<bool> = None; // Some(true)=确定保存，Some(false)=取消
-        egui::Window::new("集群成员（树形勾选）")
-            .open(&mut open)
-            .default_width(480.0)
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "层级 = 跳板链（vmvm1 挂在 vm1 之下，深链机器自动提到顶层保证可选）；\
-                         勾选 = 本集群成员清单（取消勾选现有成员 = 移出；勾选别集群的机器 = 转入）。\
-                         重名机器看 IP 区分",
-                    )
-                    .weak()
-                    .small(),
+    });
+    match sel.role {
+        Role::ControlPlane => {
+            let init_ids: Vec<String> = CP_INIT_STEPS.iter().map(|s| s.to_string()).collect();
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "初始化控制面",
+                    "① 初始化控制面（hostname 必须唯一，firewalld 激活要勾关闭）",
+                    sel,
+                    &init_ids,
                 );
-                egui::ScrollArea::vertical()
-                    .id_salt("k8sm_pick_tree")
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        pick_tree(
-                            ui,
-                            None,
-                            1,
-                            &machines,
-                            &parents,
-                            &mut app.k8sm.pick_sel,
-                            &member_suffix(&clusters),
-                        );
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(format!("已勾 {} 台", app.k8sm.pick_sel.len()));
-                    if ui.button("确定（保存成员清单）").clicked() {
-                        action = Some(true);
+                for sid in CP_INIT_STEPS {
+                    if let Some(step) = find_step(&registry, sid) {
+                        k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                        ui.add_space(4.0);
                     }
-                    if ui.button("取消").clicked() {
-                        action = Some(false);
+                }
+            });
+
+            // join 编排属控制面视角：join 命令展示 + 一键下发（放主控面板）
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "Worker 加入编排",
+                    "join 命令展示与一键下发；单台 join 用成员表行「join」或 worker 面板的 join 卡",
+                    sel,
+                    &[],
+                );
+                match &stored {
+                    Some(cmd) => {
+                        ui.label(egui::RichText::new("已缓存的 join 命令：").weak());
+                        crate::ui::highlight::code_preview(ui, cmd, ui.available_width());
+                        if ui.small_button("复制 join 命令").clicked() {
+                            ui.ctx().copy_text(cmd.clone());
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new("（上面 join-cp 执行后，join 命令会自动存到这里）")
+                                .weak(),
+                        );
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(format!("一键 join 全部 worker（{}台）", workers.len()))
+                        .on_hover_text(
+                            "join 前置：master Ready（kubectl get nodes）+ 每台 worker 已跑「节点准备」\
+                             （hostname/swap/ip_forward 全覆盖，worker 上也需装过 k8s 包与 containerd）",
+                        )
+                        .clicked()
+                    {
+                        if stored.is_none() {
+                            app.toast("还没有 join 命令：先执行上面的「生成 join 命令」");
+                        } else if workers.is_empty() {
+                            app.toast("集群内没有 worker：把 worker 机器的角色设为 Worker 并加入集群");
+                        } else {
+                            for w in &workers {
+                                app.launch_step(&w.id, builtin::NATIVE_JOIN_WORKER);
+                            }
+                            app.toast(format!("已对 {} 台 worker 下发 join", workers.len()));
+                        }
                     }
                 });
             });
-        // × 关闭 = open 变 false；确定/取消 = action。任一途径都关窗并清勾选
-        app.k8sm.pick_open = open && action.is_none();
-        if let Some(save) = action {
-            if save {
-                let changed =
-                    apply_membership(&mut app.state.machines, &cluster.id, &app.k8sm.pick_sel);
-                if changed > 0 {
-                    app.mark_dirty();
+
+            let up_ids: Vec<String> =
+                CP_UPGRADE_STEPS.iter().map(|s| s.to_string()).collect();
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "升级控制面",
+                    "③ 升级控制面（官方顺序：先 plan 只读，再逐系列小步走）",
+                    sel,
+                    &up_ids,
+                );
+                for sid in CP_UPGRADE_STEPS {
+                    if let Some(step) = find_step(&registry, sid) {
+                        k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                        ui.add_space(4.0);
+                    }
                 }
-            }
-            app.k8sm.pick_sel.clear();
-        } else if !open {
-            app.k8sm.pick_sel.clear();
+            });
+
+            // 机器不够的经典玩法：单节点集群 / 小集群让 master 也调度业务 Pod
+            let wl_ids: Vec<String> = ["kops-workload-on", "kops-workload-off"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "控制面兼跑业务（机器不够时）",
+                    "kubeadm 默认给控制面打调度污点，业务 Pod 不会往上调；\
+                     「去污点」= master 兼当 worker（单节点集群即成，业务系统也跟着装 master 上）；\
+                     「重加污点」= 恢复纯控制面（已在跑的业务 Pod 不驱逐，重排时才挪走）",
+                    sel,
+                    &wl_ids,
+                );
+                for sid in ["kops-workload-on", "kops-workload-off"] {
+                    if let Some(step) = find_step(&registry, sid) {
+                        k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+
+            // 集群冒烟测试：一键验证 调度 / Service / DNS（自动创建+清理测试资源）
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "集群冒烟测试（部署测试应用自动验证，约 1-3 分钟）",
+                    "部署 2 副本 nginx → 验证调度 → NodePort 连通 → 集群 DNS → 自动清理测试资源；\
+                     缺 kube-proxy/CoreDNS 插件时会自动补齐（恢复自夭折 init 的集群建议跑一次）",
+                    sel,
+                    &[],
+                );
+                if ui.button("部署测试应用并验证").clicked() {
+                    crate::ui::ops::run_k8sops_smoke(app, &sel.id);
+                }
+            });
         }
+        Role::Worker => {
+            let prep_ids = vec!["k8s-node-prep".to_string()];
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "节点准备",
+                    "只有 worker 需要：唯一 hostname = k8s Node 名 + 关 swap + 内核前置；\
+                     控制面的这些在它自己的 init 卡片里",
+                    sel,
+                    &prep_ids,
+                );
+                if let Some(step) = find_step(&registry, "k8s-node-prep") {
+                    k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                    ui.add_space(4.0);
+                }
+            });
+
+            let join_ids = vec![builtin::NATIVE_JOIN_WORKER.to_string()];
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(
+                    ui,
+                    "加入集群",
+                    "执行集群缓存的 join 命令；master Ready 后执行",
+                    sel,
+                    &join_ids,
+                );
+                if let Some(step) = find_step(&registry, builtin::NATIVE_JOIN_WORKER) {
+                    k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                    ui.add_space(4.0);
+                }
+            });
+
+            let up_ids: Vec<String> =
+                WORKER_UPGRADE_STEPS.iter().map(|s| s.to_string()).collect();
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(ui, "升级本节点", "控制面必须先升", sel, &up_ids);
+                for sid in WORKER_UPGRADE_STEPS {
+                    if let Some(step) = find_step(&registry, sid) {
+                        k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+        }
+        Role::Standalone => {
+            crate::ui::wizard::fieldset(ui, |ui| {
+                k8s_group_header(ui, "操作步骤", "", sel, &[]);
+                ui.label(
+                    egui::RichText::new(
+                        "这台还是「独立」角色：在成员表的角色下拉里设为 控制面 或 Worker，卡片才会出现",
+                    )
+                    .weak(),
+                );
+            });
+        }
+    }
+
+    // ---- 集群动作（跨成员；成员多时也不随台数膨胀） ----
+    crate::ui::wizard::fieldset(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("集群动作").strong().size(15.0));
+            ui.label(egui::RichText::new("跨成员操作与销毁指引").weak().small());
+        });
+        ui.separator();
+        if !has_cp {
+            ui.label(
+                egui::RichText::new(
+                    "集群里还没有控制面：在成员表把 master 的角色设为「控制面」，再点选它做 init",
+                )
+                .weak(),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new("join 编排（join 命令 / 一键 join）在上方控制面面板里").weak(),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("查看节点状态")
+                .on_hover_text("在控制面上执行 kubectl get nodes -o wide（输出进日志面板）")
+                .clicked()
+            {
+                crate::ui::ops::run_ops_cmd(
+                    app,
+                    &sel.id,
+                    "查看节点状态",
+                    "kubectl get nodes -o wide",
+                    "ops-nodes",
+                    60,
+                );
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "④ 销毁：成员表行「reset」按钮（确认词 reset），先逐台 worker 最后控制面；\
+                 reset 只清本机集群数据，重装从操作目标重新开始",
+            )
+            .weak(),
+        );
+    });
+
+    // ---- 成员管理弹窗：按跳板层级的树形勾选 ----
+    member_pick_window(app, ui, &cluster.id);
+}
+
+/// 分组字段集头部：标题 + 可选进度徽标 + 说明 + 分隔线
+fn k8s_group_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: &str,
+    m: &Machine,
+    step_ids: &[String],
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(title).strong().size(15.0));
+        if !step_ids.is_empty() {
+            let (done, total, badge, color) = crate::ui::wizard::group_summary(m, step_ids);
+            ui.label(
+                egui::RichText::new(format!("{done}/{total} 完成"))
+                    .color(color)
+                    .strong(),
+            );
+            ui.label(egui::RichText::new(format!("（{badge}）")).color(color));
+        }
+    });
+    if !hint.is_empty() {
+        ui.label(egui::RichText::new(hint).weak().small());
+    }
+    ui.separator();
+}
+
+/// K8s 管理页步骤卡片：只有本机连跑白名单步骤可勾选连跑，其余置灰说明原因
+fn k8s_step_card(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    machine_id: &str,
+    step: &crate::steps::schema::StepDef,
+    has_join_cmd: bool,
+) {
+    let reason = k8s_batch_disabled_reason(&step.id, has_join_cmd);
+    crate::ui::wizard::step_card_batched(
+        app,
+        ui,
+        machine_id,
+        step,
+        reason.is_none(),
+        reason.unwrap_or(""),
+    );
+}
+
+/// 成员管理弹窗：按跳板层级的树形勾选，确定后把勾选清单落成该集群的成员名单。
+/// 独立成函数以便空集群（没有操作目标）也能渲染，不被 body 的提前返回跳过。
+fn member_pick_window(app: &mut App, ui: &mut egui::Ui, cluster_id: &str) {
+    if !app.k8sm.pick_open {
+        return;
+    }
+    // 克隆成 owned：弹窗回调里要 machine_mut 落成员清单，不能持着 app 的借用
+    let machines: Vec<Machine> = app.state.machines.clone();
+    let parents = machine_parents(&machines);
+    let clusters = app.state.clusters.clone();
+    let mut open = app.k8sm.pick_open;
+    // 弹窗内按钮通过 action 传出结果；闭包里直接改 pick_open 会被下面
+    // `pick_open = open` 写回覆盖（曾导致确定/取消关不掉弹窗）
+    let mut action: Option<bool> = None; // Some(true)=确定保存，Some(false)=取消
+    egui::Window::new("集群成员（树形勾选）")
+        .open(&mut open)
+        .default_width(480.0)
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "层级 = 跳板链（vmvm1 挂在 vm1 之下，深链机器自动提到顶层保证可选）；\
+                     勾选 = 本集群成员清单（取消勾选现有成员 = 移出；勾选别集群的机器 = 转入）。\
+                     重名机器看 IP 区分",
+                )
+                .weak()
+                .small(),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("k8sm_pick_tree")
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    pick_tree(
+                        ui,
+                        None,
+                        1,
+                        &machines,
+                        &parents,
+                        &mut app.k8sm.pick_sel,
+                        &member_suffix(&clusters),
+                    );
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("已勾 {} 台", app.k8sm.pick_sel.len()));
+                if ui.button("确定（保存成员清单）").clicked() {
+                    action = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    action = Some(false);
+                }
+            });
+        });
+    // × 关闭 = open 变 false；确定/取消 = action。任一途径都关窗并清勾选
+    app.k8sm.pick_open = open && action.is_none();
+    if let Some(save) = action {
+        if save {
+            let changed =
+                apply_membership(&mut app.state.machines, cluster_id, &app.k8sm.pick_sel);
+            if changed > 0 {
+                app.mark_dirty();
+            }
+        }
+        app.k8sm.pick_sel.clear();
+    } else if !open {
+        app.k8sm.pick_sel.clear();
     }
 }
 
@@ -668,8 +1004,8 @@ mod tests {
     use crate::model::{Cluster, Group, Machine, Role};
 
     use super::{
-        apply_membership, default_cluster_idx_of, import_candidates, members_ordered,
-        selected_member,
+        apply_membership, apply_reset_progress, clear_progress_before_init, default_cluster_idx_of,
+        import_candidates, members_ordered, selected_member,
     };
     use std::collections::BTreeSet;
 
@@ -773,5 +1109,98 @@ mod tests {
         assert_eq!(cid("w4"), "other", "别集群且未勾选 = 不动");
         // 幂等：同样清单再跑一遍改动为 0
         assert_eq!(apply_membership(&mut ms, "c1", &sel), 0);
+    }
+
+    fn ok_state() -> crate::model::StepState {
+        crate::model::StepState {
+            status: crate::model::StepStatus::Ok,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reset_clears_cluster_progress_and_keeps_membership() {
+        let mut st = crate::model::AppState::default();
+        let mut cp = m("cp1", Role::ControlPlane, None, Some("c1"));
+        for sid in ["init", "cni", "join-cp", "join-worker", "kops-upgrade-node", "k8s"] {
+            cp.step_states.insert(sid.into(), ok_state());
+        }
+        st.machines.push(cp);
+        let mut w = m("w1", Role::Worker, None, Some("c1"));
+        w.step_states.insert("join-worker".into(), ok_state());
+        st.machines.push(w);
+
+        let cid = apply_reset_progress(&mut st, "cp1");
+        assert_eq!(cid.as_deref(), Some("c1"), "control plane reset yields cluster id for join cache cleanup");
+        let cp = st.machine("cp1").unwrap();
+        assert!(!cp.step_states.contains_key("init"), "init badge reset");
+        assert!(!cp.step_states.contains_key("cni"));
+        assert!(!cp.step_states.contains_key("join-cp"));
+        assert!(!cp.step_states.contains_key("join-worker"), "join badge reset");
+        assert!(!cp.step_states.contains_key("kops-upgrade-node"), "upgrade badge reset");
+        assert!(cp.step_states.contains_key("k8s"), "node-level install state survives reset");
+        assert_eq!(cp.cluster_id.as_deref(), Some("c1"), "membership kept so it can be reinstalled");
+
+        // worker reset 不清控制面的缓存；worker 自己的加入进度同样清零
+        assert_eq!(apply_reset_progress(&mut st, "w1"), None);
+        assert!(!st.machine("w1").unwrap().step_states.contains_key("join-worker"));
+    }
+
+    #[test]
+    fn reinit_and_leave_cluster_clear_stale_progress() {
+        let mut cp = m("cp1", Role::ControlPlane, None, Some("c1"));
+        cp.step_states.insert("init".into(), ok_state());
+        cp.step_states.insert("join-worker".into(), ok_state());
+        cp.step_states.insert("reset".into(), ok_state());
+        cp.step_states.insert("k8s".into(), ok_state());
+        clear_progress_before_init(&mut cp);
+        assert!(cp.step_states.contains_key("k8s"), "install state untouched");
+        assert!(!cp.step_states.contains_key("join-worker"), "old join cleared before new init");
+        assert!(!cp.step_states.contains_key("reset"), "old reset marker cleared before new init");
+        // init 本身随后由收尾逻辑写成 Ok，这里只验证清理范围不误伤 k8s
+
+        let mut w1 = m("w1", Role::Worker, None, Some("c1"));
+        w1.step_states.insert("join-worker".into(), ok_state());
+        let mut w2 = m("w2", Role::Worker, None, Some("other"));
+        w2.step_states.insert("join-worker".into(), ok_state());
+        let mut ms = vec![w1, w2];
+        let mut sel = BTreeSet::new();
+        sel.insert("w2".to_string());
+        apply_membership(&mut ms, "c1", &sel);
+        assert!(!ms[0].step_states.contains_key("join-worker"), "removed member progress cleared");
+        assert!(!ms[1].step_states.contains_key("join-worker"), "transferred member progress cleared");
+    }
+
+    #[test]
+    fn k8s_batch_selection_respects_role_and_join_command() {
+        use super::{
+            k8s_batch_disabled_reason, k8s_batch_steps_for_role, k8s_selected_batch_steps,
+            k8s_standard_batch_steps,
+        };
+
+        let mut cp = m("cp1", Role::ControlPlane, None, Some("c1"));
+        for sid in ["init", "cni", "join-cp", "kops-upgrade-control"] {
+            cp.enabled_steps.insert(sid.into());
+        }
+        assert_eq!(k8s_selected_batch_steps(&cp, false), vec!["init", "cni", "join-cp"]);
+        assert_eq!(k8s_standard_batch_steps(Role::ControlPlane), vec!["init", "cni", "join-cp"]);
+        assert!(k8s_batch_disabled_reason("kops-upgrade-control", true).is_some());
+        assert!(k8s_batch_disabled_reason("reset", true).is_some());
+
+        let mut w = m("w1", Role::Worker, None, Some("c1"));
+        for sid in ["k8s-node-prep", "join-worker", "kops-upgrade-node"] {
+            w.enabled_steps.insert(sid.into());
+        }
+        assert_eq!(
+            k8s_selected_batch_steps(&w, false),
+            vec!["k8s-node-prep"],
+            "no cached join command: join-worker must not enter the queue"
+        );
+        assert_eq!(k8s_selected_batch_steps(&w, true), vec!["k8s-node-prep", "join-worker"]);
+        assert_eq!(k8s_standard_batch_steps(Role::Worker), vec!["k8s-node-prep", "join-worker"]);
+        assert!(k8s_batch_disabled_reason("join-worker", false).is_some());
+        assert!(k8s_batch_disabled_reason("join-worker", true).is_none());
+        assert!(k8s_batch_disabled_reason("kops-upgrade-node", true).is_some());
+        assert!(k8s_batch_steps_for_role(Role::Standalone).is_empty());
     }
 }

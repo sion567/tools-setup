@@ -58,7 +58,11 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.17"
+VERSION="1.18"
+# v1.18 emit_osids 兼容 virt-install 4.x 的别名格式: --osinfo list 每行是"id, 别名, 别名"
+#       （没有 osinfo-tools 的宿主机就是这种输出），此前只取行首字段导致带别名的 ID
+#       全部拖着尾逗号（如 "ubuntu25.10,"）——GUI 端校验不过，ubuntu 系列整族从候选里消失。
+#       现在表格取 | 前、2.x 取 : 前、4.x 按逗号拆开逐个输出（别名也是合法 -o 值）
 # v1.17 改网络带"确认或回滚"兜底: bridge/unbridge 变更前登记 N 秒后自动还原的定时器，
 #       与 netplan/NetworkManager 后端无关，新增 net-confirm/net-rollback；
 #       变更本体在独立于会话的子进程里跑，SSH 断了也做得完；nmcli 桥接的备份挪到变更之前
@@ -283,33 +287,88 @@ https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-$at.q
     esac
 }
 
-# 国内镜像必须直连：GUI 配的代理常对 mirrors.* 返回 403，但标签仍写 "CN mirror, direct"。
-# $1=URL，其余参数原样传给 wget；官方源继续走环境代理。
+# 会话里是否有可用的代理环境变量（/etc/environment 经 PAM/sudo 注入的也算）
+has_proxy_env() {
+    [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]
+}
+
+# 探测云镜像 URL 实际可达的抓取路线，结果写到 URL_FETCH_ROUTE（direct|proxy|env）:
+# * mirrors.* 先直连（能直连时最快，也避开"代理对部分国内源返回 403"的坑）；
+#   直连不通且会话里有代理环境变量，再走代理试一次——纯代理内网没有直接出口，
+#   旧实现只试直连，国内源永远失败、每次都回退到慢的官方源（91-log）
+# * 其他 URL（官方源）按环境默认：有代理环境变量 wget 自己就会走代理
+# 返回 0=可达；1=不可达（两条路都不通）
+probe_url_route() { # $1=URL
+    local url=$1
+    case "$url" in
+        http://mirrors.*|https://mirrors.*) ;;
+        *)
+            URL_FETCH_ROUTE="env"
+            command wget --quiet --spider --tries=1 --timeout=8 "$url"
+            return $?
+            ;;
+    esac
+    if command wget --no-proxy --quiet --spider --tries=1 --timeout=8 "$url" 2>/dev/null; then
+        URL_FETCH_ROUTE="direct"
+        return 0
+    fi
+    if has_proxy_env && command wget --quiet --spider --tries=1 --timeout=10 "$url" 2>/dev/null; then
+        URL_FETCH_ROUTE="proxy"
+        return 0
+    fi
+    URL_FETCH_ROUTE=""
+    return 1
+}
+
+# 按选定的抓取路线执行 wget（探测由 probe_url_route 负责）:
+# * URL_FETCH_ROUTE=direct -> 强制直连（--no-proxy）
+# * URL_FETCH_ROUTE=proxy  -> 按环境代理（不传 --no-proxy）
+# * 未指定 -> mirrors.* 默认直连、其余走环境默认（兼容旧调用）
+# $1=URL，其余参数原样传给 wget。
 wget_for_url() {
     local url=$1
     shift
-    case "$url" in
-        http://mirrors.*|https://mirrors.*) command wget --no-proxy "$@" "$url" ;;
-        *)                                   command wget "$@" "$url" ;;
+    case "${URL_FETCH_ROUTE:-}" in
+        direct) command wget --no-proxy "$@" "$url" ;;
+        proxy)  command wget "$@" "$url" ;;
+        *)
+            case "$url" in
+                http://mirrors.*|https://mirrors.*) command wget --no-proxy "$@" "$url" ;;
+                *)                                   command wget "$@" "$url" ;;
+            esac ;;
     esac
 }
 
-# 日志尽量少：wget 全程 --quiet，只在开始/结束各打一行；下载中不刷进度，
-# 避免 GUI 日志缓冲被高频输出拖垮。
+# 日志尽量少：wget 全程 --quiet，只在开始/结束与每 N 秒打一行；
+# 下载中不刷 wget 进度，避免 GUI 日志缓冲被高频输出拖垮。
+# 但大镜像（~350MB）下载常要几分钟，全程静默会被 GUI 的"无输出超时"（默认 180s）
+# 误判成卡住——所以后台跑 wget + 定时心跳：既重置看门狗，也能一眼区分"慢"和"卡死"。
+# 心跳间隔可用 KVM_DOWNLOAD_HEARTBEAT_SECS 覆盖（测试用）。
 wget_quiet_progress() { # $1=URL $2=输出文件
-    local url=$1 out=$2
+    local url=$1 out=$2 pid rc=0 hb=${KVM_DOWNLOAD_HEARTBEAT_SECS:-10} sz
     echo "[info] downloading cloud image..."
-    wget_for_url "$url" --quiet --tries=2 --timeout=30 -O "$out" \
-        || die "download failed: $url"
+    wget_for_url "$url" --quiet --tries=2 --timeout=30 -O "$out" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$hb"
+        kill -0 "$pid" 2>/dev/null || break
+        sz=$(du -h "$out" 2>/dev/null | awk 'NR==1{print $1}' || true)
+        echo "[info] still downloading... ${sz:-0B} so far"
+    done
+    wait "$pid" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$out"
+        die "download failed: $url"
+    fi
     echo "[ok] download complete: $(basename "$out")"
 }
 
 VM_DIR="/var/lib/libvirt/images"
 
 # 按 os-variant 找已下载过的云镜像缓存：联网解析目录失败时直接用它，
-# 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本，避免旧版顶包。
+# 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本/同架构，避免旧版顶包。
 cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
-    local osvar=$1 rel
+    local osvar=$1 rel pair u b
     case "$osvar" in
         fedora*)
             rel=$(printf '%s' "$osvar" | tr -d '-')
@@ -318,8 +377,26 @@ cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
             [ -n "$rel" ] || return 0
             ls -1 "$VM_DIR"/.cache-Fedora-Cloud-Base-Generic-"${rel}"-*.qcow2 2>/dev/null \
                 | sort -V | tail -1 || true
+            return 0
             ;;
     esac
+    # 非 Fedora 的默认镜像可由 cloud_img_pair 离线推出（不联网）。国内源与官方源
+    # 的文件名可能不同（如 Ubuntu: noble-server-cloudimg-amd64.img 对
+    # ubuntu-24.04-server-cloudimg-amd64.img），而缓存按 URL basename 命名；
+    # 所以两种来源的缓存名都要查，否则换源/换路线后就会把已下好的镜像重下 580MB。
+    pair=$(cloud_img_pair "$osvar" 2>/dev/null) || pair=""
+    [ -n "$pair" ] || return 0
+    for u in $pair; do
+        case "$u" in
+            http://*|https://*) ;;
+            *) continue ;;
+        esac
+        b="$VM_DIR/.cache-$(basename "$u")"
+        if [ -s "$b" ]; then
+            printf '%s\n' "$b"
+            return 0
+        fi
+    done
     return 0
 }
 
@@ -518,8 +595,34 @@ osvar_known() { # $1=osvar
     [ -n "$list" ] || return 2
     # 三种输出统一取首字段: osinfo-query 表格 "  ubuntu24.04 |"、--osinfo list 的
     # "ubuntu24.04"、旧 --os-variant list 的 "ubuntu20.04 : Ubuntu 20.04 LTS"。
+    # virt-install 4.x 没装 osinfo-tools 时每行是 "id, 别名"（ubuntu24.04, ubuntunoble），
+    # 别名也是合法 -o 值，按逗号拆开逐个匹配——旧实现只取行首字段，ubuntu 系列全拖着
+    # 尾逗号，真机被误判成 unknown 并回落 generic（91-log）。
     # 不用 grep -q: 它一命中就退出，上游 awk 可能吃 SIGPIPE 被 pipefail 判成失败
-    printf '%s\n' "$list" | awk '{print $1}' | grep -x -- "$1" >/dev/null
+    printf '%s\n' "$list" | awk '
+        {
+            line = $0
+            sub(/^[ \t]+/, "", line)
+            if (line == "") next
+            if (index(line, "|") > 0) {
+                sub(/\|.*/, "", line)
+                sub(/[ \t]+$/, "", line)
+                if (line != "") print line
+                next
+            }
+            if (index(line, ":") > 0) {
+                sub(/:.*/, "", line)
+                sub(/[ \t]+$/, "", line)
+                if (line != "") print line
+                next
+            }
+            n = split(line, tok, ",")
+            for (i = 1; i <= n; i++) {
+                t = tok[i]
+                gsub(/^[ \t]+|[ \t]+$/, "", t)
+                if (t != "") print t
+            }
+        }' | grep -x -- "$1" >/dev/null
 }
 
 # ---------- GUI ↔ 脚本约定：密钥走 stdin，结果走结果块 ----------
@@ -1117,14 +1220,17 @@ do_img_url() {
 
     if [ -n "$user_url" ]; then
         url=$user_url
+        # 手填 URL 也先选路线：国内源在纯代理内网要经代理才下得动
+        probe_url_route "$url" || die "image URL unreachable (404 or network): $url"
     else
         pair=$(cloud_img_pair "$osvar")
         [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' (see WARNING above)"
         read -r url official <<< "$pair"
-        if ! wget_for_url "$url" -q --spider --tries=1 --timeout=8; then
+        if ! probe_url_route "$url"; then
             if [ -n "$official" ]; then
-                echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
+                echo "WARNING: china mirror check failed (direct and via proxy), falling back to official (proxy needed)"
                 url=$official
+                URL_FETCH_ROUTE="env"
             else
                 echo "WARNING: cloud-image check failed for $url"
             fi
@@ -1132,8 +1238,12 @@ do_img_url() {
     fi
 
     case "$url" in
-        https://mirrors.*) tag="CN mirror, direct" ;;
-        *)                 tag="OFFICIAL, proxy may be needed" ;;
+        http://mirrors.*|https://mirrors.*)
+            case "${URL_FETCH_ROUTE:-}" in
+                proxy) tag="CN mirror, via proxy" ;;
+                *)     tag="CN mirror, direct" ;;
+            esac ;;
+        *) tag="OFFICIAL, proxy may be needed" ;;
     esac
 
     # HEAD 探测 + 顺便拿文件大小; 失败(404/断网)在这里就死，错误信息带 URL
@@ -1155,10 +1265,23 @@ do_img_url() {
 # 创建虚拟机的 os-variant 下拉候选来自这里，GUI 不必再去猜三种工具的输出格式
 OSLIST_FILTER='ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd'
 
-# 把筛选后的清单行变成给机器读的短 ID 块: 每行取第一个字段（表格取 | 之前）
+# 把筛选后的清单行变成给机器读的短 ID 块。三种工具输出都认:
+# * osinfo-query 表格 "  ubuntu24.04 | Ubuntu 24.04 LTS | 24.04" → 取 | 前第一列
+# * virt-install 2.x "ubuntu20.04 : Ubuntu 20.04"               → 取 : 前
+# * virt-install 4.x "ubuntu24.04, ubuntunoble"（id + 别名，没有 osinfo-tools
+#   时的输出）→ 按逗号拆开逐个输出；别名也是合法的 create -o 值
 emit_osids() { # $1=筛选后的清单行（可空）
     echo "$OSIDS_BEGIN"
-    printf '%s\n' "$1" | awk 'NF {sub(/:$/, "", $1); print $1}'
+    printf '%s\n' "$1" | awk 'NF {
+        line = $0
+        sub(/[|:].*/, "", line)
+        n = split(line, tok, ",")
+        for (i = 1; i <= n; i++) {
+            t = tok[i]
+            gsub(/^[ \t]+|[ \t]+$/, "", t)
+            if (t != "") print t
+        }
+    }'
     echo "$SECTIONS_END"
 }
 
@@ -2006,22 +2129,32 @@ do_create() {
                 pair=$(cloud_img_pair "$osvar")
                 [ -n "$pair" ] || die "no default cloud image for os-variant '$osvar' -- pass --cloud <URL> (or --iso), see WARNING above"
                 read -r cloud_url cloud_official <<< "$pair"
-                if ! wget_for_url "$cloud_url" -q --spider --tries=1 --timeout=8; then
+                if ! probe_url_route "$cloud_url"; then
                     if [ -n "$cloud_official" ]; then
-                        echo "WARNING: china mirror check failed, falling back to official (proxy needed)"
+                        echo "WARNING: china mirror check failed (direct and via proxy), falling back to official (proxy needed)"
                         cloud_url="$cloud_official"
+                        URL_FETCH_ROUTE="env"
                     else
                         echo "WARNING: cloud-image check failed for $cloud_url"
                     fi
                 fi
             fi
+        else
+            # 手填 URL 也先定路线（国内源在纯代理内网需走代理）；探测失败不提前死，
+            # 留给下载阶段报错，保持手填 URL 的原有语义
+            URL_FETCH_ROUTE=""
+            probe_url_route "$cloud_url" || URL_FETCH_ROUTE=""
         fi
         if [ "$cloud_from_cache" = 1 ]; then
             echo "[info] cloud image (local cache): $cloud_url"
         else
             case "$cloud_url" in
-                https://mirrors.*) echo "[info] cloud image (CN mirror, direct): $cloud_url" ;;
-                *)                 echo "[info] cloud image (OFFICIAL, proxy may be needed): $cloud_url" ;;
+                http://mirrors.*|https://mirrors.*)
+                    case "${URL_FETCH_ROUTE:-}" in
+                        proxy) echo "[info] cloud image (CN mirror, via proxy): $cloud_url" ;;
+                        *)     echo "[info] cloud image (CN mirror, direct): $cloud_url" ;;
+                    esac ;;
+                *) echo "[info] cloud image (OFFICIAL, proxy may be needed): $cloud_url" ;;
             esac
         fi
     fi
@@ -2075,7 +2208,7 @@ do_create() {
         else
             echo "Downloading cloud image (uses proxy env if configured):"
             echo "  $cloud_url"
-            echo "  target: $cache  (~350 MB, may take minutes on a slow link)"
+            echo "  target: $cache  (~580 MB, may take minutes on a slow link)"
             # 全程静默下载，只在开始/结束各打一行日志，避免高频输出拖慢 GUI。
             # 先下到 .part 临时名，成功后才改名——防止半截文件被缓存误用。
             wget_quiet_progress "$cloud_url" "$cache.part"

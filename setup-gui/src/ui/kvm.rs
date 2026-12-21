@@ -36,9 +36,6 @@ pub struct KvmState {
     pub host_probing: std::collections::BTreeSet<String>,
     /// machine_id -> 最近一轮探测失败原因（SSH 不可达等）；下拉据此临时移出该机
     pub probe_failed: BTreeMap<String, String>,
-    /// machine_id -> os-variant 候选（kvm-oslist 输出的解析结果；
-    /// 创建虚拟机的 os-variant 参数据此变下拉。运行时缓存，重启后重跑 oslist 即刷新）
-    pub os_variants: BTreeMap<String, Vec<String>>,
 }
 
 /// “记录凭据”对话框：为命令行创建的 VM 登记账号密码，按 IP 建/复用装机目标 Machine
@@ -270,10 +267,13 @@ fn is_osvar_id(token: &str) -> bool {
 /// 优先读脚本在末尾给的 ---OSIDS--- 块（kvm-setup.sh v1.17 起每行一个短 ID）；
 /// 块缺失时（旧脚本、同名自定义脚本）退回按行猜，兼容三种输出：
 /// * osinfo-query os 表格：`ubuntu24.04 | Ubuntu 24.04 LTS | 24.04`
-/// * virt-install --osinfo list（4.x）：一行一个 id
+/// * virt-install --osinfo list（4.x）：`ubuntu24.04, ubuntunoble`（id + 逗号分隔的别名）
 /// * virt-install --os-variant list（2.x 旧版）：`ubuntu20.04 : Ubuntu 20.04`
+///
 /// 横幅/提示行（== 开头、(none matched)、Full list: 等）不含合法短 ID
 /// （小写字母/数字 + .-_ 组合），按这个特征天然过滤，无需逐行枚举。
+/// token 尾部的 `,`/`:` 顺手清掉：v1.17 的脚本对 4.x 别名格式会拖出 `ubuntu25.10,`
+/// 这样的行，别让一个标点把整族系统挡在候选外
 pub fn parse_os_variants(out: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let push = |ids: &mut Vec<String>, token: String| {
@@ -284,7 +284,7 @@ pub fn parse_os_variants(out: &str) -> Vec<String> {
     if let Some(body) = out.split(OSIDS_BEGIN).nth(1) {
         let body = body.split(SECTIONS_END).next().unwrap_or(body);
         for line in body.lines() {
-            let token = line.trim();
+            let token = line.trim().trim_end_matches([',', ':']);
             if is_osvar_id(token) {
                 push(&mut ids, token.to_string());
             }
@@ -295,7 +295,7 @@ pub fn parse_os_variants(out: &str) -> Vec<String> {
         // osinfo-query 表格取 | 前第一列；其余格式取行首 token
         let first = line.trim().split('|').next().unwrap_or("");
         let token = first.split_whitespace().next().unwrap_or("");
-        let token = token.trim_end_matches(':');
+        let token = token.trim_end_matches([',', ':']);
         if is_osvar_id(token) {
             push(&mut ids, token.to_string());
         }
@@ -306,6 +306,7 @@ pub fn parse_os_variants(out: &str) -> Vec<String> {
 /// 步骤参数的动态下拉候选（None = 没有候选，回退手输文本框）。
 /// 返回 (值, 显示标签)：
 /// * kvm-create 的 osvar：候选来自该宿主机「列出可用 os-variant」的解析结果
+///   （kvm-oslist 完成时保存进 state.json，跨重启有效）
 /// * kvm-bridge 的 iface：探测到的网卡（排除 lo），标签带 IP；探测过才给
 pub(crate) fn param_dynamic_options(
     app: &App,
@@ -315,8 +316,8 @@ pub(crate) fn param_dynamic_options(
 ) -> Option<Vec<(String, String)>> {
     match (step_id, key) {
         ("kvm-create", "osvar") => app
-            .kvm
-            .os_variants
+            .state
+            .kvm_os_variants
             .get(machine_id)
             .cloned()
             .filter(|v| !v.is_empty())
@@ -454,6 +455,34 @@ fn is_valid_node_name(name: &String) -> bool {
         && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
 }
 
+/// 保存某宿主机的 os-variant 候选（kvm-oslist 作业收尾时调用）。
+/// 存进 AppState 随 state.json 落盘：重启后下拉候选仍在，不必每次先重跑 oslist
+pub(crate) fn save_os_variants(app: &mut App, machine_id: &str, ids: Vec<String>) {
+    app.state
+        .kvm_os_variants
+        .insert(machine_id.to_string(), ids);
+    app.state
+        .kvm_os_variants_at
+        .insert(machine_id.to_string(), crate::util::now_unix_secs());
+    app.mark_dirty();
+}
+
+/// 下发 kvm-oslist 步骤刷新该宿主机的 os-variant 候选（osvar 下拉旁的「刷新候选」用）。
+/// 重复点击有运行中作业挡着，不会叠加下发
+pub(crate) fn refresh_oslist(app: &mut App, machine_id: &str) {
+    if app.running.get(machine_id).copied().unwrap_or(0) > 0 {
+        app.toast("该机器有作业在跑，等它结束再刷新候选");
+        return;
+    }
+    app.launch_step(machine_id, "kvm-oslist");
+}
+
+/// 候选的下拉 hover 里标注来源与时间（无候选时返回 None）
+pub(crate) fn os_variants_saved_at(app: &App, machine_id: &str) -> Option<String> {
+    let at = *app.state.kvm_os_variants_at.get(machine_id)?;
+    Some(format!("候选保存于 {}", crate::util::fmt_epoch(at)))
+}
+
 /// 下发清单刷新作业：上传 kvm-setup.sh 并执行 inventory（与普通步骤同一套上传机制）
 pub fn refresh_inventory(app: &mut App, machine_id: &str) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
@@ -562,6 +591,107 @@ pub(crate) fn set_step_param(app: &mut App, machine_id: &str, step_id: &str, key
 pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
     let Some(p) = m.probe.as_ref() else { return false };
     p.kvm_installed && p.libvirtd == "active"
+}
+
+/// KVM 管理页「连跑勾选步骤」白名单：只收宿主机级、非破坏性、不改网络的步骤。
+/// 单台 VM 操作（start/stop/snapshot/clone/destroy/autostart）参数里只有一个 VM 名，
+/// 改网络的 bridge/natrange/unbridge 有瞬断与回滚确认，卸载/销毁不可恢复——
+/// 这些必须单步执行，不能进自动队列。
+const KVM_BATCH_STEPS: [&str; 3] = ["kvm-img-url", "kvm-create", "kvm-list"];
+
+pub(crate) fn kvm_step_batchable(step_id: &str) -> bool {
+    KVM_BATCH_STEPS.contains(&step_id)
+}
+
+/// 不可连跑的原因（可连跑返回 None），用于置灰复选框的悬停提示
+pub(crate) fn kvm_batch_disabled_reason(step_id: &str) -> Option<&'static str> {
+    if kvm_step_batchable(step_id) {
+        return None;
+    }
+    Some(match step_id {
+        "kvm-destroy" | "kvm-uninstall" => "破坏性操作：必须单步执行并在卡片上确认，不能连跑",
+        "kvm-bridge" | "kvm-natrange" | "kvm-unbridge" => {
+            "改网络/有瞬断风险：必须单步执行并确认，不能连跑"
+        }
+        _ => "针对单台 VM 的步骤（参数只有一个 VM 名称）：请在虚拟机清单行操作或单步执行，不能连跑",
+    })
+}
+
+/// 当前宿主机已勾选且允许连跑的步骤，按注册表顺序（=步骤 order）排列
+pub(crate) fn kvm_selected_batch_steps(
+    registry: &[crate::steps::schema::StepDef],
+    m: &crate::model::Machine,
+) -> Vec<String> {
+    registry
+        .iter()
+        .filter(|s| {
+            s.id.starts_with("kvm-")
+                && !crate::steps::builtin::is_kvm_basic_step(&s.id)
+                && kvm_step_batchable(&s.id)
+                && m.enabled_steps.contains(&s.id)
+        })
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// KVM 管理页步骤分组：按用途组织非基础 kvm-* 步骤（顺序即展示顺序；
+/// 组内保持注册表 order；不在清单里的未来步骤兜底进「其他」）
+const KVM_STEP_GROUPS: [(&str, &str, &[&str]); 6] = [
+    (
+        "网络配置",
+        "桥接网卡 / 修改 NAT 网段（改网络有瞬断风险，需单步执行并确认）",
+        &["kvm-bridge", "kvm-natrange"],
+    ),
+    (
+        "创建虚拟机",
+        "预览云镜像 URL → 创建虚拟机 → 刷新虚拟机列表；这三步支持勾选连跑",
+        &["kvm-img-url", "kvm-create", "kvm-list"],
+    ),
+    (
+        "单台 VM 操作",
+        "启动/关机/自启/克隆/删除（参数里的 VM 名称从上方清单行操作或在此单步执行）",
+        &["kvm-start", "kvm-stop", "kvm-autostart", "kvm-clone", "kvm-destroy"],
+    ),
+    (
+        "快照管理",
+        "创建 / 列出 / 恢复 / 删除 VM 快照",
+        &["kvm-snapshot", "kvm-snapshot-list", "kvm-snapshot-restore", "kvm-snapshot-delete"],
+    ),
+    (
+        "维护",
+        "撤销桥接 / 卸载 KVM（破坏性与改网络操作，需单步确认）",
+        &["kvm-unbridge", "kvm-uninstall"],
+    ),
+    ("其他", "未归类的 KVM 步骤", &[]),
+];
+
+/// 按分组整理 KVM 非基础步骤（空组跳过，未知步骤兜底进「其他」）
+fn kvm_grouped_steps(
+    registry: &[crate::steps::schema::StepDef],
+) -> Vec<(&'static str, &'static str, Vec<&crate::steps::schema::StepDef>)> {
+    let mut out = Vec::new();
+    for (gtitle, ghint, gids) in KVM_STEP_GROUPS.iter() {
+        let is_fallback = *gtitle == "其他";
+        let steps: Vec<&crate::steps::schema::StepDef> = registry
+            .iter()
+            .filter(|s| {
+                s.id.starts_with("kvm-")
+                    && !crate::steps::builtin::is_kvm_basic_step(&s.id)
+                    && if is_fallback {
+                        !KVM_STEP_GROUPS
+                            .iter()
+                            .filter(|(t, _, _)| *t != "其他")
+                            .any(|(_, _, ids)| ids.contains(&s.id.as_str()))
+                    } else {
+                        gids.contains(&s.id.as_str())
+                    }
+            })
+            .collect();
+        if !steps.is_empty() {
+            out.push((*gtitle, *ghint, steps));
+        }
+    }
+    out
 }
 
 /// 机器树/状态栏选中机器变化时同步 KVM 宿主机下拉：只同步当前能用的宿主机，
@@ -683,6 +813,16 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         .collect();
 
     let mut retest = false;
+    crate::ui::wizard::fieldset(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("宿主机").strong().size(15.0));
+            ui.label(
+                egui::RichText::new("qemu 已装 + libvirtd active 的机器才可操作；左侧机器树选中会自动联动")
+                    .weak()
+                    .small(),
+            );
+        });
+        ui.separator();
     // 机器选择：列出全部机器，但只有达标（qemu 已装 + libvirt 可用、且本轮探测未失败）
     // 的宿主机可选；其余置灰并说明原因，便于和左侧机器树双向联动时看到"为什么选不了"。
     ui.horizontal(|ui| {
@@ -743,17 +883,31 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
-        if let Some(sel) = &app.selected {
-            if let Some((_, name, enabled, reason)) = choices.iter().find(|(id, _, _, _)| id == sel)
+        if let Some(sel) = app.selected.clone() {
+            if let Some((_, name, enabled, reason)) = choices.iter().find(|(id, _, _, _)| *id == sel)
             {
                 if !enabled {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "机器树选中：{name}（{reason}，已置灰）"
-                        ))
-                        .weak()
-                        .small(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "机器树选中：{name}（{reason}，已置灰）"
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                        if ui
+                            .small_button("从列表删除")
+                            .on_hover_text("把这台机器从机器列表移除（不影响远程主机/虚拟机本身）")
+                            .clicked()
+                        {
+                            app.confirm = Some(crate::app::ConfirmDialog {
+                                title: format!("删除机器 {name}"),
+                                body: format!("将从列表移除 {name}（不影响远程机器本身）。"),
+                                yes_label: "删除".into(),
+                                action: crate::app::ConfirmAction::DeleteMachine(sel.clone()),
+                            });
+                        }
+                    });
                 }
             }
         }
@@ -797,7 +951,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
              点本页「重测」手动检测一轮——连不上的移出下拉，恢复的自动回来"
         );
     }
-    ui.separator();
+    });
 
     let machine_sel = app.kvm.machine_sel.clone();
 
@@ -813,9 +967,22 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- 虚拟机清单 ----
     inventory_section(app, ui, &machine_sel);
-    ui.separator();
 
     let registry = app.registry.clone();
+    let host_machine = app.state.machine(&machine_sel).cloned();
+
+    // ---- 连跑勾选步骤（仅宿主机级、非破坏性白名单步骤）----
+    let batch_steps = host_machine
+        .as_ref()
+        .map(|m| kvm_selected_batch_steps(&registry, m))
+        .unwrap_or_default();
+    let batch_names: Vec<String> = batch_steps
+        .iter()
+        .filter_map(|sid| crate::steps::find_step(&registry, sid).map(|s| s.title.clone()))
+        .collect();
+
+    // KVM 非基础步骤按用途分组（顺序即界面展示顺序；组内保持注册表 order）；
+    // 不在清单里的未来 kvm-* 步骤兜底进「其他」，避免升级后凭空消失
     // 底部留 8px：滚动区顶到边界会盖住日志面板拖动条的命中区（同 K8s 管理页）
     egui::Frame::new()
         .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
@@ -826,30 +993,156 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             快照与克隆的详细参数展开卡片可见").weak().small(),
                 );
                 ui.add_space(2.0);
-                for step in &registry {
-                    if !step.id.starts_with("kvm-") {
-                        continue;
-                    }
-                    // 基础四步（硬件检查/os-variant/osinfo 库/安装 KVM）已移入装机向导：
-                    // 没装 KVM 的机器在 KVM 页根本选不进下拉，装 KVM 的入口必须在向导
-                    if crate::steps::builtin::is_kvm_basic_step(&step.id) {
-                        continue;
-                    }
-                    crate::ui::wizard::step_card(app, ui, &machine_sel.clone(), step);
-                    ui.add_space(4.0);
+                for (gtitle, ghint, steps) in kvm_grouped_steps(&registry) {
+                    let ids_in_group: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+                    crate::ui::wizard::fieldset(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(gtitle).strong().size(15.0));
+                            if let Some(m) = host_machine.as_ref() {
+                                let (done, total, badge, color) =
+                                    crate::ui::wizard::group_summary(m, &ids_in_group);
+                                ui.label(
+                                    egui::RichText::new(format!("{done}/{total} 完成"))
+                                        .color(color)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("（{badge}）")).color(color),
+                                );
+                            }
+                        });
+                        ui.label(egui::RichText::new(ghint).weak().small());
+                        ui.separator();
+
+                        // 连跑工具栏跟随「创建虚拟机」组（白名单步骤都在这里）
+                        if gtitle == "创建虚拟机" {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("连跑：").strong());
+                                ui.checkbox(&mut app.continue_on_fail, "失败继续");
+                                let hover = if batch_steps.is_empty() {
+                                    "先在下方步骤卡片左侧勾选可连跑的步骤（仅 预览云镜像 URL / 创建虚拟机 / 虚拟机列表 支持连跑；\
+                                     单台 VM 操作、改网络与销毁/卸载类步骤必须单步执行）"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "按顺序连跑：{}（失败策略跟随「失败继续」；白名单已排除破坏性/改网络/单台 VM 步骤）",
+                                        batch_names.join(" → ")
+                                    )
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !batch_steps.is_empty(),
+                                        egui::Button::new(format!(
+                                            "连跑勾选步骤（{}）",
+                                            batch_steps.len()
+                                        )),
+                                    )
+                                    .on_hover_text(hover)
+                                    .clicked()
+                                {
+                                    app.start_run_queue(&machine_sel, batch_steps.clone());
+                                }
+                                let queued =
+                                    app.run_queue.get(&machine_sel).map(|q| q.len()).unwrap_or(0);
+                                if queued > 0 {
+                                    ui.label(format!("队列 {queued} 步…"));
+                                    if ui.small_button("× 清空队列").clicked() {
+                                        app.run_queue.remove(&machine_sel);
+                                        app.queue_nofail_remove(&machine_sel);
+                                        app.finish_batch_if_idle();
+                                    }
+                                }
+                                let running =
+                                    app.running.get(&machine_sel).copied().unwrap_or(0);
+                                if running > 0
+                                    && ui.small_button(format!("停止全部作业({running})")).clicked()
+                                {
+                                    app.jobs.cancel_all_for_machine(&machine_sel);
+                                }
+                            });
+                            if !batch_names.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "已勾连跑顺序：{}",
+                                        batch_names.join(" → ")
+                                    ))
+                                    .weak()
+                                    .small(),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "复选框=选入连跑队列；仅 预览云镜像 URL / 创建虚拟机 / 虚拟机列表 可连跑，\
+                                     其余步骤（单台 VM 操作、改网络、销毁/卸载）需单步执行",
+                                )
+                                .weak()
+                                .small(),
+                            );
+                            ui.separator();
+                        }
+
+                        for step in steps {
+                            let reason = kvm_batch_disabled_reason(&step.id);
+                            crate::ui::wizard::step_card_batched(
+                                app,
+                                ui,
+                                &machine_sel,
+                                step,
+                                reason.is_none(),
+                                reason.unwrap_or(""),
+                            );
+                            ui.add_space(4.0);
+                        }
+                    });
                 }
             });
         });
 }
 
 fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
-    ui.horizontal(|ui| {
-        ui.heading("虚拟机清单");
+    let cached_vms = app.kvm.inventory.get(machine_sel).cloned();
+    // 失效登记：jump_via 指向本宿主机、但当前清单里找不到对应 VM 的机器
+    let stale_names: Vec<String> = cached_vms
+        .as_ref()
+        .map(|vms| {
+            let ids = stale_vm_machine_ids(&app.state.machines, machine_sel, vms);
+            app.state
+                .machines
+                .iter()
+                .filter(|m| ids.iter().any(|id| id == &m.id))
+                .map(|m| m.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::ui::wizard::fieldset(ui, |ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("虚拟机清单").strong().size(15.0));
         if app.kvm.inventory_loading {
             ui.spinner();
         }
         if ui.button("刷新").on_hover_text("virsh list + domstate + domifaddr + 磁盘大小 + df + 网桥列表").clicked() {
             refresh_inventory(app, machine_sel);
+        }
+        if !stale_names.is_empty()
+            && ui
+                .button(format!("清理失效登记（{}）", stale_names.len()))
+                .on_hover_text(format!(
+                    "以下机器以本宿主机为跳板，但当前 VM 清单里找不到同名/IP 的虚拟机（多半是之前删除 VM 时遗留的）：\n{}",
+                    stale_names.join("、")
+                ))
+                .clicked()
+        {
+            app.confirm = Some(crate::app::ConfirmDialog {
+                title: "清理失效的 VM 机器登记".into(),
+                body: format!(
+                    "以下机器登记的 VM 在本宿主机当前清单里已不存在：\n{}\n\n仅从本工具机器列表移除（连同 K8s 成员归属与创建凭据），不影响宿主机及上面的虚拟机。",
+                    stale_names.join("、")
+                ),
+                yes_label: "移除登记".into(),
+                action: crate::app::ConfirmAction::CleanupStaleVmMachines(
+                    machine_sel.to_string(),
+                ),
+            });
         }
         ui.label(egui::RichText::new("NAT 网段（默认 192.168.122.x）只能从宿主机访问，可用「修改 NAT 网段」步骤调整；桥接 VM 的 IP 可直接进内网").weak());
     });
@@ -864,7 +1157,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
         }
     }
 
-    let Some(vms) = app.kvm.inventory.get(machine_sel).cloned() else {
+    let Some(vms) = cached_vms else {
         ui.label(egui::RichText::new("（未加载，点「刷新」获取；virsh 不可用时先在装机向导执行「安装 KVM」）").weak());
         return;
     };
@@ -1035,6 +1328,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                 });
         });
     ui.add_space(2.0);
+    });
 }
 
 // ---------- 控制台窗口 ----------
@@ -1531,6 +1825,245 @@ pub(crate) fn upsert_vm_machine(
     id
 }
 
+/// 找出与宿主机上某台 VM 关联的已登记 Machine：jump_via 指向该宿主机，且
+/// 名字与 VM 名一致、或 IP 与清单里的 VM IP 一致（改名/换 IP 都能认出来）。
+pub(crate) fn linked_vm_machine_ids(
+    machines: &[crate::model::Machine],
+    host_machine_id: &str,
+    vm_name: &str,
+    vm_ip: &str,
+) -> Vec<String> {
+    machines
+        .iter()
+        .filter(|m| {
+            m.jump_via.as_deref() == Some(host_machine_id)
+                && ((!vm_ip.is_empty() && plain_ip(&m.host) == vm_ip) || m.name == vm_name)
+        })
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+/// 数据层联动清理：VM 被销毁后移除对应 Machine（连同 cluster_id，K8s 管理成员表
+/// 随之消失）和创建时记录的凭据；返回被移除的机器名。
+pub(crate) fn unlink_destroyed_vm(
+    state: &mut crate::model::AppState,
+    host_machine_id: &str,
+    vm_name: &str,
+    vm_ip: &str,
+) -> Vec<String> {
+    let ids = linked_vm_machine_ids(&state.machines, host_machine_id, vm_name, vm_ip);
+    let mut removed = Vec::new();
+    if !ids.is_empty() {
+        state.machines.retain(|m| {
+            let drop_m = ids.iter().any(|id| id == &m.id);
+            if drop_m {
+                removed.push(m.name.clone());
+            }
+            !drop_m
+        });
+    }
+    state
+        .vm_created_creds
+        .retain(|c| !(c.host_machine_id == host_machine_id && c.vm_name == vm_name));
+    removed
+}
+
+/// kvm-destroy 成功后清理与这台 VM 的全部联动：机器树/K8s 成员（数据层见
+/// unlink_destroyed_vm）、选中与日志/队列会话、清单缓存里该行、控制台窗口。
+/// 返回被移除的机器名。
+pub(crate) fn cleanup_after_vm_destroy(
+    app: &mut App,
+    host_machine_id: &str,
+    vm_name: &str,
+) -> Vec<String> {
+    let vm_name = vm_name.trim();
+    if vm_name.is_empty() {
+        return Vec::new();
+    }
+    let vm_ip = app
+        .kvm
+        .inventory
+        .get(host_machine_id)
+        .and_then(|vms| vms.iter().find(|v| v.name == vm_name))
+        .map(|v| plain_ip(&v.ip).to_string())
+        .unwrap_or_default();
+    let removed_ids =
+        linked_vm_machine_ids(&app.state.machines, host_machine_id, vm_name, &vm_ip);
+    let creds_before = app.state.vm_created_creds.len();
+    let removed = unlink_destroyed_vm(&mut app.state, host_machine_id, vm_name, &vm_ip);
+    let mut changed = !removed.is_empty() || app.state.vm_created_creds.len() != creds_before;
+
+    for id in &removed_ids {
+        app.run_queue.remove(id);
+        app.logs.remove(id);
+        app.running.remove(id);
+        app.kvm.tree_expanded.remove(id);
+        // 连接池里的会话也丢掉，避免留下指向已删机器的旧连接
+        let pool = app.pool.clone();
+        let id2 = id.clone();
+        app.jobs.spawn_future(async move { pool.drop_machine(&id2).await });
+    }
+    if app
+        .selected
+        .as_deref()
+        .is_some_and(|s| removed_ids.iter().any(|id| id == s))
+    {
+        // 选中的 VM 机器被移除：切回宿主机本身，界面不至于停在空目标上
+        app.selected = Some(host_machine_id.to_string());
+        app.log_view_machine = Some(host_machine_id.to_string());
+        changed = true;
+    }
+    if app
+        .kvm
+        .console
+        .as_ref()
+        .is_some_and(|c| c.machine_id == host_machine_id && c.vm == vm_name)
+    {
+        app.kvm.console = None;
+        changed = true;
+    }
+    if let Some(vms) = app.kvm.inventory.get_mut(host_machine_id) {
+        let before = vms.len();
+        vms.retain(|v| v.name != vm_name);
+        if vms.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        app.mark_dirty();
+    }
+    removed
+}
+
+/// 在宿主机当前 VM 清单里已找不到对应虚拟机的子机器：jump_via 指向该宿主机，
+/// 但名字与 IP 都不匹配清单里的任何一台 VM（多半是早期删除 VM 时遗留的登记）。
+/// 被清理机器的下级子机（以它为跳板）也一并视为失效，迭代到不再新增。
+pub(crate) fn stale_vm_machine_ids(
+    machines: &[crate::model::Machine],
+    host_machine_id: &str,
+    vms: &[VmInfo],
+) -> Vec<String> {
+    let mut stale: Vec<String> = machines
+        .iter()
+        .filter(|m| {
+            m.id != host_machine_id
+                && m.jump_via.as_deref() == Some(host_machine_id)
+                && !vms.iter().any(|v| {
+                    v.name == m.name
+                        || (!plain_ip(&v.ip).is_empty()
+                            && plain_ip(&v.ip) == plain_ip(&m.host))
+                })
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    loop {
+        let before = stale.len();
+        for m in machines {
+            if !stale.contains(&m.id)
+                && m
+                    .jump_via
+                    .as_deref()
+                    .is_some_and(|p| stale.iter().any(|id| id == p))
+            {
+                stale.push(m.id.clone());
+            }
+        }
+        if stale.len() == before {
+            break;
+        }
+    }
+    stale
+}
+
+/// 数据层：按 machine id 移除登记机器（连同创建凭据记录），返回被移除的机器名。
+pub(crate) fn remove_vm_machines(
+    state: &mut crate::model::AppState,
+    host_machine_id: &str,
+    ids: &[String],
+) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    state.machines.retain(|m| {
+        let drop_m = ids.iter().any(|id| id == &m.id);
+        if drop_m {
+            names.push(m.name.clone());
+        }
+        !drop_m
+    });
+    state.vm_created_creds.retain(|c| {
+        !(c.host_machine_id == host_machine_id && names.iter().any(|n| n == &c.vm_name))
+    });
+    names
+}
+
+/// 移除机器后的界面状态清理：队列/日志/运行计数/机器树展开/连接池/选中项。
+fn clear_removed_machine_ui(
+    app: &mut App,
+    host_machine_id: &str,
+    ids: &[String],
+    changed: &mut bool,
+) {
+    for id in ids {
+        app.run_queue.remove(id);
+        app.logs.remove(id);
+        app.running.remove(id);
+        app.kvm.tree_expanded.remove(id);
+        let pool = app.pool.clone();
+        let id2 = id.clone();
+        app.jobs.spawn_future(async move { pool.drop_machine(&id2).await });
+    }
+    if app
+        .selected
+        .as_deref()
+        .is_some_and(|s| ids.iter().any(|id| id == s))
+    {
+        app.selected = Some(host_machine_id.to_string());
+        app.log_view_machine = Some(host_machine_id.to_string());
+        *changed = true;
+    } else if app
+        .log_view_machine
+        .as_deref()
+        .is_some_and(|s| ids.iter().any(|id| id == s))
+    {
+        app.log_view_machine = app.selected.clone();
+        *changed = true;
+    }
+}
+
+/// 清理宿主机清单里已不存在的 VM 登记（早期删除 VM 后遗留在机器树/下拉里的
+/// vm1 等）：数据层 + 选中/日志/连接池 + 控制台窗口。返回被移除的机器名。
+pub(crate) fn cleanup_stale_vm_machines(app: &mut App, host_machine_id: &str) -> Vec<String> {
+    let Some(vms) = app.kvm.inventory.get(host_machine_id).cloned() else {
+        return Vec::new();
+    };
+    let ids = stale_vm_machine_ids(&app.state.machines, host_machine_id, &vms);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let names_before: Vec<String> = app
+        .state
+        .machines
+        .iter()
+        .filter(|m| ids.iter().any(|id| id == &m.id))
+        .map(|m| m.name.clone())
+        .collect();
+    let removed = remove_vm_machines(&mut app.state, host_machine_id, &ids);
+    let mut changed = !removed.is_empty();
+    clear_removed_machine_ui(app, host_machine_id, &ids, &mut changed);
+    if app.kvm.console.as_ref().is_some_and(|c| {
+        c.machine_id == host_machine_id && names_before.iter().any(|n| n == &c.vm)
+    }) {
+        app.kvm.console = None;
+        changed = true;
+    }
+    if changed {
+        app.mark_dirty();
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1701,6 +2234,22 @@ vm4|shut off|||N/A
     }
 
     #[test]
+    fn parse_os_variants_tolerates_trailing_commas() {
+        // 真机踩过的坑（91-log.txt）：没装 osinfo-tools 的宿主机走 virt-install 4.x，
+        // --osinfo list 每行是 "id, 别名"；v1.17 脚本只取行首字段，带别名的 ID
+        // 全拖着尾逗号——almalinux 没别名幸存，ubuntu 整族被 GUI 校验挡掉。
+        // v1.18 脚本会拆干净，但 GUI 端也要兜底清洗旧脚本/自定义脚本的输出
+        let out = "---OSIDS---\nalmalinux10\nubuntu-lts-latest,\nubuntu25.10,\nubuntu25.04,\n---END---\n";
+        assert_eq!(
+            parse_os_variants(out),
+            vec!["almalinux10", "ubuntu-lts-latest", "ubuntu25.10", "ubuntu25.04"]
+        );
+        // 块缺失时的旧脚本回退路径：同样从 "id, 别名" 行取回主 ID
+        let legacy = "ubuntu24.04, ubuntunoble\nalmalinux9 | AlmaLinux 9 | 9\n";
+        assert_eq!(parse_os_variants(legacy), vec!["ubuntu24.04", "almalinux9"]);
+    }
+
+    #[test]
     fn parse_os_variants_three_formats_and_banners() {
         // osinfo-query 表格 + 横幅行（应全部过滤）
         let out = "== OS variants (-o) known to this host, common families ==\n\
@@ -1790,7 +2339,149 @@ vm4|shut off|||N/A
         assert!(!is_kvm_host(&machine_for_host_filter("ubuntu", None)));
     }
 
+    #[test]
+    fn unlink_destroyed_vm_removes_linked_machine_and_cluster_membership() {
+        use crate::model::{AppState, Machine, Role};
+        let mut st = AppState::default();
+        let mut host = Machine::new("host", "192.168.40.241");
+        host.id = "h".into();
+        let mut vm1 = Machine::new("vm1", "192.168.122.10");
+        vm1.id = "vm1".into();
+        vm1.jump_via = Some("h".into());
+        vm1.role = Role::Worker;
+        vm1.cluster_id = Some("c1".into());
+        let mut vm2 = Machine::new("vm2", "192.168.122.11");
+        vm2.id = "vm2".into();
+        vm2.jump_via = Some("h".into());
+        vm2.cluster_id = Some("c1".into());
+        // 同名但挂在别的宿主机下：不能误删
+        let mut other = Machine::new("vm1", "10.0.0.9");
+        other.id = "other".into();
+        other.jump_via = Some("h2".into());
+        st.machines = vec![host, vm1, vm2, other];
+        st.vm_created_creds.push(crate::model::VmCreatedCred {
+            host_machine_id: "h".into(),
+            vm_name: "vm1".into(),
+            ..Default::default()
+        });
+        st.vm_created_creds.push(crate::model::VmCreatedCred {
+            host_machine_id: "h".into(),
+            vm_name: "vm2".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            linked_vm_machine_ids(&st.machines, "h", "vm1", "192.168.122.10"),
+            vec!["vm1"]
+        );
+        let removed = unlink_destroyed_vm(&mut st, "h", "vm1", "192.168.122.10");
+        assert_eq!(removed, vec!["vm1"]);
+        assert!(st.machine("vm1").is_none(), "registered VM machine removed");
+        assert!(st.machine("vm2").is_some(), "sibling VM stays");
+        assert!(st.machine("other").is_some(), "same-name machine on another host stays");
+        assert_eq!(st.vm_created_creds.len(), 1, "only this VM's created cred removed");
+        assert_eq!(st.vm_created_creds[0].vm_name, "vm2");
+    }
+
+    // 早期删除 VM 时遗留的 vm1 等登记：清单刷新后应被识别为失效并可清理；
+    // 还在清单里的 VM（按名字或 IP 匹配）与其他宿主机的子机不能误删
+    #[test]
+    fn stale_vm_machine_ids_finds_orphans_and_cleans_nested() {
+        use crate::model::{AppState, Machine};
+        let mut st = AppState::default();
+        let mut host = Machine::new("host", "192.168.40.241");
+        host.id = "h".into();
+        let mut vm1 = Machine::new("vm1", "192.168.122.10");
+        vm1.id = "vm1".into();
+        vm1.jump_via = Some("h".into());
+        let mut renamed = Machine::new("mybox", "192.168.122.12");
+        renamed.id = "renamed".into();
+        renamed.jump_via = Some("h".into());
+        let mut vm2 = Machine::new("vm2", "192.168.122.11");
+        vm2.id = "vm2".into();
+        vm2.jump_via = Some("h".into());
+        vm2.cluster_id = Some("c1".into());
+        let mut nested = Machine::new("x1", "192.168.122.20");
+        nested.id = "x1".into();
+        nested.jump_via = Some("vm2".into());
+        let mut other = Machine::new("vm9", "10.0.0.9");
+        other.id = "other".into();
+        other.jump_via = Some("h2".into());
+        st.machines = vec![host, vm1, renamed, vm2, nested, other];
+
+        let vms = vec![
+            VmInfo {
+                name: "vm1".into(),
+                state: "running".into(),
+                ip: "192.168.122.10/24".into(),
+                mac: String::new(),
+                disk: String::new(),
+            },
+            VmInfo {
+                name: "vm3".into(),
+                state: "shut off".into(),
+                ip: "192.168.122.12/24".into(),
+                mac: String::new(),
+                disk: String::new(),
+            },
+        ];
+        let ids = stale_vm_machine_ids(&st.machines, "h", &vms);
+        assert!(ids.contains(&"vm2".to_string()), "deleted VM machine is stale");
+        assert!(ids.contains(&"x1".to_string()), "child of stale machine is stale");
+        assert!(!ids.contains(&"vm1".to_string()), "live VM machine kept by name");
+        assert!(!ids.contains(&"renamed".to_string()), "live VM machine kept by IP");
+        assert!(!ids.contains(&"other".to_string()), "other host's child kept");
+
+        let removed = remove_vm_machines(&mut st, "h", &ids);
+        assert!(removed.contains(&"vm2".to_string()) && removed.contains(&"x1".to_string()));
+        assert!(st.machine("vm1").is_some());
+        assert!(st.machine("renamed").is_some());
+        assert!(st.machine("other").is_some());
+        assert!(st.machine("vm2").is_none());
+        assert!(st.machine("x1").is_none());
+    }
+
     // "未列入"只点名与 KVM 有关的机器：去掉发行版过滤后，普通机器不能再进这一行
+    #[test]
+    fn kvm_batch_whitelist_excludes_dangerous_and_per_vm_steps() {
+        use super::{kvm_batch_disabled_reason, kvm_selected_batch_steps, kvm_step_batchable};
+        use crate::steps::builtin;
+
+        for sid in ["kvm-img-url", "kvm-create", "kvm-list"] {
+            assert!(kvm_step_batchable(sid), "{sid} should be batchable");
+        }
+        for sid in [
+            "kvm-destroy",
+            "kvm-uninstall",
+            "kvm-bridge",
+            "kvm-natrange",
+            "kvm-unbridge",
+            "kvm-start",
+            "kvm-stop",
+            "kvm-snapshot",
+            "kvm-clone",
+        ] {
+            assert!(!kvm_step_batchable(sid), "{sid} must not be batchable");
+            assert!(kvm_batch_disabled_reason(sid).is_some(), "{sid} needs a reason");
+        }
+        let reg = builtin::builtin_steps();
+        let mut m = crate::model::Machine::new("h", "10.0.0.1");
+        for sid in [
+            "kvm-img-url",
+            "kvm-create",
+            "kvm-list",
+            "kvm-destroy",
+            "kvm-bridge",
+            "kvm-start",
+        ] {
+            m.enabled_steps.insert(sid.into());
+        }
+        assert_eq!(
+            kvm_selected_batch_steps(&reg, &m),
+            vec!["kvm-img-url", "kvm-create", "kvm-list"],
+            "registry order, whitelist only"
+        );
+    }
+
     #[test]
     fn not_ready_lists_only_kvm_related_machines() {
         use std::collections::BTreeMap;
@@ -1828,5 +2519,30 @@ vm4|shut off|||N/A
 
         // 从未探测过的 → 不列
         assert_eq!(kvm_not_ready_reason(&failed, &machine_for_host_filter("ubuntu", None)), None);
+    }
+
+    #[test]
+    fn kvm_step_groups_cover_all_non_basic_steps_once() {
+        use super::{kvm_grouped_steps, kvm_step_batchable};
+        use crate::steps::builtin;
+        let reg = builtin::builtin_steps();
+        let groups = kvm_grouped_steps(&reg);
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, _, steps) in &groups {
+            for s in steps {
+                assert!(seen.insert(s.id.clone()), "{} appears in multiple groups", s.id);
+                assert!(!builtin::is_kvm_basic_step(&s.id), "{} is a wizard step", s.id);
+            }
+        }
+        for s in &reg {
+            if s.id.starts_with("kvm-") && !builtin::is_kvm_basic_step(&s.id) {
+                assert!(seen.contains(&s.id), "{} missing from KVM step groups", s.id);
+            }
+        }
+        let create_group = groups.iter().find(|(t, _, _)| *t == "创建虚拟机").unwrap();
+        assert!(create_group.2.iter().any(|s| s.id == "kvm-create"));
+        for s in &create_group.2 {
+            assert!(kvm_step_batchable(&s.id), "创建虚拟机 group only has batchable steps");
+        }
     }
 }

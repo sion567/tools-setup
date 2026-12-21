@@ -1093,17 +1093,62 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
 fn run_confirm(app: &mut App, action: ConfirmAction) {
     match action {
         ConfirmAction::DeleteMachine(id) => {
+            let jump_parent = app
+                .state
+                .machine(&id)
+                .and_then(|m| m.jump_via.clone());
+            let deleted_name = app
+                .state
+                .machine(&id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
             app.state.machines.retain(|m| m.id != id);
+            if let Some(parent) = &jump_parent {
+                app.state
+                    .vm_created_creds
+                    .retain(|c| !(c.host_machine_id == *parent && c.vm_name == deleted_name));
+            }
             app.run_queue.remove(&id);
             app.logs.remove(&id);
             app.running.remove(&id);
+            app.kvm.tree_expanded.remove(&id);
+            app.kvm.probe_failed.remove(&id);
+            app.kvm.inventory.remove(&id);
+            app.kvm.inventory_at.remove(&id);
+            app.kvm.storage.remove(&id);
+            app.kvm.bridges.remove(&id);
             if app.selected.as_deref() == Some(id.as_str()) {
-                app.selected = app.state.machines.first().map(|m| m.id.clone());
+                app.selected = jump_parent
+                    .clone()
+                    .filter(|p| app.state.machine(p).is_some())
+                    .or_else(|| app.state.machines.first().map(|m| m.id.clone()));
+                app.log_view_machine = app.selected.clone();
+                crate::ui::kvm::sync_host_from_selected(app);
+            } else if app.log_view_machine.as_deref() == Some(id.as_str()) {
+                app.log_view_machine = app.selected.clone();
+            }
+            if app
+                .kvm
+                .console
+                .as_ref()
+                .is_some_and(|c| c.machine_id == id)
+            {
+                app.kvm.console = None;
             }
             let pool = app.pool.clone();
             app.jobs.spawn_future(async move { pool.drop_machine(&id).await });
             app.mark_dirty();
             app.toast("机器已删除");
+        }
+        ConfirmAction::CleanupStaleVmMachines(host_id) => {
+            let removed = crate::ui::kvm::cleanup_stale_vm_machines(app, &host_id);
+            if removed.is_empty() {
+                app.toast("没有需要清理的失效登记");
+            } else {
+                let msg = format!("已清理失效 VM 登记：{}", removed.join("、"));
+                app.toast(msg.clone());
+                app.push_log(&host_id, &format!("[ok] {msg}\n"));
+            }
         }
         ConfirmAction::CleanThenRun => {
             if let Some((mid, orig)) = app.pending_step.take() {

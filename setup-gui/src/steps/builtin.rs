@@ -913,7 +913,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）；\
+            description: "缺 containerd 时自动安装（无需先装 Docker；优先发行版仓库，缺包回退 docker-ce 源 containerd.io）；\
+                SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）；\
                 机器配过代理时自动注入 containerd 拉镜像代理，kubeadm init 拉镜像不再超时".into(),
             native: false,
         },

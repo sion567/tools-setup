@@ -195,6 +195,14 @@ GUI 侧：向导新增「时间同步 (chrony)」步骤（order 12，紧跟静�
 探测命令带 `---TIME---` 段，属性面板与巡检都会显示「时间: 时区 · 已同步/未同步」——
 K8s/etcd 对时钟敏感，装集群前建议先跑本步。
 
+## kvm-setup.sh v1.18：oslist 兼容 virt-install 4.x 的别名格式
+
+没装 osinfo-tools 的宿主机（Ubuntu 服务器常见）oslist 走 `virt-install --osinfo list`，
+输出是每行 `id, 别名, 别名`——v1.17 的 `emit_osids` 只取行首字段，带别名的 ID 全部
+拖着尾逗号（`ubuntu25.10,`），GUI 端校验不过，almalinux/centos/rocky（无别名）幸存、
+ubuntu 整族从候选里消失。v1.18 起按逗号拆开逐个输出（别名也是合法 `-o` 值）；
+GUI 的 `parse_os_variants` 也兜底清洗 token 尾部的 `,`/`:`，旧脚本输出照样能救回来。
+
 ## kvm-setup.sh v1.17：清单与 oslist 的机器可读契约
 
 - 新增只读子命令 `inventory`：`名称|状态|IP|MAC|磁盘占用` 每台一行 + 存储行 + 网桥列表，
@@ -205,6 +213,11 @@ K8s/etcd 对时钟敏感，装集群前建议先跑本步。
   不再只认默认目录的同名文件
 - `oslist` 末尾追加 `---OSIDS---` 块（每行一个常用 os-variant 短 ID）：创建虚拟机的
   下拉候选直接读它，不再靠 GUI 猜三种工具的输出格式（旧格式仍兼容）
+- 后续 GUI 侧调整：os-variant 候选改为随 state.json 落盘（重启后下拉候选仍在，
+  不必每次先重跑 oslist）；「创建虚拟机」卡片的 os-variant 下拉旁有「刷新候选」按钮
+  （直接重跑 oslist，不用回装机向导）；可搜索下拉的过滤词在弹层关闭时清空
+  （此前残留的过滤词会把候选悄悄筛得只剩几条，看着像"少了 ubuntu"），
+  当前值不在候选里时只在弹层里弱提示，不再插一条"xxx（当前值）"占着列表第一行
 
 ## kvm-setup.sh v1.13：默认云镜像按 os-variant 自动选择
 
@@ -240,9 +253,12 @@ proxy may be needed): URL` 与文件大小，URL 不可达（404/断网）当场
   装出错误系统"。centos6/7 官方 cloud.centos.org 还留有 GenericCloud（服务不稳定），
   手填 URL 仍可装；centos5 连云镜像都不存在（pre-cloud-init，密码注入也不工作），只能 ISO
 
-国内源探测失败（`wget --spider`）自动回退官方源；`--cloud` 手动指定 URL 不做回退。
+国内源探测按「直连优先，直连不通再走代理」选路线（纯代理内网没有直接出口，只试直连
+会每次都误回退官方源；代理若对国内源返回 403 探测同样失败，仍会安全回退）；
+两条路都不通时回退官方源；`--cloud` 手动指定 URL 不做回退（同样会先探测路线）。
 无论默认还是手填，执行日志里都会有一行来源标签，一眼可判：
 `[info] cloud image (CN mirror, direct): https://mirrors...` = 国内源直连；
+`[info] cloud image (CN mirror, via proxy): https://mirrors...` = 国内源经代理；
 `[info] cloud image (OFFICIAL, proxy may be needed): ...` = 官方源（内网需代理）。
 登录密码：填了就用填的（经 stdin 传给脚本的 `--pass-stdin`，不出现在命令行上），留空才随机 16 位生成；
 创建完成后账号密码自动记入「记录凭据」。脚本把密码放在 `---RESULT-BEGIN---` 结果块里回传，

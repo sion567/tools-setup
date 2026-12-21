@@ -101,7 +101,7 @@ pkg_upgrade() {
 
 # 从 /etc/environment 读代理（setup-proxy.sh 写入的；sudo 会丢 export）
 env_proxy() {
-    grep -E '^https_proxy=' /etc/environment 2>/dev/null | head -n1 \
+    grep -m1 -E '^https_proxy=' /etc/environment 2>/dev/null \
         | sed -E 's/^[^=]+=?"?([^"]*)"?.*/\1/'
 }
 
@@ -442,16 +442,52 @@ do_k8s_update() {
     echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
 }
 
-# containerd 缺失时自动补齐：K8s 组按设计不强制依赖 Docker 组，
-# 先试发行版自带的 containerd 包，缺包再退到 docker-ce 源的 containerd.io。
-ensure_containerd() {
-    command -v containerd >/dev/null 2>&1 && return 0
+# containerd 版本号（如 1.7.29 / 2.1.4），解析失败输出空
+containerd_version() {
+    command -v containerd >/dev/null 2>&1 || return 0
+    containerd --version 2>/dev/null | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                v = $i
+                sub(/^v/, "", v)
+                if (!found && v ~ /^[0-9]+\.[0-9]+/) { ver = v; found = 1 }
+            }
+        }
+        END { if (found) print ver }
+    '
+}
 
-    echo "containerd not found; installing it ..."
-    if "$(PKG)" install -y containerd >/dev/null 2>&1 \
-        && command -v containerd >/dev/null 2>&1; then
-        echo "[ok] installed containerd from distro repo"
-        return 0
+# kubeadm 需要 CRI v1 runtime API（老发行版仓库里 containerd 1.4/1.5 只有 v1alpha2，
+# 会报 unknown service runtime.v1.RuntimeService）；这里要求 >= 1.7 更稳。
+containerd_version_ok() {
+    local v major minor
+    v=$(containerd_version)
+    [ -n "$v" ] || return 1
+    major=${v%%.*}
+    minor=${v#*.}; minor=${minor%%.*}
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+    (( major > 1 || (major == 1 && minor >= 7) ))
+}
+
+# containerd 缺失或版本过旧时自动补齐：K8s 组按设计不强制依赖 Docker 组，
+# 先试发行版自带的 containerd 包（要求版本达标），缺包/过旧再退到 docker-ce 源的 containerd.io。
+ensure_containerd() {
+    if command -v containerd >/dev/null 2>&1; then
+        if containerd_version_ok; then
+            return 0
+        fi
+        echo "containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+    else
+        echo "containerd not found; installing it ..."
+        if "$(PKG)" install -y containerd >/dev/null 2>&1 \
+            && command -v containerd >/dev/null 2>&1 \
+            && containerd_version_ok; then
+            echo "[ok] installed containerd from distro repo ($(containerd_version))"
+            return 0
+        fi
+        if command -v containerd >/dev/null 2>&1; then
+            echo "distro containerd $(containerd_version) is too old for CRI v1 (need >= 1.7)"
+        fi
     fi
 
     MIRROR="${MIRROR:-mirrors.aliyun.com}"
@@ -463,10 +499,86 @@ ensure_containerd() {
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
     "$(PKG)" makecache
+    if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
+        echo "Removing old distro containerd before installing containerd.io ..."
+        "$(PKG)" remove -y containerd >/dev/null 2>&1 || true
+    fi
     "$(PKG)" install -y containerd.io
     command -v containerd >/dev/null 2>&1 \
         || die "containerd still not found after installing containerd.io"
-    echo "[ok] installed containerd.io from docker-ce repo"
+    containerd_version_ok \
+        || die "containerd $(containerd_version) is still too old for CRI v1 (need >= 1.7)"
+    echo "[ok] installed containerd.io from docker-ce repo ($(containerd_version))"
+}
+
+# containerd 2.x（config version 3）的默认配置在 io.containerd.cri.v1.images.registry
+# 里带 config_path；它与 do_runtime 追加的 registry.mirrors 互斥，会报
+#   invalid cri image config: `mirrors` cannot be set when `config_path` is provided
+# 使 images 插件 error，进而 io.containerd.grpc.v1.cri 也 error（runtime 插件却仍 ok），
+# 表现为 unknown service runtime.v1.RuntimeService。这里把该段 config_path 清空。
+fix_containerd_v3_mirror_conflict() {
+    local cfg="$1"
+    grep -q 'io.containerd.cri.v1.images' "$cfg" || return 0
+    awk '
+        /^[[:space:]]*\[.*io\.containerd\.cri\.v1\.images.*\.registry\][[:space:]]*$/ { in_reg = 1; print; next }
+        in_reg && /^[[:space:]]*\[/ { in_reg = 0 }
+        in_reg && /^[[:space:]]*config_path[[:space:]]*=/ {
+            match($0, /^[[:space:]]*/)
+            print substr($0, RSTART, RLENGTH) "config_path = \"\""
+            next
+        }
+        { print }
+    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+}
+
+# 校验 CRI v1 runtime API 确实可用：kubeadm preflight 会通过 runtime.v1.RuntimeService
+# 连接 containerd，版本过旧（<1.6 只有 v1alpha2）、插件被禁用或加载失败都会报
+# "unknown service runtime.v1.RuntimeService"。优先用 crictl 直接打 CRI（与 kubeadm 同路径），
+# 没装 cri-tools 时退回 ctr 插件表（且只认 runtime 插件，不能拿 images 插件当通过）。
+verify_containerd_cri() {
+    local endpoint="unix:///var/run/containerd/containerd.sock"
+    local i out=""
+    if command -v crictl >/dev/null 2>&1; then
+        local cri_err=""
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            if cri_err=$(crictl --runtime-endpoint "$endpoint" info 2>&1 >/dev/null); then
+                echo "[ok] containerd CRI plugin active ($(containerd_version))"
+                return 0
+            fi
+            sleep 1
+        done
+        echo "[ERROR] CRI v1 API not usable at $endpoint (kubeadm would fail with unknown service runtime.v1.RuntimeService)" >&2
+        printf '%s\n' "$cri_err" | tail -n 5 >&2 || true
+    else
+        command -v ctr >/dev/null 2>&1 || return 0
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            out=$(ctr plugins ls 2>/dev/null || true)
+            if printf '%s\n' "$out" | awk '
+                $1 == "io.containerd.cri.v1" && $2 == "runtime" && $NF == "ok" { ok = 1 }
+                $1 == "io.containerd.grpc.v1" && $2 == "cri" && $NF == "ok" { ok = 1 }
+                END { exit(ok ? 0 : 1) }
+            '; then
+                echo "[ok] containerd CRI plugin active ($(containerd_version))"
+                return 0
+            fi
+            sleep 1
+        done
+        echo "[ERROR] containerd CRI runtime plugin is not active (kubeadm would fail with unknown service runtime.v1.RuntimeService)" >&2
+    fi
+    if command -v ctr >/dev/null 2>&1; then
+        echo "--- ctr plugins ls (cri) ---" >&2
+        ctr plugins ls 2>&1 | grep -i 'cri' >&2 || true
+    fi
+    if [ -f /etc/containerd/config.toml ]; then
+        echo "--- /etc/containerd/config.toml (disabled_plugins/cri) ---" >&2
+        grep -nE 'disabled_plugins|cri' /etc/containerd/config.toml >&2 | head -n 20 || true
+    fi
+    if command -v journalctl >/dev/null 2>&1; then
+        echo "--- journalctl -u containerd (cri/errors) ---" >&2
+        journalctl -u containerd -n 100 --no-pager 2>/dev/null \
+            | grep -iE 'failed to load plugin|cri|level=(error|fatal)' | tail -n 10 >&2 || true
+    fi
+    return 1
 }
 
 # ---------- runtime: containerd 配置 ----------
@@ -477,6 +589,9 @@ do_runtime() {
 
     mkdir -p /etc/containerd
     containerd config default > /etc/containerd/config.toml
+    # 某些发行版/旧模板会显式禁用 CRI 插件（disabled_plugins = ["cri"]），
+    # 会让 kubeadm 报 unknown service runtime.v1.RuntimeService；强制清空禁用列表
+    sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' /etc/containerd/config.toml
     sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
     sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
 
@@ -484,6 +599,7 @@ do_runtime() {
     # 内网代理到不了）——给 registry.k8s.io 配 aliyun 映射，改写后的拉取也落到可达仓库
     plugin_key='io.containerd.grpc.v1.cri'
     grep -q 'io.containerd.cri.v1.images' /etc/containerd/config.toml && plugin_key='io.containerd.cri.v1.images'
+    fix_containerd_v3_mirror_conflict /etc/containerd/config.toml
     grep -q 'registry.mirrors."registry.k8s.io"' /etc/containerd/config.toml || cat >> /etc/containerd/config.toml <<EOF
 
 [plugins."$plugin_key".registry.mirrors."registry.k8s.io"]
@@ -526,11 +642,14 @@ EOF
         echo "[ok] containerd proxy -> /etc/systemd/system/containerd.service.d/proxy.conf (from /etc/environment)"
     fi
 
+    systemctl daemon-reload || true
+    systemctl enable containerd >/dev/null 2>&1 || true
     systemctl restart containerd
     if systemctl is-active --quiet docker; then
         systemctl restart docker
         echo "(docker restarted to re-attach to containerd)"
     fi
+    verify_containerd_cri || exit 1
     echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
     echo "Next: sudo bash $0 init"
 }
@@ -613,6 +732,7 @@ do_init() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
+    verify_containerd_cri || die "containerd CRI is not ready - run: sudo bash $0 runtime first"
     local advertise="" cidr="10.244.0.0/16" hostname=""
     local disable_swap=0 disable_fw=0 selinux=0
     while [ $# -gt 0 ]; do
@@ -686,7 +806,7 @@ do_init() {
     echo "[ok] control plane initialized. Next:"
     echo "  1) sudo bash $0 cni      (flannel | calico)"
     echo "  2) kubectl get nodes     (Ready after CNI)"
-    echo "  3) workers: mirror + docker + k8s + runtime, then: sudo bash $0 join"
+    echo "  3) workers: mirror + k8s + runtime (docker optional), then: sudo bash $0 join"
 }
 
 # ---------- cni: 网络插件（flannel 默认 / calico 生产可选） ----------
@@ -835,7 +955,7 @@ do_join() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
-    echo "Run this ON EACH WORKER node (workers need: mirror + docker + k8s + runtime):"
+    echo "Run this ON EACH WORKER node (workers need: mirror + k8s + runtime; docker optional):"
     kubeadm token create --print-join-command
 }
 
@@ -895,7 +1015,7 @@ Usage: sudo bash setup-rhel.sh <action> [options]
   reset [-y]           destroy the cluster on this node
   version | help
 
-Typical flow: mirror -> docker -> k8s -> runtime -> init -> cni -> status
+Typical flow: mirror -> k8s -> runtime -> init -> cni -> status   (add docker only if you need Docker)
 EOF
 }
 

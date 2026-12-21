@@ -436,6 +436,12 @@ pub struct AppState {
     pub patrol: PatrolConfig,
     /// K8s 版本窗口缓存（探测是手动的，不做启动自动联网）
     pub k8s_series_cache: Option<K8sSeriesCache>,
+    /// machine_id -> kvm-oslist 解析出的 os-variant 候选（「创建虚拟机」os-variant
+    /// 下拉的候选）。落盘随 state.json：重启后候选仍在，不必每次先重跑 oslist
+    /// （oslist 要上传脚本并查询 osinfo-db，纯粹是重复劳动）
+    pub kvm_os_variants: BTreeMap<String, Vec<String>>,
+    /// machine_id -> 候选最近一次 oslist 的 Unix 秒；下拉旁的提示用它标注新旧
+    pub kvm_os_variants_at: BTreeMap<String, i64>,
 }
 
 impl AppState {
@@ -688,6 +694,30 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         let again: AppState = serde_json::from_str(&json).unwrap();
         assert_eq!(again.machines[0].id, "m1");
+    }
+
+    // os-variant 候选随 state.json 落盘：重启（重新 load）后下拉候选仍在；
+    // 旧文件没有这两个字段也能按空表加载
+    #[test]
+    fn kvm_os_variants_survive_roundtrip() {
+        let mut st = AppState::default();
+        st.kvm_os_variants
+            .insert("host1".into(), vec!["ubuntu24.04".into(), "fedora44".into()]);
+        st.kvm_os_variants_at.insert("host1".into(), 1_766_000_000);
+
+        let json = serde_json::to_string(&st).unwrap();
+        let reloaded: AppState = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            reloaded.kvm_os_variants.get("host1").map(|v| v.as_slice()),
+            Some(&["ubuntu24.04".to_string(), "fedora44".to_string()][..])
+        );
+        assert_eq!(reloaded.kvm_os_variants_at.get("host1"), Some(&1_766_000_000));
+
+        // 旧 state.json 没有 kvm_os_variants 字段 → 空 map，不报错
+        let legacy = r#"{"version":3,"machines":[],"groups":[]}"#;
+        let old: AppState = serde_json::from_str(legacy).unwrap();
+        assert!(old.kvm_os_variants.is_empty());
+        assert!(old.kvm_os_variants_at.is_empty());
     }
 
     // 取消「记住密码」：明文剔除，钥匙串里的旧条目一并清掉

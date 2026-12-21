@@ -82,6 +82,23 @@
     定时巡检是其特例，实现时反转为通用机制。
 13. **机器清单批量导入/导出**：粘贴/CSV 一次加多台（host/port/user/分组/模板列）；
     导出为脱敏清单（多人各自一份 exe 管同一批机器的"伪多人"方案，见决策记录）。
+14. **K8s 跨机一键编排（控制面 → 全部 worker）**——本机连跑已落地，跨机留作后续改进：
+    - **已有能力**：KVM 管理页白名单连跑（`kvm-img-url → kvm-create → kvm-list`，仅宿主机级/非破坏性步骤；
+      单台 VM 操作、改网络、销毁卸载的复选框置灰并说明原因）；K8s 管理页本机连跑
+      （控制面 `init → cni → join-cp`、worker `k8s-node-prep → join-worker`，均复用
+      `start_run_queue` 的 per-machine 串行队列；join 命令未缓存时 worker 的 join 不可入队/不可连跑）。
+    - **缺口**：现有 `App.run_queue` 按 `machine_id` 隔离，只表达单机步骤队列，无法表达
+      "控制面链路全部成功 → join 命令已缓存且 master Ready → 再触发各 worker 队列"的跨机依赖。
+    - **建议设计**：在 `App` 增加轻量级编排状态（pipeline，按 `cluster_id` 存），阶段固定为：
+      ① 控制面链（`init → cni → join-cp`，跑在控制面 `machine_id` 上，优先复用 `run_queue`）；
+      ② 等待/校验（join 命令已写入 `state.join_commands`、`kubectl get nodes` 显示控制面 Ready）；
+      ③ 逐台/并行 worker 链（每台 `k8s-node-prep → join-worker`，各自走本机队列）；
+      ④ 汇总（成功/失败台数，失败项可一键重跑，批次/历史用现有 `begin_batch`/`end_batch` 归档）。
+    - **约束与边界**：仍以单机 `StepDef` 为原子单位（不新增脚本）；失败策略沿用 `continue_on_fail`；
+      取消/停止需能取消当前阶段并清空后续阶段；`reset` 控制面应使编排失效并提示重新生成 join 命令；
+      不自动跨过 `kops-*` 升级步骤（有人工检查点）。
+    - **落地点**：`setup-gui/src/app.rs`（编排状态机与队列推进钩子）、`setup-gui/src/ui/k8s_mgmt.rs`
+      （集群动作区「一键初始化并加入全部 worker」入口与进度展示）、`docs/ROADMAP.md` 本文档。
 
 ## 规模前兆指标（提前于中期项观察）
 

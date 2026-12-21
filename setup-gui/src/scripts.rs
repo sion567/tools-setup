@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(ScriptName::version_of(SETUP_RHEL), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_IP), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
-        assert_eq!(ScriptName::version_of(KVM_SETUP), "1.17");
+        assert_eq!(ScriptName::version_of(KVM_SETUP), "1.18");
         // GUI 下发的"确认/回滚"命令要真的存在于 setup-ip.sh 里
         assert!(SETUP_IP.contains("net-confirm") && SETUP_IP.contains("net-rollback"));
         // 清单与 oslist 的机器可读块也是两边契约的一部分
