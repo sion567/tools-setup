@@ -16,6 +16,7 @@ pub mod wizard;
 
 
 use crate::app::{App, ConfirmAction, FirstConfig, MachineEdit, Tab};
+use crate::model::StepStatus;
 
 pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
     egui::Panel::top("top_bar").show(root, |ui| {
@@ -422,9 +423,44 @@ pub(crate) fn draw_central(app: &mut App, root: &mut egui::Ui) {
     });
 }
 
+/// 属性窗口正文的字号（比原来的 small 9pt 大一档，与状态栏/日志一致）。
+const PROPS_FONT_SIZE: f32 = 14.0;
+
+fn step_status_label(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Pending => "待执行",
+        StepStatus::Running => "执行中",
+        StepStatus::Ok => "成功",
+        StepStatus::Changed => "成功(有变更)",
+        StepStatus::Skipped => "跳过",
+        StepStatus::Failed => "失败",
+        StepStatus::Canceled => "取消",
+    }
+}
+
+fn k8s_step_label(id: &str) -> &str {
+    match id {
+        "k8s-node-prep" => "节点准备",
+        "init" => "初始化",
+        "cni" => "网络插件",
+        "join-cp" => "加入控制面",
+        "join-worker" => "加入 Worker",
+        "reset" => "重置",
+        "kops-upgrade-plan" => "升级计划",
+        "kops-upgrade-control" => "升级控制面",
+        "kops-drain" => "排水",
+        "kops-uncordon" => "恢复调度",
+        "kops-upgrade-node" => "升级节点",
+        "kops-workload-on" => "恢复负载",
+        "kops-workload-off" => "暂停负载",
+        _ => id,
+    }
+}
+
 /// 右侧属性窗口（参考 IDE 的属性面板）：展示选中机器的硬件/系统/网络属性。
 /// 内容来自探测采集（多为固定不变的属性，随机器持久化，探测一次长期有效），
 /// 只读、文本可选中复制，随选中机器切换；机器型页面（向导/K8s管理/KVM/运维/备份）显示。
+/// 面板可折叠：折叠后保留一条窄边，点击「◀」或向右拖动边界即可再次展开。
 pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
     if !matches!(
         app.tab,
@@ -434,117 +470,250 @@ pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
     }
     let Some(mid) = app.selected.clone() else { return };
     let Some(m) = app.state.machine(&mid).cloned() else { return };
-    egui::Panel::right("props_panel")
+
+    let mut expanded = app.props_expanded;
+    let mut expand_clicked = false;
+    let mut collapse_clicked = false;
+    let collapsed = egui::Panel::right("props_panel_collapsed")
+        .resizable(true)
+        .exact_size(38.0);
+    let full = egui::Panel::right("props_panel")
         .resizable(true)
         .default_size(300.0)
-        .min_size(220.0)
-        .show(root, |ui| {
+        .min_size(220.0);
+
+    egui::Panel::show_switched(root, &mut expanded, collapsed, full, |ui, is_expanded| {
+        if !is_expanded {
+            ui.vertical_centered(|ui| {
+                if ui.button("◀").on_hover_text("展开属性窗口").clicked() {
+                    expand_clicked = true;
+                }
+                ui.label(egui::RichText::new("属性").size(PROPS_FONT_SIZE));
+            });
+            return;
+        }
+        ui.horizontal(|ui| {
             ui.heading("属性");
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let section = |ui: &mut egui::Ui, title: &str| {
-                    ui.label(egui::RichText::new(title).strong().small());
-                    ui.end_row();
-                };
-                let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                    if v.is_empty() {
-                        return;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("▶").on_hover_text("折叠属性窗口").clicked() {
+                    collapse_clicked = true;
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
+            let section = |ui: &mut egui::Ui, title: &str| {
+                ui.label(egui::RichText::new(title).strong().size(PROPS_FONT_SIZE));
+                ui.end_row();
+            };
+            let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                if v.is_empty() {
+                    return;
+                }
+                ui.label(egui::RichText::new(k).weak().size(PROPS_FONT_SIZE));
+                ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(PROPS_FONT_SIZE)).selectable(true));
+                ui.end_row();
+            };
+            egui::Grid::new("props_grid")
+                .num_columns(2)
+                .spacing([10.0, 3.0])
+                .show(ui, |ui| {
+                    // ---- 连接 ----
+                    section(ui, "连接");
+                    row(ui, "名称", m.name.clone());
+                    row(ui, "地址", format!("{}:{}", m.host, m.port));
+                    row(ui, "登录用户", m.username.clone());
+                    if let Some(gid) = &m.group_id {
+                        let gname = app
+                            .state
+                            .groups
+                            .iter()
+                            .find(|g| &g.id == gid)
+                            .map(|g| g.name.clone())
+                            .unwrap_or_else(|| "（已删除）".into());
+                        row(ui, "分组", gname);
                     }
-                    ui.label(egui::RichText::new(k).weak().small());
-                    ui.add(egui::Label::new(egui::RichText::new(v).monospace().small()).selectable(true));
-                    ui.end_row();
-                };
-                egui::Grid::new("props_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 3.0])
-                    .show(ui, |ui| {
-                        // ---- 连接 ----
-                        section(ui, "连接");
-                        row(ui, "名称", m.name.clone());
-                        row(ui, "地址", format!("{}:{}", m.host, m.port));
-                        row(ui, "登录用户", m.username.clone());
-                        // 跳板链（如 241 → vm2）
-                        if let Some(jid) = &m.jump_via {
-                            let mut names: Vec<String> = Vec::new();
-                            let mut cur = Some(jid.clone());
-                            let mut guard = 0;
-                            while let Some(id) = cur {
-                                guard += 1;
-                                if guard > 8 {
-                                    names.push("…".into());
-                                    break;
+                    let conn = if m.conn_fail_at.is_some() {
+                        "连接失败"
+                    } else if m.health.is_some() {
+                        "体检可达"
+                    } else {
+                        "未体检"
+                    };
+                    row(ui, "连接状态", conn.into());
+                    row(ui, "最近连接失败", m.conn_fail_at.clone().unwrap_or_default());
+                    let running = app.running.get(&mid).copied().unwrap_or(0);
+                    if running > 0 {
+                        row(ui, "运行中作业", running.to_string());
+                    }
+                    if let Some(h) = &m.health {
+                        let reach = if h.direct_ok {
+                            "直连可达"
+                        } else if h.proxy_ok {
+                            "经代理可达"
+                        } else {
+                            "出网不可达"
+                        };
+                        let proxy = if h.has_proxy_env { " · 已配代理" } else { "" };
+                        row(ui, "出网体检", format!("{reach}{proxy} · {}", h.checked_at));
+                    }
+                    row(ui, "备注", m.notes.clone());
+                    // 跳板链（如 241 → vm2）
+                    if let Some(jid) = &m.jump_via {
+                        let mut names: Vec<String> = Vec::new();
+                        let mut cur = Some(jid.clone());
+                        let mut guard = 0;
+                        while let Some(id) = cur {
+                            guard += 1;
+                            if guard > 8 {
+                                names.push("…".into());
+                                break;
+                            }
+                            match app.state.machine(&id) {
+                                Some(mm) => {
+                                    names.push(mm.name.clone());
+                                    cur = mm.jump_via.clone();
                                 }
-                                match app.state.machine(&id) {
-                                    Some(mm) => {
-                                        names.push(mm.name.clone());
-                                        cur = mm.jump_via.clone();
-                                    }
-                                    None => {
-                                        names.push("（已删除）".into());
-                                        cur = None;
-                                    }
+                                None => {
+                                    names.push("（已删除）".into());
+                                    cur = None;
                                 }
                             }
-                            row(ui, "跳板链", names.join(" → "));
                         }
-                        // ---- 系统 ----
+                        row(ui, "跳板链", names.join(" → "));
+                    }
+                    // ---- 系统 ----
+                    if m.distro.is_some() || m.probe.is_some() {
+                        section(ui, "系统");
                         if let Some(d) = &m.distro {
-                            section(ui, "系统");
                             row(ui, "发行版", d.pretty.clone());
                             row(ui, "架构", d.arch.clone());
                         }
-                        // ---- 硬件/内核（探测采集） ----
-                        match &m.probe {
-                            Some(p) => {
-                                section(ui, "硬件");
-                                row(ui, "主机名", p.hostname.clone());
-                                row(ui, "内核", p.kernel.clone());
-                                row(ui, "CPU", p.cpu_summary());
-                                row(ui, "内存", p.mem_total_display());
-                                for d in &p.disks {
-                                    row(
-                                        ui,
-                                        &format!("磁盘 {}", d.name),
-                                        if d.model.is_empty() {
-                                            d.size.clone()
-                                        } else {
-                                            format!("{} · {}", d.size, d.model)
-                                        },
-                                    );
-                                }
-                                // ---- 网络 ----
-                                section(ui, "网络");
-                                row(ui, "默认路由", p.primary_nic_summary());
-                                row(ui, "网关", p.primary_gateway.clone());
-                                for n in &p.nics {
-                                    row(ui, &n.iface, n.ipv4.clone());
-                                }
-                                // ---- KVM ----
-                                section(ui, "KVM");
-                                row(ui, "qemu", if p.kvm_installed { "已安装".into() } else { "未安装".into() });
-                                row(ui, "/dev/kvm", if p.kvm_dev { "可用".into() } else { "不可用".into() });
-                                if !p.libvirtd.is_empty() {
-                                    row(ui, "libvirtd", p.libvirtd.clone());
-                                }
-                                if let Some(n) = p.vm_count {
-                                    row(ui, "虚拟机数", n.to_string());
-                                }
-                                row(ui, "探测时间", p.checked_at.clone());
-                            }
-                            None => {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "（未探测：执行「探测 + 连通性体检」后，此处显示硬件 / 系统 / 网络属性）",
-                                    )
-                                    .weak()
-                                    .small(),
-                                );
-                                ui.end_row();
-                            }
+                        if let Some(p) = &m.probe {
+                            row(ui, "软件源", p.mirror_summary());
+                            row(ui, "时间", p.time_summary());
+                            row(ui, "容器运行时", p.docker_summary());
                         }
-                    });
-            });
+                    }
+                    // ---- K8s（集群归属 / 版本 / 网络 / 步骤状态） ----
+                    let param = |step: &str, key: &str| -> String {
+                        m.params
+                            .get(step)
+                            .and_then(|p| p.get(key))
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    let cluster_name = m
+                        .cluster_id
+                        .as_ref()
+                        .and_then(|cid| app.state.clusters.iter().find(|c| &c.id == cid))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| {
+                            if m.cluster_id.is_some() {
+                                "（已删除）".into()
+                            } else {
+                                String::new()
+                            }
+                        });
+                    let has_k8s = m.cluster_id.is_some()
+                        || !matches!(m.role, crate::model::Role::Standalone)
+                        || ["k8s", "k8s-node-prep", "init", "cni", "kops-upgrade-control", "kops-upgrade-node"]
+                            .iter()
+                            .any(|id| m.params.contains_key(*id))
+                        || crate::steps::builtin::K8S_MGMT_STEPS
+                            .iter()
+                            .any(|id| m.step_states.contains_key(*id));
+                    if has_k8s {
+                        section(ui, "K8s");
+                        row(ui, "所属集群", cluster_name);
+                        row(ui, "角色", m.role.label().into());
+                        row(ui, "K8s 系列", param("k8s", "series"));
+                        row(ui, "Node 名", param("k8s-node-prep", "hostname"));
+                        row(ui, "Pod CIDR", param("init", "cidr"));
+                        row(ui, "CNI", param("cni", "cni"));
+                        let upgrade = param("kops-upgrade-control", "series");
+                        let upgrade = if upgrade.is_empty() {
+                            param("kops-upgrade-node", "series")
+                        } else {
+                            upgrade
+                        };
+                        row(ui, "升级系列", upgrade);
+                    }
+                    let done_steps: Vec<_> = crate::steps::builtin::K8S_MGMT_STEPS
+                        .iter()
+                        .filter_map(|id| m.step_states.get(*id).map(|st| (*id, st)))
+                        .filter(|(_, st)| st.status != StepStatus::Pending)
+                        .collect();
+                    if !done_steps.is_empty() {
+                        section(ui, "K8s 步骤");
+                        for (id, st) in done_steps {
+                            let value = if st.summary.is_empty() {
+                                step_status_label(st.status).to_string()
+                            } else {
+                                format!("{} · {}", step_status_label(st.status), st.summary)
+                            };
+                            row(ui, k8s_step_label(id), value);
+                        }
+                    }
+                    // ---- 硬件/内核（探测采集） ----
+                    match &m.probe {
+                        Some(p) => {
+                            section(ui, "硬件");
+                            row(ui, "主机名", p.hostname.clone());
+                            row(ui, "内核", p.kernel.clone());
+                            row(ui, "CPU", p.cpu_summary());
+                            row(ui, "内存", p.mem_total_display());
+                            for d in &p.disks {
+                                row(
+                                    ui,
+                                    &format!("磁盘 {}", d.name),
+                                    if d.model.is_empty() {
+                                        d.size.clone()
+                                    } else {
+                                        format!("{} · {}", d.size, d.model)
+                                    },
+                                );
+                            }
+                            // ---- 网络 ----
+                            section(ui, "网络");
+                            row(ui, "默认路由", p.primary_nic_summary());
+                            row(ui, "网关", p.primary_gateway.clone());
+                            for n in &p.nics {
+                                row(ui, &n.iface, n.ipv4.clone());
+                            }
+                            // ---- KVM ----
+                            section(ui, "KVM");
+                            row(ui, "qemu", if p.kvm_installed { "已安装".into() } else { "未安装".into() });
+                            row(ui, "/dev/kvm", if p.kvm_dev { "可用".into() } else { "不可用".into() });
+                            if !p.libvirtd.is_empty() {
+                                row(ui, "libvirtd", p.libvirtd.clone());
+                            }
+                            if let Some(n) = p.vm_count {
+                                row(ui, "虚拟机数", n.to_string());
+                            }
+                            row(ui, "探测时间", p.checked_at.clone());
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "（未探测：执行「探测 + 连通性体检」后，此处显示硬件 / 系统 / 网络属性）",
+                                )
+                                .weak()
+                                .size(PROPS_FONT_SIZE),
+                            );
+                            ui.end_row();
+                        }
+                    }
+                });
         });
+    });
+    if expand_clicked {
+        expanded = true;
+    }
+    if collapse_clicked {
+        expanded = false;
+    }
+    app.props_expanded = expanded;
 }
 
 // ---------- 对话框 ----------

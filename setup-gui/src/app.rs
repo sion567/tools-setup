@@ -402,6 +402,8 @@ pub(crate) struct App {
     net_guard_force_done: std::collections::HashSet<u64>,
     /// 日志面板的本帧矩形（toast 锚在其上沿，避免遮挡）
     pub log_panel_rect: Option<egui::Rect>,
+    /// 右侧属性窗口是否展开（折叠后保留一条窄边，可再次展开）
+    pub props_expanded: bool,
     /// K8s 版本窗口探测：进行中标记 / 结果通道 / 设置页提示文案（见 probe_k8s_series）
     pub k8s_probing: bool,
     k8s_probe_rx: Option<std::sync::mpsc::Receiver<Result<crate::steps::k8s_series::ProbeResult, String>>>,
@@ -624,6 +626,7 @@ impl App {
             net_guards: Default::default(),
             net_guard_force_done: Default::default(),
             log_panel_rect: None,
+            props_expanded: true,
         };
         app.settings_draft = app.state.settings.clone();
         app.pool.sync_machines(&app.state.machines);
