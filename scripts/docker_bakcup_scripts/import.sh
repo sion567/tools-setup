@@ -5,12 +5,18 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # Docker 镜像批量导入工具
-# 版本: v1.2.2
+# 版本: v1.2.3
 # 用途: 接收各组导出的包，校验 -> load -> push 到仓库
 #   ./import.sh check [目录]              # 只校验
 #   ./import.sh load-only [目录]          # 校验 + load
-#   ./import.sh registry [目录] [URL]     # load + push 到 registry:2
+#   ./import.sh registry [目录] [URL]     # load + push 到 registry 私服
 #   ./import.sh harbor [目录] [URL/项目]  # load + push 到 Harbor
+# 修复说明(v1.2.3):
+#   - registry 模式兜底推送的套娃跳过从 registry:2 扩到 registry:3（私服默认
+#     镜像升到 registry:3.1.4，见 setup-registry.sh v1.1.0）；不可达提示的
+#     启动命令同步更新
+#   - registry 可达性检查的 curl 加 --noproxy '*'：机器配了 http_proxy 时
+#     内网地址走代理必 502，误报"Registry 不可达"
 # 修复说明(v1.2.2):
 #   - 逐镜像 tar 识别兼容 OCI 归档（oci-layout / index.json）：containerd image
 #     store 的 docker save 产出 OCI 格式、无 manifest.json，旧判定会把这种 tar
@@ -26,7 +32,7 @@ fi
 #   - docker load 成功判定匹配行首 "Loaded image"
 # ============================================================
 
-VERSION="v1.2.2"
+VERSION="v1.2.3"
 shopt -s globstar nullglob 2>/dev/null
 
 RUN_DIR="$(pwd)"
@@ -320,7 +326,7 @@ mode_load_only() {
 }
 
 # ============================================================
-# 模式3: registry — load + push 到 registry:2
+# 模式3: registry — load + push 到 registry 私服
 # ============================================================
 mode_registry() {
   local base_dir="${1:-./submissions}"
@@ -336,10 +342,10 @@ mode_registry() {
 
   check_docker
 
-  if ! curl -s "http://$registry_url/v2/" > /dev/null 2>&1; then
-    warn "Registry $registry_url 不可达，请确认已启动 registry:2 容器"
+  if ! curl --noproxy '*' -s "http://$registry_url/v2/" > /dev/null 2>&1; then
+    warn "Registry $registry_url 不可达，请确认已启动 registry 容器"
     info "启动命令参考："
-    info "  docker run -d -p 5000:5000 -v /data/registry:/var/lib/registry --name mirror registry:2"
+    info "  docker run -d -p 5000:5000 -v /data/registry:/var/lib/registry --name mirror registry:3.1.4"
   fi
 
   local SUMMARY_CSV="$RUN_DIR/registry-push-summary-$(date +%Y%m%d-%H%M%S).csv"
@@ -409,7 +415,7 @@ mode_registry() {
   else
     warn "未找到 CSV 清单，尝试从 docker images 中推断..."
     while read img; do
-      [ "$img" = "registry:2" ] && continue
+      case "$img" in registry:2|registry:3) continue ;; esac
       local remote_tag="$registry_url/$img"
       if docker tag "$img" "$remote_tag" 2>>"$RUN_DIR/import.log"; then
         if docker push "$remote_tag" 2>>"$RUN_DIR/import.log"; then
@@ -602,7 +608,7 @@ case "$1" in
     echo "用法:"
     echo "  $0 check [目录]                    # 只校验文件完整性"
     echo "  $0 load-only [目录]                # 校验 + docker load"
-    echo "  $0 registry [目录] [URL]           # load + push 到 registry:2"
+    echo "  $0 registry [目录] [URL]           # load + push 到 registry 私服"
     echo "  $0 harbor [目录] [URL/项目]        # load + push 到 Harbor"
     echo ""
     echo "示例:"

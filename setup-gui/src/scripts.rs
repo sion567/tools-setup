@@ -35,6 +35,18 @@ pub const BK_CHECK_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../scripts/docker_bakcup_scripts/check-images.sh"
 ));
+pub const BK_SETUP_REGISTRY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/setup-registry.sh"
+));
+pub const BK_SETUP_REGISTRY_CLIENT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/setup-registry-client.sh"
+));
+pub const BK_PUSH_IMAGES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/push-images.sh"
+));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScriptName {
@@ -49,6 +61,9 @@ pub enum ScriptName {
     BkImport,
     BkGenImages,
     BkCheckImages,
+    BkSetupRegistry,
+    BkSetupRegistryClient,
+    BkPushImages,
 }
 
 impl ScriptName {
@@ -65,6 +80,9 @@ impl ScriptName {
             ScriptName::BkImport => "import.sh",
             ScriptName::BkGenImages => "gen-images.sh",
             ScriptName::BkCheckImages => "check-images.sh",
+            ScriptName::BkSetupRegistry => "setup-registry.sh",
+            ScriptName::BkSetupRegistryClient => "setup-registry-client.sh",
+            ScriptName::BkPushImages => "push-images.sh",
         }
     }
 
@@ -81,6 +99,9 @@ impl ScriptName {
             ScriptName::BkImport => BK_IMPORT,
             ScriptName::BkGenImages => BK_GEN_IMAGES,
             ScriptName::BkCheckImages => BK_CHECK_IMAGES,
+            ScriptName::BkSetupRegistry => BK_SETUP_REGISTRY,
+            ScriptName::BkSetupRegistryClient => BK_SETUP_REGISTRY_CLIENT,
+            ScriptName::BkPushImages => BK_PUSH_IMAGES,
         }
     }
 

@@ -1652,7 +1652,80 @@ netplan 与 NetworkManager 两条路径都有".into();
             .with_help("需先在机器上 docker login（非交互环境脚本拒绝代登录）"),
     ];
 
-    v.extend([bk_gen, checkimg, export, export_check, imp_check, imp_load, imp_registry, imp_harbor]);
+    // ---- 内网私服系列：解决"每台机器重复拉同一批镜像"（详见 docker_bakcup_scripts/README 第五节）----
+    let mut reg_host = bk_base("bk-registry-host", "汇总机: 部署 registry 私服", 44, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
+    reg_host.template = "REGISTRY_DATA_DIR={data_dir} bash {script} host {port}".into();
+    reg_host.needs_root = true;
+    reg_host.params = vec![
+        ParamDef::text("port", "端口", "5000", None, false),
+        ParamDef::text("data_dir", "数据目录", "/data/registry", None, false),
+    ];
+    reg_host.description = "私有镜像仓库（可 push），默认镜像 registry:3.1.4（REGISTRY_IMAGE 可改，\
+        registry:2 已 EOL）；装完按日志提示给客户端跑 setup-registry-client.sh，并放行防火墙端口".into();
+
+    let mut reg_cache = bk_base("bk-registry-cache", "汇总机: 部署 docker.io 缓存代理", 45, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
+    reg_cache.template = "CACHE_DATA_DIR={data_dir} REG_CACHE_UPSTREAM={upstream} bash {script} cache {port}".into();
+    reg_cache.needs_root = true;
+    reg_cache.params = vec![
+        ParamDef::text("port", "端口", "5001", None, false),
+        ParamDef::text("upstream", "上游镜像站", "https://docker.1ms.run", None, false),
+        ParamDef::text("data_dir", "数据目录", "/data/registry-cache", None, false),
+    ];
+    reg_cache.description = "pull-through 缓存：客户端 registry-mirrors 指它后 docker.io 镜像不用改名即透明缓存；\
+        只对 docker.io 生效，且只能拉不能推（私有镜像用 host/Harbor）".into();
+
+    let mut reg_harbor = bk_base("bk-registry-harbor", "汇总机: 部署 Harbor", 46, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
+    reg_harbor.template = "HARBOR_HOST={host} bash {script} harbor {pkg}".into();
+    reg_harbor.needs_root = true;
+    reg_harbor.danger = Danger::Warn;
+    reg_harbor.params = vec![
+        ParamDef::text("pkg", "离线安装包路径", "", None, true)
+            .with_help("harbor-offline-installer-*.tgz，先传到这台机器；放当前目录可只填文件名"),
+        ParamDef::text("host", "访问主机名", "registry.internal", None, false),
+    ];
+    reg_harbor.description = "UI/权限/垃圾回收一步到位（2C4G+）；自动生成最小 harbor.yml（http），\
+        admin 初始密码打印在日志里；客户端需 /etc/hosts 解析主机名".into();
+
+    let mut reg_probe = bk_base("bk-registry-probe", "客户端: 探测私服地址", 47, ScriptSource::Embedded(ScriptName::BkSetupRegistryClient));
+    reg_probe.template = "bash {script} probe {port} {addr}".into();
+    reg_probe.needs_root = false;
+    reg_probe.params = vec![
+        ParamDef::text("port", "私服端口", "5000", None, false),
+        ParamDef::text("addr", "直连地址(可选)", "", None, false)
+            .with_help("桥接网络填 91 的内网 IP（如 192.168.40.91）；NAT 虚拟机留空，自动探测默认网关（=宿主机）"),
+    ];
+    reg_probe.description = "接入前先跑：逐个候选测 http://地址:端口/v2/（200/401 都算通），\
+        顺便看仓库存货与 5001 缓存实例，日志直接给出下一步的接入命令；无需 root".into();
+
+    let mut reg_client = bk_base("bk-registry-client", "客户端: 接入私服配置", 48, ScriptSource::Embedded(ScriptName::BkSetupRegistryClient));
+    reg_client.template = "bash {script} {addrs} {mirror} {restart}".into();
+    reg_client.needs_root = true;
+    reg_client.params = vec![
+        ParamDef::text("addrs", "私服地址", "", None, true)
+            .with_help("host:port，如 192.168.40.9:5000；多个空格分隔"),
+        ParamDef::text("mirror", "缓存地址(可选)", "", Some("--mirror"), false)
+            .with_help("写入 registry-mirrors，只对 docker.io 生效；会重启场景看下一项"),
+        ParamDef::checkbox("restart", "写完自动重启 docker（打断运行中的容器）", false, "--restart"),
+    ];
+    reg_client.description = "自动把 insecure-registries 合并进 /etc/docker/daemon.json（不覆盖已有配置，改前备份）；\
+        默认只提示重启，勾选才真重启".into();
+
+    let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
+    pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {images}".into();
+    pushimg.needs_root = true;
+    pushimg.danger = Danger::Warn;
+    pushimg.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true),
+        ParamDef::text("addr", "私服地址", "", None, true)
+            .with_help("host:port，如 192.168.40.9:5000"),
+        ParamDef::text("images", "镜像(可选)", "", None, false)
+            .with_help("空格分隔多个；留空则按本目录 images.txt 清单推"),
+    ];
+    pushimg.description = "不走备份包直接 tag+push（只推本机已有的，不联网拉）；layer 去重，重复跑不浪费带宽".into();
+
+    v.extend([bk_gen, checkimg, export, export_check,
+        reg_host, reg_cache, reg_harbor, reg_probe, reg_client,
+        imp_check, imp_load, imp_registry, imp_harbor, pushimg]);
 
     v.sort_by_key(|s| s.order);
     v
@@ -1682,6 +1755,70 @@ mod tests {
         assert_eq!(ids.len(), v.len(), "步骤 id 重复");
         let orders: Vec<_> = v.iter().map(|s| s.order).collect();
         assert!(orders.windows(2).all(|w| w[0] <= w[1]), "声明顺序应按 order 排列");
+    }
+
+    // ---- 内网私服系列（bk-registry-* / bk-push-images）----
+
+    // 备份/私服系列每一步的模板占位符都必须有参数定义（{script} 除外）——
+    // 防手滑写出 undefined 占位符；空参数靠 build_command 的空白收缩消化，不能留悬空 flag
+    #[test]
+    fn bk_steps_placeholders_defined() {
+        for s in builtin_steps().into_iter().filter(|s| s.id.starts_with("bk-")) {
+            let keys: Vec<&str> = s.params.iter().map(|p| p.key.as_str()).collect();
+            let mut i = 0;
+            while let Some(off) = s.template[i..].find('{') {
+                let start = i + off;
+                let Some(end_rel) = s.template[start..].find('}') else { break };
+                let ph = &s.template[start + 1..start + end_rel];
+                assert!(
+                    ph == "script" || keys.contains(&ph),
+                    "步骤 {} 模板占位符 {{{}}} 无参数定义（模板: {}）",
+                    s.id, ph, s.template
+                );
+                i = start + end_rel + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn registry_client_optional_params_collapse() {
+        let step = builtin_steps().into_iter().find(|s| s.id == "bk-registry-client").unwrap();
+        // 只填必填地址：可选的 --mirror / --restart 必须整体消失，不留悬空 flag
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("addrs".into(), "192.168.40.9:5000".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        // remote_path 会对脚本路径整体加双引号
+        assert!(cmd.contains("setup-registry-client.sh\" 192.168.40.9:5000"), "{cmd}");
+        assert!(!cmd.contains("--mirror"), "{cmd}");
+        assert!(!cmd.contains("--restart"), "{cmd}");
+        // 填缓存地址 + 勾选重启：flag 都在，且 --mirror 带值
+        p.insert("mirror".into(), "192.168.40.9:5001".into());
+        p.insert("restart".into(), "true".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.contains("--mirror 192.168.40.9:5001"), "{cmd}");
+        assert!(cmd.ends_with("--restart"), "{cmd}");
+    }
+
+    #[test]
+    fn registry_host_push_templates() {
+        let steps = builtin_steps();
+        let host = steps.iter().find(|s| s.id == "bk-registry-host").unwrap();
+        // command_for 不填默认值（默认由 UI 参数卡片预填），这里按默认值显式给
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("port".into(), "5000".into());
+        p.insert("data_dir".into(), "/data/registry".into());
+        let cmd = command_for(host, &p, None).unwrap();
+        assert!(cmd.contains(" host 5000"), "{cmd}");
+        assert!(cmd.starts_with("REGISTRY_DATA_DIR=/data/registry "), "{cmd}");
+
+        let push = steps.iter().find(|s| s.id == "bk-push-images").unwrap();
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("workdir".into(), "/root/docker-backup".into());
+        p.insert("addr".into(), "192.168.40.9:5000".into());
+        p.insert("images".into(), "redis:7-alpine postgres:15-alpine".into());
+        let cmd = command_for(push, &p, None).unwrap();
+        // 多镜像会被整体 shell_quote 成单参数，脚本侧按空白拆分（push-images.sh v1.1.0）
+        assert!(cmd.contains("'redis:7-alpine postgres:15-alpine'"), "{cmd}");
     }
 
     #[test]

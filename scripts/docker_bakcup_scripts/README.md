@@ -1,8 +1,8 @@
 # Docker 镜像备份 / 导入工具集
 
-镜像站被封锁、国内源关闭后拉不到镜像。本工具集用于把**本机已有的全部镜像**全量导出备份、统一汇总管理；将来上了 registry / Harbor，汇总机上的包可以直接 load + push，无需各组重弄。
+镜像站被封锁、国内源关闭后拉不到镜像。本工具集两条路解决：①把**本机已有的全部镜像**全量导出备份、统一汇总管理（离线包流程）；②**部署内网私服**，一台机器拉一次、全内网共享（`setup-registry.sh` / `setup-registry-client.sh` / `push-images.sh`，见第五节，推荐）。两条路互补：备份流程兜底，私服日常用；汇总机上的备份包将来也可直接 load + push 进私服。
 
-## 一、三个脚本分别干什么、在哪台机器跑
+## 一、脚本分工、在哪台机器跑
 
 | 脚本 | 作用 | 在哪跑 |
 |------|------|--------|
@@ -10,6 +10,9 @@
 | `check-images.sh` | 预筛 **blob 缺失**的镜像（CONTENT SIZE 异常小，`docker save` 必产出坏包，详见注意事项） | 源机，导出前先跑一遍 |
 | `export.sh` | 按清单导出镜像 tar → 生成校验文件 → 打成完整包 | 源机 |
 | `import.sh` | 校验各组交来的包 → `docker load` →（可选）push 到 registry/Harbor | 汇总机 |
+| `setup-registry.sh` | **部署内网私服**（registry:3 托管 / registry:3 缓存 / Harbor 三选一或并存） | 汇总机/服务器 |
+| `setup-registry-client.sh` | 各机器自动配 daemon.json 接入私服（insecure-registries，可选 registry-mirrors） | 所有要用私服的机器 |
+| `push-images.sh` | 本机已有镜像直接打 tag + push 到私服（不走备份包） | 有镜像的任意内网机器 |
 
 **执行方式**：`./xxx.sh` 或 `bash xxx.sh` 均可（脚本已做保护，误用 `sh xxx.sh` 也会自动切回 bash）。
 
@@ -89,19 +92,55 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 
 ---
 
-## 五、（将来）推到 registry / Harbor
+## 五、内网私服：一次部署，全内网共享（推荐）
 
-包 load 进来之后，一条命令打 tag + push：
+**解决的痛点**：每组每台机器各自从公网拉同一批镜像，源又不稳。上了私服后变成"一台机器拉一次，其他机器内网秒拉"。
+
+### 5.1 服务端部署（汇总机/服务器，三选一或并存）
 
 ```bash
-# 推到本地/内网 registry:2
-./import.sh registry submissions localhost:5000
-
-# 推到 Harbor（host/项目名，自动剥掉 http(s):// 前缀；需先 docker login）
-./import.sh harbor submissions registry.internal:443/base
+./setup-registry.sh host              # registry 托管实例（5000端口，可 push）—— 最轻量，推荐起步
+./setup-registry.sh cache             # registry 代理缓存（5001端口，透明缓存 docker.io）
+./setup-registry.sh harbor            # Harbor（UI/权限/垃圾回收，2C4G+，需自备离线安装包）
 ```
 
-优先按组目录里的 CSV 清单逐个推（只推状态 OK 的）；找不到 CSV 时会退化成推本机全部镜像（影响大，注意确认）。
+- 默认镜像 **registry:3.1.4**（`REGISTRY_IMAGE` 环境变量可改）。不要再用 registry:2：2.8 已 EOL 不再收安全修复；3.1.2 之前的缓存模式还有 CVE-2026-85747。v3 对本工具的最小化用法完全兼容（默认端口 5000、存储根 `/var/lib/registry`、`REGISTRY_PROXY_REMOTEURL` 都没变），v2 存储数据可直接复用。
+- `host`：私有镜像仓库，`import.sh` / `push-images.sh` 把镜像推进去。默认数据目录 `/data/registry`（环境变量 `REGISTRY_DATA_DIR` 可改）。
+- `cache`：pull-through 缓存，客户端把 `registry-mirrors` 指它后，docker.io 镜像**不用改名**即透明缓存（上游默认 `docker.1ms.run`，`REG_CACHE_UPSTREAM` 可改）。注意：①`registry-mirrors` 只对 docker.io 生效，gcr.io/quay.io 等不走缓存；②只能拉不能推，私有镜像必须用 `host` 或 Harbor。
+- `harbor`：要 UI、多组权限、垃圾回收才值得上。脚本用官方离线安装包部署（`harbor-offline-installer-*.tgz` 放当前目录或作为参数传入），自动生成最小 `harbor.yml`（http 直连，admin 密码自动生成并打印）。想换 https：自行签发证书后改 `harbor.yml` 的 https 段重跑 `./install.sh`。
+- 三个实例互不冲突可并存；`show` / `test` / `remove host|cache|harbor` 管理它们；端口、目录、上游等均可用环境变量覆盖（见脚本头注释）。
+- 部署完别忘防火墙放行端口（firewalld/ufw/云安全组）。
+
+### 5.2 客户端接入（各组机器，各跑一次）
+
+```bash
+sudo bash setup-registry-client.sh 192.168.40.9:5000                        # 只接托管私服
+sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 --restart
+```
+
+自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）。`insecure-registries`/`registry-mirrors` 要重启 docker 才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
+
+### 5.3 推镜像进私服（两种方式）
+
+```bash
+# 方式 A：本机已有镜像直接推（不走备份包，最快）
+./push-images.sh 192.168.40.9:5000                      # 按 images.txt 清单推
+./push-images.sh 192.168.40.9:5000 redis:7-alpine       # 或指定镜像
+
+# 方式 B：各组备份包 load 后整批推（现有流程，原第五节用法）
+./import.sh registry submissions 192.168.40.9:5000      # registry 私服
+./import.sh harbor submissions registry.internal:80/base # Harbor（需先 docker login）
+```
+
+推送按内容寻址去重，layer 已在私服里的 push 很快，重复跑不浪费带宽。`import.sh` 优先按组目录 CSV 清单逐个推（只推状态 OK 的）；找不到 CSV 时退化成推本机全部镜像（影响大，注意确认）。
+
+### 5.4 其他机器拉取
+
+```bash
+docker pull 192.168.40.9:5000/redis:7-alpine
+```
+
+镜像名保持原样，只是在前面加上私服地址前缀。跑通一次后，把"各组机器拉私服"写进新机器初始化流程即可。
 
 ---
 
@@ -114,13 +153,17 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 ./export.sh check [组名]           # 校验已有导出
 ./import.sh check [目录]           # 校验各组包
 ./import.sh load-only [目录]       # 校验 + load
-./import.sh registry [目录] [URL]  # load + push 到 registry:2
-./import.sh harbor [目录] [URL/项目] # load + push 到 Harbor
+./import.sh registry [目录] [URL]  # load + push 到 registry 私服
+./import.sh harbor [目录] [URL]    # load + push 到 Harbor
+./setup-registry.sh host|cache|harbor  # 部署私服（show/test/remove 管理）
+./setup-registry-client.sh <地址> [--mirror <缓存地址>] [--restart]  # 客户端接入私服
+./push-images.sh <私服地址> [镜像...]  # 本机镜像直推私服（缺省按 images.txt）
 ./export.sh --help / --version     # 各脚本同支持
 ```
 
 ## 七、注意事项
 
+- **代理机器上的连通性检查一律 `--noproxy '*'`**：配置了 http_proxy 的机器（setup-proxy.sh），curl 访问 localhost/内网地址会被代理劫持成 502（实测：`curl http://localhost:5000/v2/_catalog` 返回 502 Bad Gateway）；`no_proxy` 的 CIDR 写法大多数 curl 不认，所以本工具集所有探内网地址的 curl 都显式带 `--noproxy '*'`。自己手工验证时也记得带，或临时 `unset http_proxy https_proxy`。
 - `images.txt` 每行一个 `镜像名:标签`，`#` 开头为注释；模板见 `images.txt.example`。
 - `gen-images.sh` 只扫描**当前目录**的 `docker-compose*.yml` / `compose.yml` 声明；k8s 需本机 `kubectl` 可连通集群。
 - 同一天重跑同名组：CSV / checksum / 日志会覆盖，`<组名>-exported/` 里上次的多余 tar 不会被清理（打包不受影响，但手工拷目录时注意）。

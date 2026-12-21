@@ -8,6 +8,7 @@ use crate::ui::machine_combo::machine_combo;
 
 #[derive(Default)]
 pub struct BackupState {
+    /// 本页当前机器 = 全局 app.selected 的镜像（机器树与下拉框联动，见 render）
     pub machine_sel: String,
     pub editing_images: bool,
     pub editor_text: String,
@@ -18,16 +19,23 @@ pub struct BackupState {
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label("目标机器：");
-        if app.backup.machine_sel.is_empty() {
-            app.backup.machine_sel = app
-                .state
-                .machines
-                .first()
-                .map(|m| m.id.clone())
-                .unwrap_or_default();
+        // 与左侧机器树联动：共用全局选择 app.selected（单一选择源，双向同步）——
+        // 树里点了机器，本页下拉跟着切；本页切换，树的选中高亮与日志页签也跟随
+        let mut sel = app
+            .selected
+            .clone()
+            .or_else(|| app.state.machines.first().map(|m| m.id.clone()))
+            .unwrap_or_default();
+        machine_combo(ui, "backup_machine", &app.state.machines, &mut sel);
+        if !sel.is_empty() {
+            if app.selected.as_deref() != Some(sel.as_str()) {
+                app.selected = Some(sel.clone());
+            }
+            app.backup.machine_sel = sel;
         }
-        machine_combo(ui, "backup_machine", &app.state.machines, &mut app.backup.machine_sel);
-        ui.label(egui::RichText::new("源机：gen/check/export；汇总机：import 四种模式").weak());
+        ui.label(egui::RichText::new(
+            "源机：gen/check/export；汇总机：部署私服 + import；各机器：client 接入 / push 直推",
+        ).weak());
         if ui.small_button("images.txt 编辑").clicked() {
             fetch_images_txt(app);
         }

@@ -58,6 +58,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                     ScriptName::BkImport,
                     ScriptName::BkGenImages,
                     ScriptName::BkCheckImages,
+                    ScriptName::BkSetupRegistry,
+                    ScriptName::BkSetupRegistryClient,
+                    ScriptName::BkPushImages,
                 ] {
                     let c = name.content();
                     let ver = ScriptName::version_of(c);

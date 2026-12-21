@@ -4,7 +4,7 @@
 //! docker 用 `--format` 竖线分隔；解析结果缓存在 OpsState，按机器隔离。
 
 use crate::app::App;
-use crate::ui::machine_combo::machine_combo;
+use crate::ui::machine_combo::{machine_combo, machine_label};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -140,7 +140,11 @@ pub struct OpsState {
     pub files_push_remote: String,
     pub files_pull_remote: String,
     pub files_pull_machine: String,
+    /// 分发目标清单（批量）。UI 用通用机器下拉框逐台加入（显示"宿主机 / 机器名"
+    /// 路径，重名机器如两台宿主机下的 vm1 靠路径区分）
     pub files_targets: BTreeSet<String>,
+    /// 下拉框当前选中项（= 最近加入的一台，作操作反馈；不直接参与分发）
+    pub files_sel: String,
     pub files_pulled: Option<(String, Vec<u8>)>, // (默认文件名, 内容) → UI 线程弹保存框
 }
 
@@ -1993,7 +1997,7 @@ fn bar_chart(ui: &mut egui::Ui, title: &str, data: &[f32], y_max: f32, color: eg
 
 fn render_files(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("文件分发 / 采集");
-    ui.label(egui::RichText::new("分发：本机文件 → 勾选机器的目标路径（SFTP）；采集：远端文件拉回本机保存").weak());
+    ui.label(egui::RichText::new("分发：本机文件 → 所选机器的目标路径（SFTP）；采集：远端文件拉回本机保存").weak());
     ui.separator();
 
     ui.heading("分发（下发文件）");
@@ -2016,6 +2020,16 @@ fn render_files(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.horizontal(|ui| {
         ui.label("目标机器：");
+        // 通用机器下拉框（与采集/单机命令一致）：显示"宿主机 / 机器名"路径，
+        // 重名机器（如两台宿主机下的 vm1）靠路径区分。选中即加入分发清单，
+        // 可继续选其他机器累积多台
+        let before = app.ops.files_sel.clone();
+        let mut sel = before.clone();
+        machine_combo(ui, "files_push_machine", &app.state.machines, &mut sel);
+        if sel != before && !sel.is_empty() {
+            app.ops.files_targets.insert(sel.clone());
+            app.ops.files_sel = sel;
+        }
         if ui.button("全选").clicked() {
             for m in &app.state.machines {
                 app.ops.files_targets.insert(m.id.clone());
@@ -2024,26 +2038,28 @@ fn render_files(app: &mut App, ui: &mut egui::Ui) {
         if ui.button("清空").clicked() {
             app.ops.files_targets.clear();
         }
-        ui.label(format!("已勾 {} 台", app.ops.files_targets.len()));
+        ui.label(format!("已选 {} 台", app.ops.files_targets.len()));
     });
-    ui.horizontal_wrapped(|ui| {
-        let machines: Vec<(String, String)> =
-            app.state.machines.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
-        for (id, name) in &machines {
-            let mut on = app.ops.files_targets.contains(id);
-            if ui.checkbox(&mut on, name).changed() {
-                if on {
-                    app.ops.files_targets.insert(id.clone());
-                } else {
-                    app.ops.files_targets.remove(id);
+    // 已选目标按完整路径展示（与下拉框一致），点标签即从清单移除
+    if !app.ops.files_targets.is_empty() {
+        let machines = app.state.machines.clone();
+        ui.horizontal_wrapped(|ui| {
+            let mut remove: Option<String> = None;
+            for id in &app.ops.files_targets {
+                let label = machine_label(&machines, id);
+                if ui.small_button(format!("{label} ×")).clicked() {
+                    remove = Some(id.clone());
                 }
             }
-        }
-    });
+            if let Some(id) = remove {
+                app.ops.files_targets.remove(&id);
+            }
+        });
+    }
     let can_push = !app.ops.files_push_local.is_empty()
         && !app.ops.files_push_remote.is_empty()
         && !app.ops.files_targets.is_empty();
-    if ui.add_enabled(can_push, egui::Button::new(egui::RichText::new("分发到勾选机器").strong())).clicked() {
+    if ui.add_enabled(can_push, egui::Button::new(egui::RichText::new("分发到已选机器").strong())).clicked() {
         push_file(app);
     }
     ui.separator();
