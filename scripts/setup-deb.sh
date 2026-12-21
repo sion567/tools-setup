@@ -1056,11 +1056,18 @@ do_cni() {
         sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
         grep -Fq "\"Network\": \"${cidr}\"" "$f" \
             || die "flannel CIDR patch failed (manifest layout changed?)"
-        # 镜像换国内源：官方清单的 flannel 镜像历经 docker hub(rancher/mirrored-*)
-        # 与 ghcr.io/flannel-io 两代；flannelcn 是社区维护的国内同名 tag 镜像
-        sed -i -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannelcn/flannel|g' \
-               -e 's|ghcr.io/flannel-io/flannel|docker.io/flannelcn/flannel|g' "$f"
-        grep -Fq "docker.io/flannelcn/flannel" "$f" \
+        # 镜像换 Docker Hub 官方仓库：官方清单的 flannel 镜像历经
+        # docker.io/rancher/mirrored-* 与 ghcr.io/flannel-io 两代；
+        # ghcr.io 在 Docker Hub 上的官方镜像名是 flannel/flannel 与
+        # flannel/flannel-cni-plugin（tag 一致），注意 cni-plugin 规则要先匹配，
+        # 否则会被通用的 flannel 前缀规则截断
+        sed -i \
+            -e 's|docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
+            -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannel/flannel|g' \
+            -e 's|ghcr.io/flannel-io/flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
+            -e 's|ghcr.io/flannel-io/flannel|docker.io/flannel/flannel|g' \
+            "$f"
+        grep -Fq "docker.io/flannel/flannel" "$f" \
             || echo "[warn] flannel image mirror sed missed (manifest layout changed?)"
         kubectl apply -f "$f"
         echo ""

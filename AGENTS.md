@@ -1,0 +1,90 @@
+# AGENTS.md
+
+本仓库是「Linux 装机助手」：Rust/egui GUI（`setup-gui/`）+ Bash 装机/运维脚本（`scripts/`）。
+脚本会以 root 在真实机器上改网络、装包、配 containerd、初始化/重装 K8s、管理 KVM 虚拟机。
+以下规则来自实际踩坑，改动前先读。
+
+## 目录与职责
+
+- `scripts/setup-deb.sh` / `scripts/setup-rhel.sh`：Debian/Ubuntu 与 RHEL/Fedora 两套对称装机脚本
+  （mirror/docker/k8s/runtime/init/join/cni/status/reset 等 action）。**改一边必须同步改另一边**，
+  `scripts/__tests__/net-guard.bash` 会检查两边共享原语是否逐字一致。
+- `scripts/k8s-ops.sh`、`scripts/kvm-setup.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
+  `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
+- `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
+- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），四套件 350+ 断言。
+- `docs/脚本升级日程与版本兼容台账.md`：上游版本兼容面、踩坑记录、升级清单。
+  升级/踩新坑后回填；功能规划看 `docs/ROADMAP.md`。
+
+## 通用约定
+
+- 运行时输出用英文（避免远端终端乱码）；代码注释用中文；文档用中文。
+- 脚本用 `set -Eeuo pipefail`。注意管道 SIGPIPE：长输出后接 `awk ... exit` 或 `| head -n1`
+  会触发 141 中止脚本。用 `grep -m1`，或让 `awk` 读完全部输入在 `END` 输出。
+- 长耗时命令（apt/dnf/大下载）不要静默 `>/dev/null 2>&1`：GUI 有 180s 无输出看门狗，
+  用 `run_with_heartbeat` / `apt_install` 并打进度/心跳。
+- 新逻辑要加 `t_<name>` 桩测试到对应 `scripts/__tests__/*.bash`，测试数据放 `$TMP_DIR`，
+  外部命令用 `stub` 替换，不要碰真实系统或联网。
+- 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
+  涉及 GUI 逻辑再跑 Rust 测试（改脚本时记得脚本是内嵌的，要重建 GUI 才算交付）。
+- 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试会 `load_script`）。
+- 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。
+
+## K8s / containerd / CNI 高频坑（这个项目已经踩过）
+
+### 1. 镜像地址改写：先查真名，处理前缀包含，覆盖所有镜像
+
+- 同一份清单可能引用多个镜像（initContainers + containers）。**每个镜像都要核对/改写/验证**，
+  不能只 grep 成功一个就算完。
+- 一个镜像名是另一个的字符串前缀时，宽泛替换会截断错误。典型：
+  `ghcr.io/flannel-io/flannel` 是 `ghcr.io/flannel-io/flannel-cni-plugin` 的前缀。
+  多条 `sed` 时把更具体的（`-cni-plugin`）放前面。
+- 不要臆造国内镜像仓库名。`docker.io/flannelcn/flannel*` 在 Docker Hub 根本不存在，
+  导致 Pod `Init:ImagePullBackOff`。镜像重写后要用可核对的官方仓库/tag（如
+  `docker.io/flannel/flannel`、`docker.io/flannel/flannel-cni-plugin`），必要时查 Hub API。
+- flannel 清单来自 `master`（会变）：注意多源回退、CIDR 改写、镜像域名两代
+  (`rancher/mirrored-*`、`ghcr.io/flannel-io/*`)，失配要 `[warn]`。
+
+### 2. containerd 版本 / 配置分支（1.7+ 与 2.x 并存）
+
+- 发行版 apt 仓库里的 `containerd` 版本冻结（Ubuntu 22.04 约 1.5，缺 CRI v1）；
+  阿里源只是镜像官方归档，不会变新。install 前必须校验版本 ≥1.7，过旧则移除 `containerd`/`runc`
+  改从 docker-ce 源装 `containerd.io`（只装 runtime，不装 Docker；用户只用 `ctr`/`crictl`）。
+- 配置字段随大版本不同：
+  - 1.x（config v2）：`sandbox_image`，插件路径 `io.containerd.grpc.v1.cri`
+  - 2.x（config v3）：`pinned_images.sandbox`，`io.containerd.cri.v1.images` / `.runtime`
+- 2.x 默认模板在 `io.containerd.cri.v1.images.registry` 带 `config_path`；
+  若再追加 `registry.mirrors` 会校验失败（`mirrors cannot be set when config_path is provided`），
+  `images` 插件 error → `io.containerd.grpc.v1.cri` 也 error → CRI 报
+  `unknown service runtime.v1.RuntimeService`，而 `runtime` 插件却显示 ok。
+  必须先用 `fix_containerd_v3_mirror_conflict()` 把该段 `config_path` 清空。
+- **不要用 `ctr plugins ls | grep -i cri | grep -qw ok` 判 CRI 可用**：
+  `images` 插件的 ok 不代表 runtime 服务已注册。优先 `crictl --runtime-endpoint ... info` 实测；
+  退回 `ctr plugins ls` 时只认 `io.containerd.cri.v1 runtime ok` 或 `io.containerd.grpc.v1 cri ok`。
+- pause 镜像版本必须与 kubeadm 要求一致（`kubeadm config images list` 输出），
+  并预拉 + 打上配置/ kubeadm 会用到的名字；本地命中后静态 Pod 不碰 `registry.k8s.io`。
+  `registry.k8s.io` 在国内不可达时会导致控制面静态 Pod 起不来。
+
+### 3. 报错 → 常见根因速查
+
+| 现象 | 优先怀疑 |
+|---|---|
+| `containerd not found` / 自动补装跑旧版 | 发行版仓库版本旧；需 `containerd.io` |
+| `unknown service runtime.v1.RuntimeService` | containerd <1.6 / 插件禁用 / 2.x `config_path`+`mirrors` 冲突 / `disabled_plugins` |
+| `kubeadm init` 到 `wait-control-plane` 或 `create ClusterRoleBinding: context deadline exceeded` | 控制面静态 Pod 起不来：pause 版本不对/拉不到、apiserver/etcd 异常；先看 `crictl pods`/`crictl ps -a` 与容器日志 |
+| Pod `Init:ImagePullBackOff` / `ImagePullBackOff` | 镜像仓库/路径写错（优先查）、tag 不存在、节点无法访问 registry/代理缺失 |
+| 节点 `NotReady`、CoreDNS/smoke Pod `Pending` | CNI DaemonSet 没跑起来（回到上一行），或 CNI 二进制缺失 |
+
+### 4. 代理与镜像拉取
+
+- CRI 拉镜像不读 apt 代理：需要给 containerd 注入 systemd drop-in
+  （`EnvironmentFile=/etc/environment`）；`ctr` 是独立进程，脚本里拉取前要 export 代理。
+- `kubeadm`/`kubectl` 是 Go 工具，必须设置 `NO_PROXY` 覆盖集群网段/内网 IP（`export_kube_noproxy`），
+  否则访问 apiserver 会走外网代理超时。
+- 改 `/etc/environment` 后 systemd 服务要 `daemon-reload` + 重启 containerd 才生效。
+
+### 5. 给脚本加诊断
+
+`kubeadm init` 失败时保留 `dump_kube_init_diag()` 输出（crictl pods/ps/logs、pause 镜像、
+config 关键字段、kubelet 日志）；`verify_containerd_cri` 失败保留 plugins/config/journal 输出。
+排查问题先看这些现场，不要只凭退出码猜。
