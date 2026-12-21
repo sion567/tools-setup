@@ -12,7 +12,7 @@
 - `scripts/k8s-ops.sh`、`scripts/kvm-setup.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），四套件 350+ 断言。
+- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），七套件 380+ 断言。
 - `docs/脚本升级日程与版本兼容台账.md`：上游版本兼容面、踩坑记录、升级清单。
   升级/踩新坑后回填；功能规划看 `docs/ROADMAP.md`。
 
@@ -30,6 +30,20 @@
 - 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试会 `load_script`）。
 - 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。
 
+## GUI 远端执行语义（踩过两次的坑）
+
+- `wrap_final` 生成的是 `sudo {inner}` **直跑单命令**（没有 bash -c）：inner 里带分号会把命令拆成
+  两截——第一段以 root 跑，后续段落裸跑为登录用户（曾导致 join 的 `export` 被当成命令报
+  `sudo: export: command not found`，kubeadm 裸跑非 root 失败）。多段命令要么
+  `bash -c` + `shell_quote` 整体提权（`run_ops_cmd`），要么用 `env VAR=... cmd` 单命令前缀（join）。
+- Fedora sudoers 默认 `always_set_home`：sudo 下 `$HOME` 强制 = /root（`-E` 也拦不住）。
+  远端命令引用登录用户家目录不要用 `$HOME` 展开；在 sudo 环境里用
+  `H=$(eval echo ~"$SUDO_USER")` 解析（`run_k8sops_smoke` 模式）。GUI 侧也不要用
+  `home_cache` 预计算远端路径——它是内存缓存，重启即空（冒烟按钮曾因此 exit 127）。
+- GUI 命令台/运维命令统一前置 `OPS_NO_PROXY` 豁免（同脚本侧 `export_kube_noproxy`）：
+  SSH 会话的 no_proxy 是连接建立时的旧值，改了 /etc/environment 也不会刷新到已存会话，
+  长连接跑新配置的命令必须自带豁免。
+
 ## K8s / containerd / CNI 高频坑（这个项目已经踩过）
 
 ### 1. 镜像地址改写：先查真名，处理前缀包含，覆盖所有镜像
@@ -44,6 +58,11 @@
   `docker.io/flannel/flannel`、`docker.io/flannel/flannel-cni-plugin`），必要时查 Hub API。
 - flannel 清单来自 `master`（会变）：注意多源回退、CIDR 改写、镜像域名两代
   (`rancher/mirrored-*`、`ghcr.io/flannel-io/*`)，失配要 `[warn]`。
+- 新版 flannel 清单移除了 install-cni 头容器：`/opt/cni/bin` 要单独装（`cni_binaries`：
+  rhel 装 containernetworking-plugins 后复制 `/usr/libexec/cni/*`，deb 装 kubernetes-cni
+  直落 /opt/cni/bin）。缺失会让所有非 hostNetwork Pod 卡 `ContainerCreating`
+  （loopback plugin not found），而 hostNetwork 的控制面/flannel/kube-proxy 看似正常——
+  "半好半坏"就是这个。
 
 ### 2. containerd 版本 / 配置分支（1.7+ 与 2.x 并存）
 
@@ -74,6 +93,7 @@
 | `kubeadm init` 到 `wait-control-plane` 或 `create ClusterRoleBinding: context deadline exceeded` | 控制面静态 Pod 起不来：pause 版本不对/拉不到、apiserver/etcd 异常；先看 `crictl pods`/`crictl ps -a` 与容器日志 |
 | Pod `Init:ImagePullBackOff` / `ImagePullBackOff` | 镜像仓库/路径写错（优先查）、tag 不存在、节点无法访问 registry/代理缺失 |
 | 节点 `NotReady`、CoreDNS/smoke Pod `Pending` | CNI DaemonSet 没跑起来（回到上一行），或 CNI 二进制缺失 |
+| Pod 卡 `ContainerCreating` 长时间不消失 | pause/镜像拉取挂起（经代理到不可达仓库），或 `/opt/cni/bin` 缺插件（见上一节） |
 
 ### 4. 代理与镜像拉取
 
@@ -88,3 +108,11 @@
 `kubeadm init` 失败时保留 `dump_kube_init_diag()` 输出（crictl pods/ps/logs、pause 镜像、
 config 关键字段、kubelet 日志）；`verify_containerd_cri` 失败保留 plugins/config/journal 输出。
 排查问题先看这些现场，不要只凭退出码猜。
+
+### 6. kubectl 多资源删除与编排子命令幂等
+
+- `kubectl delete` 不同资源类型必须**分条命令**：`kubectl delete svc X deployment Y`
+  会把 `deployment` 当成 svc 的名字（smoke_cleanup 曾因此从未删掉残留 deployment，
+  下次 create 报 already exists）。用 `TYPE/NAME` 斜杠形式或分条命令。
+- 可重复执行的编排子命令（smoke-test 等）把**清理放开头**：上一次运行可能被
+  总超时/强杀截断在清理之前，不能假设它正常退出过、清理已完成。
