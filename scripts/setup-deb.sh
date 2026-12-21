@@ -707,17 +707,30 @@ do_runtime() {
     mkdir -p /etc/containerd "$backup_dir"
     [ -f /etc/containerd/config.toml ] && cp -a /etc/containerd/config.toml "$backup_dir/" || true
 
-    # 从 containerd 默认模板生成，再改两处:
+    # 确定 kubeadm 该版本要求的 pause 镜像（如 registry.k8s.io/pause:3.10.2）：
+    # containerd 2.x 用 pinned_images.sandbox、1.x 用 sandbox_image；若配置里还是
+    # 模板默认版本，kubelet 起静态 Pod 时会去拉 registry.k8s.io（国内不可达），
+    # 控制面起不来，kubeadm init 会报 create ClusterRoleBinding: context deadline exceeded
+    local pause_ref="$PAUSE_IMAGE" pause_src pause_from_kubeadm=""
+    if command -v kubeadm >/dev/null 2>&1; then
+        pause_from_kubeadm=$(kubeadm config images list --image-repository registry.k8s.io 2>/dev/null \
+            | grep -m1 '/pause:') || true
+        [ -n "$pause_from_kubeadm" ] && pause_ref="$pause_from_kubeadm"
+    fi
+    pause_src=$(printf '%s' "$pause_ref" | sed 's#^registry.k8s.io#registry.aliyuncs.com/google_containers#')
+
+    # 从 containerd 默认模板生成，再改几处:
     #   SystemdCgroup=true -> 与 kubelet 的 cgroup 驱动一致(kubeadm 硬要求)
-    #   sandbox_image      -> 指向国内仓库，pause 组件免代理直拉
+    #   sandbox/pinned sandbox -> 与 kubeadm 需要的 pause 版本对齐（1.x/2.x 字段名不同）
     containerd config default > /etc/containerd/config.toml
     # 某些发行版/旧模板会显式禁用 CRI 插件（disabled_plugins = ["cri"]），
     # 会让 kubeadm 报 unknown service runtime.v1.RuntimeService；强制清空禁用列表
     sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' /etc/containerd/config.toml
     sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
-    sed -i -E "s#^[[:space:]]*sandbox_image = .*#sandbox_image = \"$PAUSE_IMAGE\"#" /etc/containerd/config.toml
+    sed -i -E "s#^([[:space:]]*sandbox_image[[:space:]]*=[[:space:]]*).*#\1\"$pause_ref\"#" /etc/containerd/config.toml
+    sed -i -E "s#^([[:space:]]*sandbox[[:space:]]*=[[:space:]]*).*#\1'$pause_ref'#" /etc/containerd/config.toml
 
-    # kubeadm init/join 会把 sandbox_image 改写成 registry.k8s.io/<pause>（Google 制品库，
+    # kubeadm init/join 会把 sandbox/pinned sandbox 改写成 registry.k8s.io/<pause>（Google 制品库，
     # 内网代理到不了）——给 registry.k8s.io 配 aliyun 映射，改写后的拉取也落到可达仓库
     plugin_key='io.containerd.grpc.v1.cri'
     grep -q 'io.containerd.cri.v1.images' /etc/containerd/config.toml && plugin_key='io.containerd.cri.v1.images'
@@ -728,20 +741,21 @@ do_runtime() {
   endpoint = ["https://registry.aliyuncs.com/google_containers"]
 EOF
 
-    # 再把 kubeadm 版本对应的 pause 镜像预拉 + 双注册成 registry.k8s.io 引用名：
-    # 本地命中后，kubeadm 改写 sandbox_image 也完全不碰网络。
+    # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
+    # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
     # ctr 的拉取需要代理环境变量（containerd 进程有 drop-in，但 ctr 是独立进程）
-    if command -v kubeadm >/dev/null 2>&1 && command -v ctr >/dev/null 2>&1; then
-        p=$(kubeadm config images list --image-repository registry.k8s.io 2>/dev/null \
-            | grep '/pause:' | head -n1)
-        src=$(echo "$p" | sed 's#^registry.k8s.io#registry.aliyuncs.com/google_containers#')
-        if [ -n "$p" ] && [ -n "$src" ]; then
-            pp=$(apt_proxy_url)
-            [ -n "$pp" ] && export http_proxy="$pp" https_proxy="$pp"
-            ctr -n k8s.io images inspect "$src" >/dev/null 2>&1 || \
-                ctr -n k8s.io images pull "$src" >/dev/null 2>&1 || true
-            ctr -n k8s.io images tag "$src" "$p" 2>/dev/null \
-                && echo "[ok] pause pre-pulled and tagged: $p"
+    if command -v ctr >/dev/null 2>&1 && [ -n "$pause_src" ]; then
+        local pp
+        pp=$(apt_proxy_url)
+        [ -n "$pp" ] && export http_proxy="$pp" https_proxy="$pp"
+        ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1 || \
+            ctr -n k8s.io images pull "$pause_src" >/dev/null 2>&1 || true
+        if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
+            [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
+                ctr -n k8s.io images tag "$pause_src" "$PAUSE_IMAGE" >/dev/null 2>&1 || true
+            echo "[ok] pause pre-pulled and tagged: $pause_ref"
+        else
+            echo "[warn] pause pre-pull failed (tag $pause_ref); kubelet may fail to start control-plane pods" >&2
         fi
     fi
 
@@ -772,7 +786,7 @@ EOF
         echo "(docker restarted to re-attach to containerd)"
     fi
     verify_containerd_cri || exit 1
-    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$PAUSE_IMAGE"
+    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$pause_ref"
     echo "Next: sudo bash $0 init"
 }
 
@@ -880,6 +894,29 @@ cni_binaries() {
     return 0
 }
 
+# kubeadm init 失败时的现场诊断：静态 Pod 起不来最常见是 pause 镜像拉取失败，
+# 表现为 wait-control-plane / create ClusterRoleBinding: context deadline exceeded
+dump_kube_init_diag() {
+    echo "--- crictl pods ---" >&2
+    crictl pods 2>&1 | tail -n 10 >&2 || true
+    echo "--- crictl ps -a ---" >&2
+    crictl ps -a 2>&1 | tail -n 20 >&2 || true
+    local pod cid
+    for pod in kube-apiserver kube-controller-manager kube-scheduler etcd; do
+        cid=$(crictl ps -a 2>/dev/null | awk -v p="$pod" '$0 ~ p { print $1; exit }') || true
+        if [ -n "$cid" ]; then
+            echo "--- crictl logs $pod (tail) ---" >&2
+            crictl logs --tail 20 "$cid" 2>&1 >&2 || true
+        fi
+    done
+    echo "--- pause images (crictl images) ---" >&2
+    crictl images 2>/dev/null | grep -i pause >&2 || true
+    echo "--- config.toml sandbox/registry ---" >&2
+    grep -nE 'sandbox|pinned_images|config_path|registry\.mirrors' /etc/containerd/config.toml 2>/dev/null | head -n 20 >&2 || true
+    echo "--- journalctl -u kubelet (tail) ---" >&2
+    journalctl -u kubelet -n 30 --no-pager 2>/dev/null >&2 || true
+}
+
 # ---------- init: 初始化控制平面 ----------
 do_init() {
     need_root "$@"
@@ -920,7 +957,11 @@ do_init() {
 
     echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
     echo "This downloads ~300 MB of images - takes several minutes."
-    kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"
+    if ! kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
+        echo "[ERROR] kubeadm init failed - diagnostics below" >&2
+        dump_kube_init_diag || true
+        die "kubeadm init failed; fix the cause above, then run 'sudo bash $0 reset -y' before retrying init"
+    fi
 
     # kubeconfig: root 直接可用; 普通用户复制一份
     local home

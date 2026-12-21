@@ -5,6 +5,7 @@ setup-ip.sh / setup-time.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / docke
 不修改任何原始脚本；脚本随 exe 内嵌分发，上传前仅在内存中做代理常量注入。
 
 > 后续规划、已知边界与设计决策记录见 [ROADMAP.md](ROADMAP.md)。
+> 脚本版本兼容面、上游版本日历与升级记录见 [脚本升级日程与版本兼容台账.md](脚本升级日程与版本兼容台账.md)。
 
 ## 构建与运行
 
