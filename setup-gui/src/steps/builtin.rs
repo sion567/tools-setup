@@ -1369,10 +1369,10 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     let mut osdb = kvm_base("kvm-osdb-update", "更新 osinfo 系统库", 37);
     osdb.group = GROUP_KVM.into();
     osdb.template = "bash {script} osdb-update".into();
-    osdb.description = "oslist 数据源太旧（下拉缺新 Fedora 条目）时用：先走发行版仓库升级，\
+    osdb.description = "oslist 数据源太旧时用：先走发行版仓库升级，\
         不够再导入上游库（GitLab，国内网络不稳）。纯离线做法：把 osinfo-db-*.tar.xz \
         经「文件传输」传到远端 .config/linux-setup-gui/ 后再跑本步，自动本地导入。\
-        跑完重跑「列出可用 os-variant」刷新下拉".into();
+        跑完重跑「列出可用 os-variant」刷新候选".into();
 
     let mut install = kvm_base("kvm-install", "安装 KVM (qemu/libvirt)", 38);
     install.group = GROUP_KVM.into();

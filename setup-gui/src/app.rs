@@ -1568,9 +1568,14 @@ impl App {
                         self.toast("os-variant 解析为空（未保存）：检查 osinfo-query / virt-install 是否可用");
                     } else {
                         let n = ids.len();
+                        let host = self
+                            .state
+                            .machine(&mid)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| mid.clone());
                         self.kvm.os_variants.insert(mid.clone(), ids);
                         self.toast(format!(
-                            "os-variant 已保存（{n} 个）：创建虚拟机的 os-variant 参数现在有下拉候选"
+                            "os-variant 已保存（{n} 个，宿主机 {host}）：创建虚拟机的 os-variant 下拉候选来自这台机器"
                         ));
                     }
                 }

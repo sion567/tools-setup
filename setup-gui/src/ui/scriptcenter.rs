@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::scripts::ScriptName;
+use crate::ui::highlight::{self, Syntax};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -127,16 +128,24 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             }
             right.label(format!("{} 行", content.lines().count()));
         });
+        let syntax = if title.ends_with(".toml") {
+            Syntax::Toml
+        } else if title.ends_with(".sh") {
+            Syntax::Bash
+        } else {
+            Syntax::Plain
+        };
+        right.label(
+            egui::RichText::new("只读高亮预览（可框选复制；原来的 TextEdit 修改也不会保存）")
+                .weak()
+                .small(),
+        );
+        let width = right.available_width();
         egui::ScrollArea::vertical()
             .id_salt("script_view")
             .auto_shrink([false, false])
             .show(right, |right| {
-                let mut text = content.clone();
-                right.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .code_editor()
-                        .desired_rows(28),
-                );
+                highlight::code_view(right, &content, syntax, width);
             });
     });
 }

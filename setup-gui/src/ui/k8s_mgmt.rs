@@ -19,8 +19,6 @@ pub struct K8sMgmtState {
     pub pick_open: bool,
     /// 弹窗里勾选的机器 id（打开时预勾现有成员；确定 = 整份成员清单）
     pub pick_sel: BTreeSet<String>,
-    /// 本页步骤卡片是否已做过"默认展开"种子（只播一次，之后尊重用户手动收起）
-    pub expanded_seeded: bool,
 }
 
 impl Default for K8sMgmtState {
@@ -29,7 +27,6 @@ impl Default for K8sMgmtState {
             cluster_sel: -1,
             pick_open: false,
             pick_sel: BTreeSet::new(),
-            expanded_seeded: false,
         }
     }
 }
@@ -171,16 +168,6 @@ fn create_cluster_and_pick(app: &mut App) {
 }
 
 pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
-    // 本页步骤卡片默认展开（hostname/swap/CNI/系列这些参数就摆在卡片里，不让用户猜）：
-    // 只在首次进页时播种一次；这些步骤在装机向导里被隐藏，播种对向导无副作用
-    if !app.k8sm.expanded_seeded {
-        for sid in
-            ["k8s-node-prep", "init", "cni", "join-cp", "kops-upgrade-plan", "kops-upgrade-control", "kops-drain", "kops-uncordon", "kops-upgrade-node"]
-        {
-            app.wizard.expanded.insert(sid.to_string());
-        }
-        app.k8sm.expanded_seeded = true;
-    }
     let candidates = import_candidates(&app.state.groups, &app.state.machines);
 
     if app.state.clusters.is_empty() {

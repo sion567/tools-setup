@@ -297,6 +297,7 @@ fn machine_row(
         {
             app.selected = Some(m.id.clone());
             app.log_view_machine = Some(m.id.clone());
+            crate::ui::kvm::sync_host_from_selected(app);
         }
         if running > 0 {
             ui.label(
@@ -421,6 +422,7 @@ fn render_machine_child(
         {
             app.selected = Some(c.id.clone());
             app.log_view_machine = Some(c.id.clone());
+            crate::ui::kvm::sync_host_from_selected(app);
         }
     });
     if has_grand && app.kvm.tree_expanded.contains(&c.id) {

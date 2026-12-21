@@ -564,6 +564,70 @@ pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
     p.kvm_installed && p.libvirtd == "active"
 }
 
+/// 机器树/状态栏选中机器变化时同步 KVM 宿主机下拉：只同步当前能用的宿主机，
+/// 非宿主机不抢占 machine_sel（下拉里会以置灰项展示它）。
+pub(crate) fn sync_host_from_selected(app: &mut App) {
+    let Some(id) = app.selected.clone() else { return };
+    let usable = app
+        .state
+        .machine(&id)
+        .is_some_and(|m| is_kvm_host(m) && !app.kvm.probe_failed.contains_key(&id));
+    if usable {
+        app.kvm.machine_sel = id;
+    }
+}
+
+/// 宿主机下拉的树形行：按 jump_via 缩进，合格宿主机可选，其余置灰并说明原因。
+fn render_host_tree(
+    ui: &mut egui::Ui,
+    parent_id: Option<&str>,
+    depth: usize,
+    machines: &[crate::model::Machine],
+    parents: &BTreeMap<String, Option<String>>,
+    status: &BTreeMap<String, (bool, String)>,
+    sel: &mut String,
+    on_pick: &mut dyn FnMut(&str),
+) {
+    if depth > 8 {
+        return;
+    }
+    let mut children: Vec<&crate::model::Machine> = machines
+        .iter()
+        .filter(|m| parents.get(&m.id).and_then(|p| p.as_deref()) == parent_id)
+        .collect();
+    children.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    for m in children {
+        let (enabled, reason) = status.get(&m.id).cloned().unwrap_or((false, String::new()));
+        let label = if enabled {
+            m.name.clone()
+        } else {
+            format!("{}（{}）", m.name, reason)
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(14.0 * (depth - 1) as f32);
+            let response = if enabled {
+                ui.selectable_value(sel, m.id.clone(), label)
+            } else {
+                ui.add_enabled(false, egui::Button::selectable(false, label))
+                    .on_hover_text(reason.clone())
+            };
+            if enabled && response.clicked() {
+                on_pick(&m.id);
+            }
+        });
+        render_host_tree(
+            ui,
+            Some(&m.id),
+            depth + 1,
+            machines,
+            parents,
+            status,
+            sel,
+            on_pick,
+        );
+    }
+}
+
 /// "未列入"的原因——只点名与 KVM 有关的机器:
 ///  * 曾是宿主机、但最近一轮探测连不上的（已移出下拉，要让人看到它为什么没了）
 ///  * 装了 qemu 但 libvirt 没起来的（apt/dnf 半路失败、服务未启动的典型残留）
@@ -619,46 +683,89 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         .collect();
 
     let mut retest = false;
-    // 机器选择：仅列 达标（qemu 已装 + libvirt 可用）且本轮探测未失败的宿主机
+    // 机器选择：列出全部机器，但只有达标（qemu 已装 + libvirt 可用、且本轮探测未失败）
+    // 的宿主机可选；其余置灰并说明原因，便于和左侧机器树双向联动时看到"为什么选不了"。
     ui.horizontal(|ui| {
         ui.label("宿主机：");
-        let hosts: Vec<_> = app
+        let choices: Vec<(String, String, bool, String)> = app
             .state
             .machines
             .iter()
-            .filter(|m| is_kvm_host(m) && !app.kvm.probe_failed.contains_key(&m.id))
-            .map(|m| (m.id.clone(), m.name.clone()))
+            .map(|m| {
+                let enabled = is_kvm_host(m) && !app.kvm.probe_failed.contains_key(&m.id);
+                let reason = if enabled {
+                    String::new()
+                } else {
+                    kvm_not_ready_reason(&app.kvm.probe_failed, m)
+                        .unwrap_or_else(|| "未探测到 KVM（先执行「安装 KVM」）".into())
+                };
+                (m.id.clone(), m.name.clone(), enabled, reason)
+            })
             .collect();
-        // 选中失效（探测后掉出下拉，如原选中的 91 变不可达）时自动改选第一台
-        if !hosts.iter().any(|(id, _)| *id == app.kvm.machine_sel) {
-            app.kvm.machine_sel = hosts.first().map(|(id, _)| id.clone()).unwrap_or_default();
+        // 当前值失效（探测后掉出候选，如原选中的 91 变不可达）时自动改选第一台可用宿主机
+        if !choices
+            .iter()
+            .any(|(id, _, enabled, _)| *enabled && *id == app.kvm.machine_sel)
+        {
+            app.kvm.machine_sel = choices
+                .iter()
+                .find(|(_, _, enabled, _)| *enabled)
+                .map(|(id, _, _, _)| id.clone())
+                .unwrap_or_default();
         }
-        if hosts.is_empty() {
-            if !app.kvm.host_probing.is_empty() {
-                ui.spinner();
-                ui.label(egui::RichText::new("候选机检测中…").weak());
-            } else {
-                ui.label(
-                    egui::RichText::new(
-                        "（没有可用的 KVM 宿主机——在「装机向导」执行「安装 KVM」后会自动重探测，达标即出现在这里）",
-                    ).weak(),
-                );
-            }
-            return;
-        }
+        // 显示完整层级路径（如 241 / vm1），避免两台机器都叫 vm1 时分不清
+        let selected_name =
+            crate::ui::machine_combo::machine_label(&app.state.machines, &app.kvm.machine_sel);
+        let status: BTreeMap<String, (bool, String)> = choices
+            .iter()
+            .map(|(id, _, enabled, reason)| (id.clone(), (*enabled, reason.clone())))
+            .collect();
+        let parents = crate::ui::machine_combo::machine_parents(&app.state.machines);
         egui::ComboBox::from_id_salt("kvm_machine")
-            .selected_text(
-                hosts
-                    .iter()
-                    .find(|(id, _)| *id == app.kvm.machine_sel)
-                    .map(|(_, n)| n.as_str())
-                    .unwrap_or("选择…"),
-            )
+            .selected_text(selected_name)
             .show_ui(ui, |ui| {
-                for (id, name) in &hosts {
-                    ui.selectable_value(&mut app.kvm.machine_sel, id.clone(), name);
-                }
+                ui.set_min_width(260.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    let mut picked = None;
+                    render_host_tree(
+                        ui,
+                        None,
+                        1,
+                        &app.state.machines,
+                        &parents,
+                        &status,
+                        &mut app.kvm.machine_sel,
+                        &mut |id| picked = Some(id.to_string()),
+                    );
+                    if let Some(id) = picked {
+                        app.selected = Some(id.clone());
+                        app.log_view_machine = Some(id);
+                    }
+                });
             });
+        if let Some(sel) = &app.selected {
+            if let Some((_, name, enabled, reason)) = choices.iter().find(|(id, _, _, _)| id == sel)
+            {
+                if !enabled {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "机器树选中：{name}（{reason}，已置灰）"
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
+            }
+        }
+        if !choices.iter().any(|(_, _, enabled, _)| *enabled) {
+            ui.label(
+                egui::RichText::new(
+                    "（暂无可用宿主机：在「装机向导」执行「安装 KVM」后会自动重探测并上架）",
+                )
+                .weak()
+                .small(),
+            );
+        }
         if !app.kvm.host_probing.is_empty() {
             ui.spinner()
                 .on_hover_text("宿主机候选检测中：成功自动上架，连不上的自动移出");
@@ -1574,6 +1681,22 @@ vm4|shut off|||N/A
         assert_eq!(
             parse_os_variants("---OSIDS---\nwin11\nfedora44\n"),
             vec!["win11", "fedora44"]
+        );
+    }
+
+    #[test]
+    fn parse_os_variants_keeps_new_ubuntu_ids() {
+        let out = "---OSIDS---\nrocky-unknown\nubuntu-lts-latest\nubuntu25.10\nubuntu25.04\nubuntu24.10\nubuntu24.04\n---END---\n";
+        assert_eq!(
+            parse_os_variants(out),
+            vec![
+                "rocky-unknown",
+                "ubuntu-lts-latest",
+                "ubuntu25.10",
+                "ubuntu25.04",
+                "ubuntu24.10",
+                "ubuntu24.04"
+            ]
         );
     }
 

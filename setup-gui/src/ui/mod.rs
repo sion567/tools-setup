@@ -11,6 +11,7 @@ pub mod logs;
 pub mod machines;
 pub(crate) mod machine_combo;
 pub mod scriptcenter;
+pub(crate) mod searchable_combo;
 pub mod settings;
 pub mod wizard;
 
@@ -41,6 +42,9 @@ pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
                     .clicked()
                 {
                     app.tab = tab;
+                    if tab == Tab::Kvm {
+                        crate::ui::kvm::sync_host_from_selected(app);
+                    }
                     if tab == Tab::SettingsPage {
                         app.settings_draft = app.state.settings.clone();
                         app.settings_dirty = false;
@@ -392,7 +396,9 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                 if kvm_resp.clicked() {
                     app.tab = crate::app::Tab::Kvm;
                     // 宿主机下拉只收「qemu 已装 + libvirt 可用」的机器；未装的不抢占当前选择
-                    if crate::ui::kvm::is_kvm_host(m) {
+                    if crate::ui::kvm::is_kvm_host(m)
+                        && !app.kvm.probe_failed.contains_key(&mid)
+                    {
                         app.kvm.machine_sel = mid.clone();
                     }
                 }

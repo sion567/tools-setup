@@ -5,11 +5,16 @@ use crate::app::App;
 use crate::model::{Machine, StepState, StepStatus};
 use crate::steps::{builtin, find_step, grouped_step_ids};
 use crate::steps::schema::{Danger, ParamType, StepDef};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct WizardState {
-    pub expanded: BTreeSet<String>,
+    /// 当前展开的步骤，键 = (machine_id, step_id)
+    pub expanded: BTreeSet<(String, String)>,
+    /// 用户手动点过标题的步骤：本次会话内不再按状态自动改它的展开状态
+    pub manual_toggled: BTreeSet<(String, String)>,
+    /// 可搜索下拉的过滤词，键 = (machine_id, step_id, param key)
+    pub combo_filters: BTreeMap<(String, String, String), String>,
     pub preview: Option<(String, String)>,
     /// None = 自动选第一个未完成组；手动点选后记住，组不再可见时回退自动
     pub group_sel: Option<String>,
@@ -432,12 +437,18 @@ fn status_badge(
     ui.label(egui::RichText::new(text).color(color));
 }
 
-/// 渲染一个步骤卡片（向导 / KVM / 备份页共用）
+/// 渲染一个步骤卡片（向导 / KVM / K8s 管理 / 备份页共用）
 pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step: &StepDef) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
     let enabled = m.enabled_steps.contains(&step.id);
     let state = m.step_states.get(&step.id);
     let running_now = state.map(|s| s.status == StepStatus::Running).unwrap_or(false);
+
+    // 默认全部折叠：成功/未执行/失败都一样，不自动展开；用户手动点过的本次会话内保留。
+    let key = (machine_id.to_string(), step.id.clone());
+    if !app.wizard.manual_toggled.contains(&key) {
+        app.wizard.expanded.remove(&key);
+    }
 
     let mut changed = false;
     let mut enabled2 = enabled;
@@ -452,13 +463,14 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
             status_badge(ui, state, running_now, &m, &step.id);
             // 标题行（点击标题展开/收起）
             ui.horizontal(|ui| {
-                let expanded = app.wizard.expanded.contains(&step.id);
+                let expanded = app.wizard.expanded.contains(&key);
                 let title = egui::RichText::new(step.title.as_str()).strong();
                 if ui.selectable_label(expanded, title).clicked() {
+                    app.wizard.manual_toggled.insert(key.clone());
                     if expanded {
-                        app.wizard.expanded.remove(&step.id);
+                        app.wizard.expanded.remove(&key);
                     } else {
-                        app.wizard.expanded.insert(step.id.clone());
+                        app.wizard.expanded.insert(key.clone());
                     }
                 }
                 // 体检驱动的代理建议徽标（四态）：
@@ -593,7 +605,7 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
     }
 
     // ---- 展开区 ----
-    if app.wizard.expanded.contains(&step.id) {
+    if app.wizard.expanded.contains(&key) {
         #[allow(deprecated)] // ui.indent 需要 Id
         let indent_id = egui::Id::new(("indent", machine_id.to_string(), step.id.clone()));
         ui.indent(indent_id, |ui| {
@@ -642,28 +654,64 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                                         if !val.trim().is_empty() && !opts.iter().any(|(v, _)| *v == val) {
                                             opts.insert(0, (val.clone(), format!("{val}（当前值）")));
                                         }
-                                        let shown = opts
-                                            .iter()
-                                            .find(|(v, _)| *v == val)
-                                            .map(|(_, l)| l.clone())
-                                            .unwrap_or_else(|| {
-                                                if val.is_empty() { "选择…".into() } else { val.clone() }
-                                            });
-                                        egui::ComboBox::from_id_salt((
-                                            "param_dyn", machine_id.to_string(),
-                                            step.id.clone(), p.key.clone(),
-                                        ))
-                                        .selected_text(shown)
-                                        .show_ui(ui, |ui| {
-                                            for (v, l) in &opts {
-                                                ui.selectable_value(&mut val, v.clone(), l);
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text(format!(
-                                            "候选 {} 项，来自本机的探测/检测结果（未检测到候选时此参数是手输文本框）",
-                                            opts.len()
-                                        ));
+                                        let host = app
+                                            .state
+                                            .machine(machine_id)
+                                            .map(|m| m.name.clone())
+                                            .unwrap_or_else(|| machine_id.to_string());
+                                        let hover = format!(
+                                            "候选 {} 项，来自宿主机 {} 的探测/检测结果（未检测到候选时此参数是手输文本框）",
+                                            opts.len(), host
+                                        );
+                                        if step.id == "kvm-create" && p.key == "osvar" {
+                                            // os-variant 候选几十条，用可搜索下拉；过滤词跨帧保存
+                                            let filter_key = (
+                                                machine_id.to_string(),
+                                                step.id.clone(),
+                                                p.key.clone(),
+                                            );
+                                            let filter =
+                                                app.wizard.combo_filters.entry(filter_key).or_default();
+                                            crate::ui::searchable_combo::searchable_combo(
+                                                ui,
+                                                (
+                                                    "param_dyn_search",
+                                                    machine_id.to_string(),
+                                                    step.id.clone(),
+                                                    p.key.clone(),
+                                                ),
+                                                &opts,
+                                                &mut val,
+                                                filter,
+                                                "输入过滤 os-variant…",
+                                                240.0,
+                                            )
+                                            .on_hover_text(hover);
+                                        } else {
+                                            let shown = opts
+                                                .iter()
+                                                .find(|(v, _)| *v == val)
+                                                .map(|(_, l)| l.clone())
+                                                .unwrap_or_else(|| {
+                                                    if val.is_empty() {
+                                                        "选择…".into()
+                                                    } else {
+                                                        val.clone()
+                                                    }
+                                                });
+                                            egui::ComboBox::from_id_salt((
+                                                "param_dyn", machine_id.to_string(),
+                                                step.id.clone(), p.key.clone(),
+                                            ))
+                                            .selected_text(shown)
+                                            .show_ui(ui, |ui| {
+                                                for (v, l) in &opts {
+                                                    ui.selectable_value(&mut val, v.clone(), l);
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(hover);
+                                        }
                                     } else {
                                         let mut fe = egui::TextEdit::singleline(&mut val)
                                             .desired_width(240.0);
@@ -759,16 +807,31 @@ pub(crate) fn step_card(app: &mut App, ui: &mut egui::Ui, machine_id: &str, step
                     app.wizard.preview = Some((step.id.clone(), cmd));
                 }
                 let run_label = match step.danger {
-                    crate::steps::schema::Danger::Destructive => {
+                    Danger::Destructive => {
                         egui::RichText::new("! 执行此步骤（有风险）").color(egui::Color32::from_rgb(230, 90, 90))
                     }
-                    crate::steps::schema::Danger::Warn => {
+                    Danger::Warn => {
                         egui::RichText::new("执行此步骤").color(egui::Color32::from_rgb(230, 170, 60))
                     }
-                    _ => egui::RichText::new("执行此步骤"),
+                    Danger::Normal => egui::RichText::new("执行此步骤"),
                 };
-                if ui.button(run_label).clicked() {
+                let danger_tip = match step.danger {
+                    Danger::Warn => Some("黄色：会修改机器配置，脚本会自动备份；执行前需确认。"),
+                    Danger::Destructive => Some("红色：不可恢复操作；执行前需强确认。"),
+                    Danger::Normal => None,
+                };
+                let run = ui.button(run_label);
+                let run = if let Some(tip) = danger_tip {
+                    run.on_hover_text(tip)
+                } else {
+                    run
+                };
+                if run.clicked() {
                     request_run(app, machine_id, &step.id);
+                }
+                if let Some(tip) = danger_tip {
+                    ui.label(egui::RichText::new("?").weak().small())
+                        .on_hover_text(tip);
                 }
             });
 

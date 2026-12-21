@@ -45,7 +45,7 @@ fn machine_paths(machines: &[Machine]) -> BTreeMap<String, String> {
     out
 }
 
-fn machine_label(machines: &[Machine], sel: &str) -> String {
+pub(crate) fn machine_label(machines: &[Machine], sel: &str) -> String {
     if sel.is_empty() {
         return PLACEHOLDER.into();
     }

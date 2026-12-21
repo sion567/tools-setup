@@ -1,11 +1,11 @@
-//! 只读命令预览的轻量 bash 语法高亮。
+//! 通用只读代码高亮显示（等宽 + 深底 + 按 token 上色）。
 //!
 //! 背景：egui 的 `TextEdit::code_editor()` 只有等宽字体 + 可编辑，没有任何语法高亮。
-//! 首配命令、步骤命令预览、join 命令这类只读预览框本来就不接收输入（改了也丢弃），
-//! 换成按 token 上色的 `Label` 渲染，选中/复制能力保留（`selectable_labels` 默认开）。
+//! 首配命令、步骤命令预览、脚本中心的代码查看器这类地方本来就不接收输入
+//! （改了也丢弃），换成按 token 上色的 `Label` 渲染，选中/复制能力保留。
 //!
-//! 刻意不引入 syntect 这类完整语法库：目标只是"看得舒服"，
-//! 覆盖注释 / 字符串 / 变量 / 控制关键字 / 命令位置 / heredoc 就够了，
+//! `code_view` 是通用入口：调用方传 `Syntax` 决定高亮规则，目前支持
+//! Bash / TOML / 纯文本。刻意不引入 syntect 这类完整语法库：目标只是"看得舒服"，
 //! 零依赖、编译快，配色固定深底（借用 VS Code Dark+）保证明暗主题下都可读。
 
 use egui::{Color32, CornerRadius, FontId, Frame, Label, Margin, TextFormat, TextStyle};
@@ -18,17 +18,31 @@ const FG_STRING: Color32 = Color32::from_rgb(0xCE, 0x91, 0x78);
 const FG_VARIABLE: Color32 = Color32::from_rgb(0x9C, 0xDC, 0xFE);
 const FG_KEYWORD: Color32 = Color32::from_rgb(0xC5, 0x86, 0xC0);
 const FG_COMMAND: Color32 = Color32::from_rgb(0xDC, 0xDC, 0xAA);
+const FG_NUMBER: Color32 = Color32::from_rgb(0xB5, 0xCE, 0xA8);
+const FG_TABLE: Color32 = Color32::from_rgb(0x4E, 0xC9, 0xB0);
 
-/// 按目标宽度渲染一段 bash 代码预览（等宽 + 深底 + 语法高亮）。
-/// `width` 传 `ui.available_width()` 或固定值（如 720.0）。
+/// 支持的高亮语法；新增语言只需加一个分支和对应扫描函数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Syntax {
+    Bash,
+    Toml,
+    Plain,
+}
+
+/// 按目标宽度渲染一段 bash 代码预览（兼容旧调用）。
 pub fn code_preview(ui: &mut egui::Ui, text: &str, width: f32) {
+    code_view(ui, text, Syntax::Bash, width);
+}
+
+/// 通用代码显示：`syntax` 决定高亮规则，`width` 传 `ui.available_width()` 或固定值。
+pub fn code_view(ui: &mut egui::Ui, text: &str, syntax: Syntax, width: f32) {
     let font = ui
         .style()
         .text_styles
         .get(&TextStyle::Monospace)
         .cloned()
         .unwrap_or_else(|| FontId::monospace(13.0));
-    let job = highlight_bash(text, font, width);
+    let job = layout_job(text, syntax, font, width);
     Frame::new()
         .fill(BG)
         .inner_margin(Margin::symmetric(6, 4))
@@ -41,6 +55,20 @@ pub fn code_preview(ui: &mut egui::Ui, text: &str, width: f32) {
             ui.set_min_width((width - 12.0).max(0.0));
             ui.add(Label::new(job));
         });
+}
+
+/// 生成高亮后的 LayoutJob；也供测试直接断言分段无损。
+pub(crate) fn layout_job(text: &str, syntax: Syntax, font: FontId, width: f32) -> LayoutJob {
+    match syntax {
+        Syntax::Bash => highlight_bash(text, font, width),
+        Syntax::Toml => highlight_toml(text, font, width),
+        Syntax::Plain => {
+            let mut job = LayoutJob::default();
+            job.wrap = TextWrapping::wrap_at_width(width);
+            job.append(text, 0.0, TextFormat::simple(font, FG_DEFAULT));
+            job
+        }
+    }
 }
 
 fn highlight_bash(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
@@ -70,6 +98,103 @@ fn highlight_bash(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
         heredoc_end = scan_line(line, &mut job, &f_def, &f_com, &f_str, &f_var, &f_kw, &f_cmd);
     }
     job
+}
+
+/// TOML：注释 / 表头 / 键 / 字符串 / 布尔 / 数字分段上色。
+fn highlight_toml(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap = TextWrapping::wrap_at_width(wrap_width);
+    let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
+    let f_def = fmt(FG_DEFAULT);
+    let f_com = fmt(FG_COMMENT);
+    let f_key = fmt(FG_VARIABLE);
+    let f_str = fmt(FG_STRING);
+    let f_kw = fmt(FG_KEYWORD);
+    let f_num = fmt(FG_NUMBER);
+    let f_tbl = fmt(FG_TABLE);
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            job.append(line, 0.0, f_com.clone());
+        } else if trimmed.starts_with('[') {
+            job.append(line, 0.0, f_tbl.clone());
+        } else {
+            scan_toml_line(line, &mut job, &f_def, &f_com, &f_key, &f_str, &f_kw, &f_num);
+        }
+    }
+    job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_toml_line(
+    line: &str,
+    job: &mut LayoutJob,
+    f_def: &TextFormat,
+    f_com: &TextFormat,
+    f_key: &TextFormat,
+    f_str: &TextFormat,
+    f_kw: &TextFormat,
+    f_num: &TextFormat,
+) {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    // `=` 之前是键；之后是值（数组里的字符串也会正确按字符串色）
+    let mut before_eq = true;
+
+    while i < n {
+        let c = chars[i];
+        if c == '#' {
+            let rest: String = chars[i..].iter().collect();
+            job.append(&rest, 0.0, f_com.clone());
+            break;
+        }
+        if c == '"' || c == '\'' {
+            let q = c;
+            let mut j = i + 1;
+            while j < n {
+                if q == '"' && chars[j] == '\\' && j + 1 < n {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == q {
+                    break;
+                }
+                j += 1;
+            }
+            let stop = (j + 1).min(n);
+            job.append(&chars[i..stop].iter().collect::<String>(), 0.0, f_str.clone());
+            i = stop;
+            continue;
+        }
+        if c == '=' {
+            job.append("=", 0.0, f_def.clone());
+            before_eq = false;
+            i += 1;
+            continue;
+        }
+        if is_word_char(c) {
+            let start = i;
+            while i < n && is_word_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let format = if before_eq {
+                f_key.clone()
+            } else if word == "true" || word == "false" {
+                f_kw.clone()
+            } else if word.replace('_', "").parse::<f64>().is_ok() {
+                f_num.clone()
+            } else {
+                f_def.clone()
+            };
+            job.append(&word, 0.0, format);
+            continue;
+        }
+        job.append(&c.to_string(), 0.0, f_def.clone());
+        i += 1;
+    }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -325,5 +450,27 @@ mod tests {
             .find(|s| s.byte_range.start.0 <= off && off < s.byte_range.end.0)
             .unwrap();
         assert_eq!(sec.format.color, FG_COMMAND);
+    }
+
+    /// TOML 分段同样必须无损拼回原文，且表头/键/值能被识别。
+    #[test]
+    fn toml_spans_round_trip() {
+        let text = "# 说明\nid = \"my-step\"\norder = 35\nneeds_root = true\n[[params]]\nkey = \"verbose\"\n";
+        let job = layout_job(text, Syntax::Toml, FontId::monospace(13.0), 720.0);
+        assert_eq!(job.text, text);
+        let color_at = |needle: &str| {
+            let off = text.find(needle).unwrap();
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start.0 <= off && off < s.byte_range.end.0)
+                .unwrap()
+                .format
+                .color
+        };
+        assert_eq!(color_at("[[params]]"), FG_TABLE);
+        assert_eq!(color_at("id"), FG_VARIABLE);
+        assert_eq!(color_at("\"my-step\""), FG_STRING);
+        assert_eq!(color_at("true"), FG_KEYWORD);
+        assert_eq!(color_at("35"), FG_NUMBER);
     }
 }
