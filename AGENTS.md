@@ -55,7 +55,7 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 
 - 新增顶层变量要同步更新 `scripts/__tests__/gen-parity.bash` 的固定名单与静态检查；改 `VERSION` 要同步 `setup-gui/src/scripts.rs:374` 的版本断言。
 - `tools/gen-setup.sh` 自身的改动同样要跑 `gen-parity`（套件内含只操作临时副本的破坏性负向用例）。
-- 离线直接拷 `scripts/` 目录不需要 `tools/`，但另一侧都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行）。
+- 离线直接拷 `scripts/` 目录不需要 `tools/`，但脚本都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行）。
 
 ## GUI 远端执行语义（踩过两次的坑）
 
