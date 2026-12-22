@@ -61,17 +61,39 @@ product_name() { # deb|rhel|kvm -> 产物文件名
 
 frag_of() { # @@KVM_IMAGE_OS@@ -> kvm-image-os.sh
     local name="${1#@@}"; name="${name%@@}"
-    echo "$(echo "$name" | tr '[:upper:]' '[:lower:]' | tr '_' '-').sh"
+    name="${name,,}"          # bash 4+ 内置改小写，避免 fork tr
+    echo "${name//_/-}.sh"
 }
 
-products=()
+# 一次 awk 批量去行尾 \r 并强制补末尾换行（print 保证末尾换行，防 sed r 粘连；
+# Git Bash 下逐文件起 sed/awk 的进程启动开销远大于 awk 本身，勿改回 Bash 逐行循环）
+normalize_lf_files() { # $1=输出名前缀（空=原文件名），其余=待规范化文件（相对 SRC_DIR）
+    local prefix="$1"; shift
+    [ $# -gt 0 ] || return 0
+    awk -v tmp="$TMP_GEN" -v prefix="$prefix" '
+        FNR == 1 {
+            n = split(FILENAME, p, "/")
+            out = tmp "/" prefix p[n]
+            printf "" > out
+        }
+        { sub(/\r$/, ""); print > out }
+    ' "$@"
+}
+
+tpls=()
 for target in "${targets[@]}"; do
     tpl="template-$target.tpl"
     [ -f "$tpl" ] || die "target '$target' is not enabled (missing $tpl)"
+    tpls+=("$tpl")
+    : > "$TMP_GEN/$tpl"   # 空模板时 awk 不会触发 FNR==1，先建空产物
+done
+normalize_lf_files "" "${tpls[@]}"
 
-    # 去 \r 并强制补末尾换行；awk 1 保证末尾有换行，防止 sed r 把片段与下一行粘起来
-    sed 's/\r$//' "$tpl" | awk 1 > "$TMP_GEN/$target.tpl"
-
+# 先盘点所有目标的占位符与片段，再一次性规范化片段（同一片段只处理一次）
+frags=()
+seen_frags=" "
+for target in "${targets[@]}"; do
+    tpl="template-$target.tpl"
     # 模板里含 @@ 的行必须独占一个占位符，否则 sed r 会把原行文字留下
     ph_names=()
     while IFS= read -r line; do
@@ -81,28 +103,41 @@ for target in "${targets[@]}"; do
                     || die "$tpl: placeholder line must be exactly @@NAME@@: $line"
                 ph="${line#@@}"; ph_names+=("${ph%@@}") ;;
         esac
-    done < "$TMP_GEN/$target.tpl"
+    done < "$TMP_GEN/$tpl"
 
     # 跑 sed 前逐个检查片段存在且非空（GNU sed r 对缺失文件静默当空文件、退出码仍为 0）
     sed_script="$TMP_GEN/$target.sed"
     : > "$sed_script"
-    idx=0
     for ph in "${ph_names[@]}"; do
         frag="$(frag_of "@@$ph@@")"
         [ -s "$frag" ] || die "$tpl: missing or empty fragment: $frag"
-        norm="$TMP_GEN/frag_${target}_${idx}"
-        sed 's/\r$//' "$frag" | awk 1 > "$norm"
-        printf '/^@@%s@@$/r %s\n/^@@%s@@$/d\n' "$ph" "$norm" "$ph" >> "$sed_script"
-        idx=$((idx + 1))
+        case "$seen_frags" in
+            *" $frag "*) ;;
+            *) seen_frags+="$frag "; frags+=("$frag") ;;
+        esac
+        printf '/^@@%s@@$/r %s\n/^@@%s@@$/d\n' "$ph" "$TMP_GEN/norm-$frag" "$ph" >> "$sed_script"
     done
+done
+normalize_lf_files "norm-" "${frags[@]}"
 
+products=()
+product_paths=()
+for target in "${targets[@]}"; do
+    tpl="template-$target.tpl"
     product="$(product_name "$target")"
-    (cd "$TMP_GEN" && sed -f "$target.sed" "$target.tpl" > "$product")
-    if grep -q '@@' "$TMP_GEN/$product"; then
-        die "$product: unresolved placeholder marker '@@' in generated output"
-    fi
-    bash -n "$TMP_GEN/$product" || die "$product: bash -n failed"
+    (cd "$TMP_GEN" && sed -f "$target.sed" "$tpl" > "$product")
     products+=("$product")
+    product_paths+=("$TMP_GEN/$product")
+done
+
+# 产物不得残留 @@ 占位符（一次 grep 查全部，命中才报错）
+marker_hits="$(grep -l '@@' "${product_paths[@]}" 2>/dev/null || true)"
+if [ -n "$marker_hits" ]; then
+    hit="${marker_hits%%$'\n'*}"
+    die "${hit##*/}: unresolved placeholder marker '@@' in generated output"
+fi
+for product in "${products[@]}"; do
+    bash -n "$TMP_GEN/$product" || die "$product: bash -n failed"
 done
 
 # 本次目标的产物全部通过语法检查后，沿用旧权限再统一原子替换

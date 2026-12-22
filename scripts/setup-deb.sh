@@ -38,7 +38,7 @@ CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentati
 # 块默认注释，do_cni 里做了放开+改网段的兼容处理
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
-# 调试模式: sudo DEBUG=1 bash setup-deb.sh <action> ...
+# 调试模式: sudo DEBUG=1 bash <本脚本> <action> ...
 if [ "${DEBUG:-0}" = "1" ]; then
     set -x
 fi

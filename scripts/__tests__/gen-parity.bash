@@ -108,7 +108,7 @@ t_functions() {
 }
 
 t_top_level() {
-    local t prod vars v trap_out
+    local t prod vars v state trap_out ts_val backup_ok line var_ok
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         if [ "$t" = deb ]; then
@@ -118,24 +118,50 @@ t_top_level() {
         else
             vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE"
         fi
+        # 每个产物只 source 一次，由子 bash 汇总输出；逐变量起 bash -c 在 Git Bash 下很贵
+        # shellcheck disable=SC2086  -- vars 为空格分隔名单
+        state="$(bash -c '
+            source "$1"
+            for v in "${@:2}"; do
+                if declare -p "$v" >/dev/null 2>&1; then
+                    echo "VAR_OK:$v"
+                else
+                    echo "VAR_MISSING:$v"
+                fi
+            done
+            echo "TRAP:$(trap -p ERR)"
+            echo "TS:${TS:-}"
+            if [[ "${BACKUP_DIR:-}" == *"${TS:-}"* ]]; then
+                echo "BACKUP_OK:1"
+            else
+                echo "BACKUP_OK:0"
+            fi
+        ' _ "$SCRIPTS/$prod" $vars 2>/dev/null)"
         for v in $vars; do
-            bash -c 'source "$1"; declare -p "$2" >/dev/null 2>&1' _ "$SCRIPTS/$prod" "$v"
-            assert_eq 0 "$?" "$prod keeps top-level variable $v"
+            case "$state" in
+                *"VAR_OK:$v"$'\n'*) var_ok=0 ;;
+                *) var_ok=1 ;;
+            esac
+            assert_eq 0 "$var_ok" "$prod keeps top-level variable $v"
         done
-        trap_out="$(bash -c 'source "$1"; trap -p ERR' _ "$SCRIPTS/$prod")"
+        trap_out=""; ts_val=""; backup_ok=0
+        while IFS= read -r line; do
+            case "$line" in
+                TRAP:*) trap_out="${line#TRAP:}" ;;
+                TS:*) ts_val="${line#TS:}" ;;
+                BACKUP_OK:*) backup_ok="${line#BACKUP_OK:}" ;;
+            esac
+        done <<< "$state"
         assert_eq "$EXPECTED_TRAP" "$trap_out" "$prod keeps ERR trap"
         bash -c 'DEBUG=1 source "$1"; [[ $- == *x* ]]' _ "$SCRIPTS/$prod" 2>/dev/null
         assert_eq 0 "$?" "$prod DEBUG=1 enables xtrace"
+        # TS / BACKUP_DIR 时间戳归一化：kvm 每次 source 都执行 date
+        if [ "$t" = kvm ] && [ -f "$SRC/template-kvm.tpl" ]; then
+            [[ "$ts_val" =~ ^[0-9]{8}-[0-9]{6}$ ]]
+            assert_eq 0 "$?" "kvm TS is a normalized timestamp"
+            assert_eq 1 "$backup_ok" "kvm BACKUP_DIR derives from TS"
+        fi
     done
-    # TS / BACKUP_DIR 时间戳归一化：kvm 每次 source 都执行 date
-    if [ -f "$SRC/template-kvm.tpl" ]; then
-        local ts_val
-        ts_val="$(bash -c 'source "$1"; echo "$TS"' _ "$SCRIPTS/$PRODUCT_OF_KVM")"
-        [[ "$ts_val" =~ ^[0-9]{8}-[0-9]{6}$ ]]
-        assert_eq 0 "$?" "kvm TS is a normalized timestamp"
-        bash -c 'source "$1"; [[ "$BACKUP_DIR" == *"$TS"* ]]' _ "$SCRIPTS/$PRODUCT_OF_KVM"
-        assert_eq 0 "$?" "kvm BACKUP_DIR derives from TS"
-    fi
 }
 
 t_readme() {
@@ -197,18 +223,16 @@ t_generator_guards() {
     assert_eq 0 "$?" "missing fragment causes non-zero exit"
     assert_eq "PLACEHOLDER" "$(cat "$out/$prod")" "missing fragment does not write partial product"
 
-    # 恢复副本，改坏尾换行 / CRLF：生成器自行补齐与去 \r，产物仍与仓库一致
+    # 恢复副本，改坏 deb 尾换行 / rhel CRLF：一次生成两个目标，各自都补齐换行并去 \r
     cp "$SRC/deb.sh" "$work/script-src/deb.sh"
     printf '%s' "$(cat "$work/script-src/deb.sh")" > "$work/script-src/deb.sh.tmp"
     mv "$work/script-src/deb.sh.tmp" "$work/script-src/deb.sh"
-    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1
-    assert_eq 0 "$?" "generator succeeds with missing trailing newline"
+    sed -i 's/$/\r/' "$work/script-src/rhel.sh"
+    bash "$work/gen-setup.sh" deb rhel --out "$out" >/dev/null 2>&1
+    assert_eq 0 "$?" "generator succeeds with missing trailing newline / CRLF fragments"
     cmp -s "$SCRIPTS/$prod" "$out/$prod"
     assert_eq 0 "$?" "missing trailing newline does not glue lines"
-    sed -i 's/$/\r/' "$work/script-src/deb.sh"
-    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1
-    assert_eq 0 "$?" "generator succeeds with CRLF fragment"
-    cmp -s "$SCRIPTS/$prod" "$out/$prod"
+    cmp -s "$SCRIPTS/$PRODUCT_OF_RHEL" "$out/$PRODUCT_OF_RHEL"
     assert_eq 0 "$?" "CRLF fragment does not leak CR into product"
 
     # 占位符拼错：非零退出

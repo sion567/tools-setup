@@ -8,10 +8,10 @@
 
 - `scripts/`：扁平存放 15 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
   （`images.txt` 由 `gen-images.sh` / GUI 现场生成，不入库）；目录内只有 `__tests__/` 一个子目录。
-- `scripts/setup-deb.sh` / `scripts/setup-rhel.sh`（A2 起还有 `scripts/kvm-setup.sh`）：**生成物，勿手改**。
+- `scripts/setup-deb.sh` / `scripts/setup-rhel.sh` / `scripts/kvm-setup.sh`：**生成物，勿手改**。
   源片段在 `tools/script-src/`（`common.sh` + 家族片段 + 模板），改完跑 `bash tools/gen-setup.sh`，
   再重建 GUI 才算交付；`scripts/__tests__/gen-parity.bash` 逐字节比对生成物与重新生成结果，手改产物当场红。
-- `scripts/k8s-ops.sh`、`scripts/kvm-setup.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
+- `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
 - `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），13 套（12 套基线 654 条断言 + `gen-parity`）；

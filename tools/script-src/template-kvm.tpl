@@ -88,6 +88,8 @@ fi
 @@KVM_INVENTORY@@
 @@KVM_ACTIONS@@
 
+# 直接执行才跑 main；被 source（scripts/__tests__/ 的脚本测试）时只加载函数。
+# 注意脚本顶部的 set -Eeuo pipefail 与 ERR trap 在 source 时同样生效，测试侧自行接手。
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     main "$@"
 fi

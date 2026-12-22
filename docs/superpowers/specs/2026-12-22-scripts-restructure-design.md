@@ -103,6 +103,8 @@ deb/rhel 因为函数顺序不同，**不要求产物与旧脚本逐字节相同
 
 落地顺序与提交拆分：**C0** 根 `.gitattributes` + `.gitignore`（`images.txt`、`.gen-setup.tmp/`）作为第一个独立提交先落地——8 个脚本一旦离开带 `.gitattributes` 的子目录，`core.autocrlf=true` 下任何一次 checkout 都会把它们悄悄转成 CRLF（`git status` 看不出来），随后被 `include_str!` 内嵌；**C1** 目录拍平（移 8 个脚本 + GUI 8 处 `include_str!` 路径 + 4 套测试 `load_script` 路径 + 删除子目录那份 `.gitattributes`）必须**原子落地**在同一次提交，否则 `cargo test` 与测试立刻红；之后再拆生成式脚本，分两次提交：**A1** 完成 deb/rhel（生成器只启用 deb/rhel 两个目标），parity 绿、654 条断言全过；**A2** 用同一生成器拆 `kvm-setup.sh`，按上述 5 段抽取、保留 82 个函数和 net-guard 逐字内容，208 条断言 + 函数集合检查兜底。A1、A2 分 commit，A2 出问题只回退 A2 那个提交，不影响 A1。
 
+> **落地记录（2026-12-22 补记）**：实际已以单个提交 `35be947` 一次落地，C0/C1/A1/A2 合并，未按上述顺序拆分。落地后核对索引全部为 LF，13 套脚本测试（基线 654 条 + `gen-parity`）全绿，GUI `cargo test` 通过；代价是无法单独回退 A2。后续重构仍按阶段独立提交。
+
 ### 测试分层
 
 - 行为测试：现有 12 套继续测**生成后的脚本**。deb/rhel/kvm 三个套件 `load_script` 路径不变，断言几乎不用改；另 **4 个套件要同步改路径**——`push-images.bash:11`、`setup-registry.bash:13`、`setup-registry-client.bash:19`、`sync-images.bash:12` 的 `load_script docker_bakcup_scripts/xxx.sh` 改为 `load_script xxx.sh`。测的是真正交付的东西。
