@@ -135,6 +135,8 @@ pub const DETECT_CMD: &str = concat!(
     "END{if(buf!=\"\"&&!dis)printf \"%s\",buf}' /etc/apt/sources.list.d/*.sources 2>/dev/null ) | head -20; ",
     "echo ---DOCKER---; docker -v 2>/dev/null; ",
     "cat /etc/docker/daemon.json 2>/dev/null; ",
+    // ---CONTAINERD---：K8s 节点的 CRI 运行时（docker/containerd 可能只装其一或共存）
+    "echo ---CONTAINERD---; containerd --version 2>/dev/null; ",
     // ---KVM--- qemu 的二进制名与宿主机架构同名（x86_64 / aarch64），按架构探测；
     // libvirt 可能是单体 libvirtd，也可能是模块化 daemon（Fedora 35+：virtqemud.socket
     // 监听、服务按需拉起，libvirtd 平时 inactive）——任一 active 即视为可用，只输出一行
@@ -359,6 +361,9 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         .unwrap_or("");
     let docker_raw = section("---DOCKER---");
     let docker_raw = docker_raw
+        .split("---CONTAINERD---")
+        .next()
+        .unwrap_or("")
         .split("---KVM---")
         .next()
         .unwrap_or("")
@@ -499,6 +504,14 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
                 .collect();
         }
     }
+
+    // containerd：`containerd --version` 首行（K8s 节点的 CRI 运行时）
+    report.containerd_version = section("---CONTAINERD---")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string();
 
     // KVM 现状：HAS_QEMU / HAS_DEVKVM 标记行、libvirt 状态行、VM 计数行。
     // libvirt 可能以单体 libvirtd 或模块化 virtqemud.socket 运行，状态行可能出现多个：
@@ -1705,10 +1718,11 @@ netplan 与 NetworkManager 两条路径都有".into();
             .with_help("host:port，如 192.168.40.9:5000；多个空格分隔"),
         ParamDef::text("mirror", "缓存地址(可选)", "", Some("--mirror"), false)
             .with_help("写入 registry-mirrors，只对 docker.io 生效；会重启场景看下一项"),
-        ParamDef::checkbox("restart", "写完自动重启 docker（打断运行中的容器）", false, "--restart"),
+        ParamDef::checkbox("restart", "写完自动重启 docker 和 containerd（打断运行中的容器）", false, "--restart"),
     ];
-    reg_client.description = "自动把 insecure-registries 合并进 /etc/docker/daemon.json（不覆盖已有配置，改前备份）；\
-        默认只提示重启，勾选才真重启".into();
+    reg_client.description = "docker 和 containerd 一起配：daemon.json 合并 insecure-registries；\
+        K8s 节点自动写 /etc/containerd/certs.d 的 hosts.toml（kubelet 拉私服/docker.io mirror 生效，\
+        daemon.json 对 kubelet 无效）；--mirror 对两个运行时同时生效；默认只提示重启，勾选才真重启".into();
 
     let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
     pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {images}".into();
@@ -1723,9 +1737,44 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
     pushimg.description = "不走备份包直接 tag+push（只推本机已有的，不联网拉）；layer 去重，重复跑不浪费带宽".into();
 
+    // ---- skopeo 一步入私服系列：不落盘 tar、免 insecure-registries（不重启 docker）----
+    let mut syncpush = bk_base("bk-sync-push", "源机: skopeo 一步直推私服", 59, ScriptSource::Embedded(ScriptName::BkSyncImages));
+    syncpush.template = "mkdir -p {workdir} && cd {workdir} && bash {script} push {addr} {ns} {images} {all} {pull}".into();
+    syncpush.needs_root = true;
+    syncpush.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-sync", None, true),
+        ParamDef::text("addr", "私服地址", "", None, true)
+            .with_help("host:port，如 192.168.40.9:5000；--tls-verify=false 单次直推，无需配 insecure-registries"),
+        ParamDef::text("ns", "命名空间(可选)", "", Some("--namespace"), false)
+            .with_help("仓库名前缀，如 group-a → 私服/group-a/镜像名；registry 首次 push 自动建仓库，多机收集防同名互覆"),
+        ParamDef::text("images", "镜像(可选)", "", None, false)
+            .with_help("空格分隔多个；留空且不勾全量则按本目录 images.txt 推"),
+        ParamDef::checkbox("all", "推送本机全部镜像（--all）", false, "--all"),
+        ParamDef::checkbox("pull", "缺失自动从公网/镜像站仓到仓直拷补拉（--pull-missing）", false, "--pull-missing"),
+    ];
+    syncpush.description = "skopeo 从本机 docker 直拷进私服，不落盘 tar；本机缺的可顺带从公网补齐（不落本机）。\
+        skopeo 未装会尝试 apt/dnf 自动装；离线机器请先手工装 skopeo".into();
+
+    let mut syncpull = bk_base("bk-sync-pull", "私服机: 从源机 ssh 拉取镜像", 60, ScriptSource::Embedded(ScriptName::BkSyncImages));
+    syncpull.template = "mkdir -p {workdir} && cd {workdir} && REGISTRY_ADDR={addr} bash {script} pull {src} {ns} {images}".into();
+    syncpull.needs_root = true;
+    syncpull.params = vec![
+        ParamDef::text("workdir", "工作目录", "/root/docker-sync", None, true),
+        ParamDef::text("src", "源机 ssh 地址", "", None, true)
+            .with_help("[user@]主机，如 root@192.168.40.21；需先在本机 ssh-copy-id 配免密（BatchMode 不交互输密码）"),
+        ParamDef::text("addr", "目标私服地址", "127.0.0.1:5000", None, false),
+        ParamDef::text("ns", "命名空间(可选)", "", Some("--namespace"), false)
+            .with_help("建议填来源组/机器名，收集多台机器时防同名互覆"),
+        ParamDef::text("images", "镜像(可选)", "", None, false)
+            .with_help("空格分隔；留空则收集源机全部镜像（自动跳过 dangling/私服自身）"),
+    ];
+    syncpull.description = "源机连不通私服时的反向收集：ssh docker save 流式 load 回本机（不落盘），\
+        再 skopeo 推入私服；传输进度实时回显".into();
+
     v.extend([bk_gen, checkimg, export, export_check,
         reg_host, reg_cache, reg_harbor, reg_probe, reg_client,
-        imp_check, imp_load, imp_registry, imp_harbor, pushimg]);
+        imp_check, imp_load, imp_registry, imp_harbor, pushimg,
+        syncpush, syncpull]);
 
     v.sort_by_key(|s| s.order);
     v
@@ -2111,6 +2160,7 @@ mod tests {
             "---MIRROR---\ndeb http://mirrors.aliyun.com/ubuntu/ noble main restricted\n",
             "---DOCKER---\nDocker version 27.5.1, build 9f9e405\n",
             "{\"registry-mirrors\": [\"https://docker.m.daocloud.io\", \"https://registry.docker-cn.com\"]}\n",
+            "---CONTAINERD---\ncontainerd github.com/containerd/containerd v2.2.1 8add1b2b62c6cba2e2e5e5e5\n",
             "---KVM---\nHAS_QEMU\nHAS_DEVKVM\nactive\n3\n",
             "---CPU---\nIntel(R) Core(TM) i7-10700 CPU @ 2.90GHz\n16\n",
             "---MEM---\n33733360896\n",
@@ -2130,6 +2180,15 @@ mod tests {
         assert_eq!(p.docker_version, "Docker version 27.5.1, build 9f9e405");
         assert_eq!(p.docker_mirrors.len(), 2);
         assert!(p.docker_mirrors[0].contains("daocloud"));
+        assert_eq!(
+            p.containerd_version,
+            "containerd github.com/containerd/containerd v2.2.1 8add1b2b62c6cba2e2e5e5e5"
+        );
+        // docker + containerd 共存的摘要形态
+        assert_eq!(
+            p.container_summary(),
+            "容器: docker 27.5.1 + containerd 2.2.1 · 加速器: 已配"
+        );
         assert!(p.kvm_installed);
         assert!(p.kvm_dev);
         assert_eq!(p.libvirtd, "active");
@@ -2163,6 +2222,21 @@ mod tests {
         assert_eq!(p.primary_ip, ""); // 无 route 行时容错
         assert_eq!(p.docker_version, "");
         assert!(p.docker_mirrors.is_empty());
+        // docker / containerd 都未装：摘要为空（状态栏整项隐藏）
+        assert_eq!(p.containerd_version, "");
+        assert_eq!(p.container_summary(), "");
+    }
+
+    // 纯 containerd 节点（K8s 常见形态，不装 docker）：摘要只提 containerd
+    #[test]
+    fn container_summary_containerd_only() {
+        let out = "---CONTAINERD---\ncontainerd github.com/containerd/containerd v2.2.1 8add1b2b\n";
+        let p = parse_probe(out);
+        assert_eq!(p.container_summary(), "容器: containerd 2.2.1");
+        // 版本串格式不符时兜底只显示运行时名
+        let out2 = "---CONTAINERD---\ncontainerd\n";
+        let p2 = parse_probe(out2);
+        assert_eq!(p2.container_summary(), "容器: containerd");
     }
 
     #[test]

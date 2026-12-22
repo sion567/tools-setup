@@ -337,20 +337,22 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                 };
                 item(ui, p.mirror_summary(), mirror_color, mirror_tip);
                 ui.separator();
-                // Docker
-                let docker_good = !p.docker_version.is_empty();
-                let mut docker_tip = if docker_good {
-                    p.docker_version.clone()
-                } else {
-                    "未检测到 docker 命令（未安装或不在 PATH）".to_string()
-                };
-                if !p.docker_mirrors.is_empty() {
-                    docker_tip.push_str(&format!("；加速器: {}", p.docker_mirrors.join("，")));
-                } else if docker_good {
-                    docker_tip.push_str("；daemon.json 未配置 registry-mirrors");
+                // 容器运行时：docker / containerd 任一在装才显示（都未装整项隐藏）
+                let container_summary = p.container_summary();
+                if !container_summary.is_empty() {
+                    let mut container_tip = String::new();
+                    if !p.docker_version.is_empty() {
+                        container_tip.push_str(&format!("docker: {}\n", p.docker_version));
+                    }
+                    if !p.containerd_version.is_empty() {
+                        container_tip.push_str(&format!("containerd: {}\n", p.containerd_version));
+                    }
+                    if !p.docker_mirrors.is_empty() {
+                        container_tip.push_str(&format!("加速器: {}", p.docker_mirrors.join("，")));
+                    }
+                    item(ui, container_summary, ok, container_tip);
+                    ui.separator();
                 }
-                item(ui, p.docker_summary(), if docker_good { ok } else { warn }, docker_tip);
-                ui.separator();
                 // 时间同步（探测段 ---TIME---；etcd/K8s 对时钟敏感）
                 let time_good = p.ntp_synced;
                 let mut time_tip = if p.ntp_detail.is_empty() {
@@ -598,7 +600,8 @@ pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
                         if let Some(p) = &m.probe {
                             row(ui, "软件源", p.mirror_summary());
                             row(ui, "时间", p.time_summary());
-                            row(ui, "容器运行时", p.docker_summary());
+                            let cs = p.container_summary();
+                            row(ui, "容器运行时", if cs.is_empty() { "未使用".into() } else { cs });
                         }
                     }
                     // ---- K8s（集群归属 / 版本 / 网络 / 步骤状态） ----

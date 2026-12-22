@@ -47,6 +47,10 @@ pub const BK_PUSH_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../scripts/docker_bakcup_scripts/push-images.sh"
 ));
+pub const BK_SYNC_IMAGES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../scripts/docker_bakcup_scripts/sync-images.sh"
+));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScriptName {
@@ -64,6 +68,7 @@ pub enum ScriptName {
     BkSetupRegistry,
     BkSetupRegistryClient,
     BkPushImages,
+    BkSyncImages,
 }
 
 impl ScriptName {
@@ -83,6 +88,7 @@ impl ScriptName {
             ScriptName::BkSetupRegistry => "setup-registry.sh",
             ScriptName::BkSetupRegistryClient => "setup-registry-client.sh",
             ScriptName::BkPushImages => "push-images.sh",
+            ScriptName::BkSyncImages => "sync-images.sh",
         }
     }
 
@@ -102,6 +108,7 @@ impl ScriptName {
             ScriptName::BkSetupRegistry => BK_SETUP_REGISTRY,
             ScriptName::BkSetupRegistryClient => BK_SETUP_REGISTRY_CLIENT,
             ScriptName::BkPushImages => BK_PUSH_IMAGES,
+            ScriptName::BkSyncImages => BK_SYNC_IMAGES,
         }
     }
 

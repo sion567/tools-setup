@@ -8,6 +8,14 @@
 # ============================================================
 source "$(dirname "$0")/lib.sh"
 
+# containerd 路径整体指到临时区：无论开发机有没有真实 /etc/containerd 都不影响。
+# 注意必须在 load_script 之前 export——脚本顶部的 CERTS_DIR="${CONTAINERD_CERTS_DIR:-...}"
+# 在 source 时就展开定值，之后改环境变量不会影响已加载的脚本
+export CONTAINERD_CERTS_DIR="$TMP_DIR/etc/containerd/certs.d"
+export CONTAINERD_CONFIG="$TMP_DIR/etc/containerd/config.toml"
+mkdir -p "$(dirname "$CONTAINERD_CONFIG")"
+printf 'version = 3\nconfig_path = "%s"\n' "$CONTAINERD_CERTS_DIR" > "$CONTAINERD_CONFIG"
+
 load_script docker_bakcup_scripts/setup-registry-client.sh
 
 # 合并逻辑依赖真实解释器（python3/python/jq 至少其一）；都没有的环境只测手工指引兜底
@@ -213,6 +221,71 @@ t_probe_empty_catalog() {
     assert_eq 0 "$RC" "空仓退出码"
     assert_contains "仓库是空的" "$OUT" "空仓提示"
     assert_contains "push-images.sh" "$OUT" "空仓提示推送命令"
+}
+
+# ---- containerd（K8s 节点）侧配置 ----
+
+t_containerd_hosts_written() {
+    # 显式指回临时 certs.d（前面的用例可能改过这两个全局变量）
+    CERTS_DIR="$CONTAINERD_CERTS_DIR"
+    CTRD_CONFIG="$CONTAINERD_CONFIG"
+    stub id <<'EOF'
+#!/bin/bash
+printf '0'
+EOF
+    stub systemctl <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+    DAEMON_JSON="$TMP_DIR/d2.json"
+    run_fn main 192.168.122.1:5000 --mirror 192.168.122.1:5001
+    assert_eq 0 "$RC" "containerd 接入退出码"
+    # 私服地址：containerd 拉 http 私服不再按 https 处理
+    local f1="$CONTAINERD_CERTS_DIR/192.168.122.1:5000/hosts.toml"
+    assert_contains 'server = "http://192.168.122.1:5000"' "$(cat "$f1")" "私服 hosts.toml server"
+    assert_contains 'capabilities = ["pull", "resolve"]' "$(cat "$f1")" "私服 hosts.toml capabilities"
+    # docker.io mirror：kubelet 拉 docker.io 透明走私服
+    local f2="$CONTAINERD_CERTS_DIR/docker.io/hosts.toml"
+    assert_contains 'server = "https://registry-1.docker.io"' "$(cat "$f2")" "mirror server 上游"
+    assert_contains '[host."http://192.168.122.1:5001"]' "$(cat "$f2")" "mirror 端点"
+    # 幂等重跑：生成文件有标记，会备份后重写而不是拒绝
+    run_fn main 192.168.122.1:5000 --mirror 192.168.122.1:5001
+    assert_eq 0 "$RC" "containerd 重复接入退出码"
+    assert_contains "已配置" "$OUT" "重跑仍成功"
+    # remove：只删带生成标记的 hosts.toml
+    run_fn main remove 192.168.122.1:5000
+    assert_eq 0 "$RC" "remove 退出码"
+    if [ -f "$f1" ]; then
+        assert_eq "hosts.toml 已删" "hosts.toml 未删" "remove 应清理生成的私服 hosts.toml"
+    else
+        assert_eq "hosts.toml 已删" "hosts.toml 已删" "remove 应清理生成的私服 hosts.toml"
+    fi
+}
+
+t_containerd_no_config_path_warns() {
+    # config.toml 没启用 config_path：hosts.toml 写了也不生效，必须警告
+    CERTS_DIR="$TMP_DIR/etc2/containerd/certs.d"
+    CTRD_CONFIG="$TMP_DIR/etc2/containerd/config.toml"
+    mkdir -p "$(dirname "$CTRD_CONFIG")"
+    printf 'root = "/var/lib/containerd"\n' > "$CTRD_CONFIG"
+    DAEMON_JSON="$TMP_DIR/d3.json"
+    run_fn main 192.168.122.1:5000
+    assert_contains "config_path" "$OUT" "缺 config_path 警告"
+    assert_contains "不会生效" "$OUT" "警告说明后果"
+}
+
+t_containerd_absent_skips() {
+    # 纯 docker 机器：没有 containerd 就静默跳过，不报错。
+    # 注意 dirname(CERTS_DIR) 必须不存在才算"没装"（have_containerd 按它判断）；
+    # 用完恢复全局值，避免泄漏给按字母序后跑的用例
+    local save_certs="$CERTS_DIR" save_cfg="$CTRD_CONFIG"
+    CERTS_DIR="$TMP_DIR/no-such/containerd/certs.d"
+    CTRD_CONFIG="$TMP_DIR/no-such/containerd/config.toml"
+    DAEMON_JSON="$TMP_DIR/d4.json"
+    run_fn main 192.168.122.1:5000
+    CERTS_DIR="$save_certs"; CTRD_CONFIG="$save_cfg"
+    assert_eq 0 "$RC" "无 containerd 退出码"
+    assert_contains "未检测到 containerd" "$OUT" "跳过提示"
 }
 
 finish

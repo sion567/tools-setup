@@ -13,6 +13,7 @@
 | `setup-registry.sh` | **部署内网私服**（registry:3 托管 / registry:3 缓存 / Harbor 三选一或并存） | 汇总机/服务器 |
 | `setup-registry-client.sh` | 各机器自动配 daemon.json 接入私服（insecure-registries，可选 registry-mirrors） | 所有要用私服的机器 |
 | `push-images.sh` | 本机已有镜像直接打 tag + push 到私服（不走备份包） | 有镜像的任意内网机器 |
+| `sync-images.sh` | **一步入私服**（skopeo）：本机镜像直推 / 缺失从公网仓到仓补拉 / 反向 ssh 收集源机镜像，支持 `--namespace` 仓库前缀 | 源机（push）/ 汇总机（pull） |
 
 **执行方式**：`./xxx.sh` 或 `bash xxx.sh` 均可（脚本已做保护，误用 `sh xxx.sh` 也会自动切回 bash）。
 
@@ -120,7 +121,7 @@ sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 
 
 自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）。`insecure-registries`/`registry-mirrors` 要重启 docker 才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
 
-### 5.3 推镜像进私服（两种方式）
+### 5.3 推镜像进私服（三种方式）
 
 ```bash
 # 方式 A：本机已有镜像直接推（不走备份包，最快）
@@ -130,9 +131,21 @@ sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 
 # 方式 B：各组备份包 load 后整批推（现有流程，原第五节用法）
 ./import.sh registry submissions 192.168.40.9:5000      # registry 私服
 ./import.sh harbor submissions registry.internal:80/base # Harbor（需先 docker login）
+
+# 方式 C：skopeo 一步直推（免 insecure-registries、不重启 docker、不落盘 tar）
+./sync-images.sh push 192.168.40.9:5000 --namespace group-a            # 按 images.txt 推入 group-a/ 前缀
+./sync-images.sh push 192.168.40.9:5000 redis:7-alpine --pull-missing  # 本机缺的从公网仓到仓直拷补齐
+./sync-images.sh pull root@192.168.40.21 --namespace machine-21        # 私服机反向收集源机全部镜像（需 ssh 免密）
 ```
 
 推送按内容寻址去重，layer 已在私服里的 push 很快，重复跑不浪费带宽。`import.sh` 优先按组目录 CSV 清单逐个推（只推状态 OK 的）；找不到 CSV 时退化成推本机全部镜像（影响大，注意确认）。
+
+**方式 C 补充说明**：
+
+- `--tls-verify=false` 是 skopeo 单次调用参数，内网 http 私服直连，**不需要**给 docker 配 insecure-registries、不写 daemon.json、不重启 docker（方式 A/B 想推到非 443 端口的私服都得先跑 5.2 客户端接入，方式 C 跳过这一步）。
+- **命名空间**：registry:2/3 没有"命名空间"对象，仓库就是多段路径，首次 push 自动创建、无需预建；`--namespace <ns>`（或 `NAMESPACE` 环境变量）只是给仓库名加前缀（`私服地址/<ns>/镜像名`）。多台机器往私服收集时按组名/来源机分段，同名镜像不会互相覆盖 tag；其他机器拉取时同样带前缀：`docker pull 192.168.40.9:5000/group-a/redis:7`。真正的"项目 + 权限 + 配额"只有 Harbor 有。
+- **pull 子命令**（反向收集）在私服机上跑，源机只需有 docker + 能被 ssh 免密登录（先 `ssh-copy-id`，脚本用 BatchMode 不交互输密码）；`ssh 源机 docker save | docker load` 流式传输不落盘，默认目标 `127.0.0.1:5000`（`REGISTRY_ADDR` 可覆盖，回环地址免任何 daemon 配置）。
+- 补拉上游默认 docker.io，`SYNC_UPSTREAM=https://docker.1ms.run` 可指向镜像站；skopeo 未安装时脚本自动 `apt/dnf install skopeo`，离线机器请先手工装。
 
 ### 5.4 其他机器拉取
 
@@ -158,6 +171,8 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 ./setup-registry.sh host|cache|harbor  # 部署私服（show/test/remove 管理）
 ./setup-registry-client.sh <地址> [--mirror <缓存地址>] [--restart]  # 客户端接入私服
 ./push-images.sh <私服地址> [镜像...]  # 本机镜像直推私服（缺省按 images.txt）
+./sync-images.sh push <私服地址> [镜像...|--all] [--pull-missing] [--namespace <ns>]  # skopeo 一步直推
+./sync-images.sh pull [user@]源机 [镜像...] [--namespace <ns>]  # 私服机反向收集源机镜像（ssh 免密）
 ./export.sh --help / --version     # 各脚本同支持
 ```
 
@@ -171,3 +186,4 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 - 合并包/分片默认不生成（full-export 交付已足够，避免同一批数据重复占一倍磁盘）；确需分片传输时 `WITH_MERGED=1 ./export.sh 组名`。实测 zstd 对镜像 tar 仅省约 1%，装不装均可。
 - **containerd image store 的 docker save 缺层 bug**（moby#49473）：新版 Docker 默认用 containerd 管理镜像，镜像间共享 layer 时 `docker save` 可能只导出元数据（tar 仅几百 KB，真实内容丢失，且这种坏包能通过 sha256 校验）。**各组机器导出前先跑 `./check-images.sh` 提前筛查**；export.sh 导出时还有体积自检兜底（输出 < 镜像本体 10% 判 FAILED 并删坏包，v1.4.5 起）；import.sh 已兼容 OCI 格式识别。中招镜像本机无法自愈（blob 已缺失/被 GC，删了重下若仍走去重路径还会复发），处置：①其他机器找 CONTENT SIZE 正常的同名镜像导出传过来 ②在用容器 `docker export` 保底（单层扁平镜像，丢元数据）③**首选 skopeo 拷成 tar 再 docker load**（绕过 pull 去重路径，最稳）：`skopeo copy --override-os linux --override-arch amd64 docker://docker.1ms.run/library/<名>:<tag> docker-archive:<名>.tar:<名>:<tag>` 然后 `docker load` 并验收 CONTENT SIZE。引擎升级只防新 pull 的坑，救不了存量。
 - 脚本和 `images.txt` 必须保持 LF 换行（仓库已配 `.gitattributes`；export.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
+- `sync-images.sh` 的 docker-daemon 传输与 `docker save` 同受 containerd image store 缺 blob 影响（moby#49473，见上一条），直推前可先跑 `./check-images.sh` 预筛；纯 containerd（无 docker）的 K8s 节点不在它的范围内。

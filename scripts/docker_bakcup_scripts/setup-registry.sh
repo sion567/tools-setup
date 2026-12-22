@@ -39,9 +39,10 @@ fi
 # 端口/目录/镜像默认值可用环境变量覆盖：
 #   REGISTRY_IMAGE(registry:3.1.4) REGISTRY_PORT(5000) CACHE_PORT(5001)
 #   REGISTRY_DATA_DIR(/data/registry) CACHE_DATA_DIR(/data/registry-cache)
-#   REG_CACHE_UPSTREAM(docker.1ms.run) HARBOR_DATA_DIR(/data/harbor)
-#   HARBOR_HOST(registry.internal) HARBOR_HTTP_PORT(80)
-#   HARBOR_ADMIN_PASSWORD(不设则自动生成并打印)
+#   REG_CACHE_UPSTREAM(docker.1ms.run) REG_CACHE_PROXY(缺省继承当前 shell 的
+#   http(s)_proxy——cache 进程拉上游镜像站要走代理，内网无直连出网时必需)
+#   HARBOR_DATA_DIR(/data/harbor) HARBOR_HOST(registry.internal)
+#   HARBOR_HTTP_PORT(80) HARBOR_ADMIN_PASSWORD(不设则自动生成并打印)
 # ============================================================
 set -uo pipefail
 VERSION="v1.1.0"
@@ -171,9 +172,21 @@ deploy_cache() {
   ensure_no_container "registry-cache"
   ensure_image
   mkdir -p "$CACHE_DATA_DIR"
-  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM} -v ${CACHE_DATA_DIR}:/var/lib/registry --name registry-cache $REGISTRY_IMAGE"
+  # cache 进程拉上游镜像站需要出网：优先显式 REG_CACHE_PROXY，
+  # 否则继承当前 shell 的代理变量（setup-proxy apply 后登录 shell/ sudo -E 都有）
+  local p="${REG_CACHE_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
+  local -a proxy_args=()
+  if [ -n "$p" ]; then
+    proxy_args=(-e "HTTP_PROXY=$p" -e "HTTPS_PROXY=$p" -e "NO_PROXY=localhost,127.0.0.1,::1")
+    ok "cache 走上游 $REG_CACHE_UPSTREAM 时带代理: $p"
+  else
+    warn "没有检测到代理变量；若本机不能直连上游 $REG_CACHE_UPSTREAM，缓存将拉不到镜像"
+    warn "（用 REG_CACHE_PROXY=代理URL ./setup-registry.sh cache 显式指定）"
+  fi
+  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM} ${proxy_args[*]:-} -v ${CACHE_DATA_DIR}:/var/lib/registry --name registry-cache $REGISTRY_IMAGE"
   if ! docker run -d --restart=always -p "${port}:5000" \
       -e "REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM}" \
+      ${proxy_args[@]+"${proxy_args[@]}"} \
       -v "$CACHE_DATA_DIR:/var/lib/registry" \
       --name registry-cache "$REGISTRY_IMAGE"; then
     err "registry-cache 容器启动失败，看 docker logs registry-cache"; exit 1

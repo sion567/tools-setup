@@ -123,6 +123,9 @@ pub struct ProbeReport {
     pub docker_version: String,
     /// /etc/docker/daemon.json 的 registry-mirrors
     pub docker_mirrors: Vec<String>,
+    /// containerd 版本串首行（如 "containerd github.com/containerd/containerd v2.2.1 ..."）；
+    /// 空 = 未安装/不可用。K8s 节点的 CRI 运行时，与 docker 可能只装其一或共存
+    pub containerd_version: String,
     /// KVM：qemu 已安装
     pub kvm_installed: bool,
     /// KVM：/dev/kvm 存在（虚拟化模块已加载）
@@ -173,29 +176,49 @@ impl ProbeReport {
         format!("时间: {tz}{}", if self.ntp_synced { "已同步" } else { "未同步" })
     }
 
-    /// 摘要："Docker: 未安装" / "Docker 27.5.1 · 加速器: 已配/未配"
-    pub fn docker_summary(&self) -> String {
-        if self.docker_version.is_empty() {
-            return "Docker: 未安装".into();
+    /// 摘要："容器: docker 27.5.1 + containerd 2.2.1 · 加速器: 已配" /
+    /// "容器: containerd 2.2.1" / "容器: docker 27.5.1"。
+    /// 两者都未装返回空串——状态栏整项隐藏，详情/台账显示"未使用"。
+    /// 加速器只在已配时展示（未配的细节放悬停提示，不上状态栏）
+    pub fn container_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.docker_version.is_empty() {
+            let ver = self
+                .docker_version
+                .trim_start_matches("Docker version ")
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if ver.is_empty() {
+                parts.push("docker".into());
+            } else {
+                parts.push(format!("docker {ver}"));
+            }
         }
-        let ver = self
-            .docker_version
-            .trim_start_matches("Docker version ")
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let acc = if self.docker_mirrors.is_empty() {
-            "加速器: 未配"
-        } else {
-            "加速器: 已配"
-        };
-        if ver.is_empty() {
-            format!("Docker: {}", self.docker_version)
-        } else {
-            format!("Docker {ver} · {acc}")
+        if !self.containerd_version.is_empty() {
+            // containerd --version 首行形如
+            // "containerd github.com/containerd/containerd v2.2.1 <hash>"，取第 3 段
+            let ver = self
+                .containerd_version
+                .split_whitespace()
+                .nth(2)
+                .unwrap_or("")
+                .trim_start_matches('v');
+            if ver.is_empty() {
+                parts.push("containerd".into());
+            } else {
+                parts.push(format!("containerd {ver}"));
+            }
         }
+        if parts.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("容器: {}", parts.join(" + "));
+        if !self.docker_version.is_empty() && !self.docker_mirrors.is_empty() {
+            out.push_str(" · 加速器: 已配");
+        }
+        out
     }
 
     /// 主网卡摘要："enp2s0 192.168.40.241/24"（默认路由网卡优先）

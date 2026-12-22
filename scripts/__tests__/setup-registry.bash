@@ -115,6 +115,16 @@ t_deploy_cache_ok() {
     assert_contains "registry-mirrors" "$OUT" "客户端 mirrors 提示"
 }
 
+t_deploy_cache_proxy_inherited() {
+    write_docker_stub 0 0 0 ""
+    stub_curl_200
+    # cache 进程拉上游需要代理：显式 REG_CACHE_PROXY 优先（也可继承当前 shell 代理变量）
+    REG_CACHE_PROXY=http://192.168.40.198:8888 run_fn main cache 6002
+    assert_eq 0 "$RC" "带代理部署 cache 退出码"
+    assert_contains "-e HTTPS_PROXY=http://192.168.40.198:8888" "$(cat "$DOCKER_LOG")" "代理 env 注入 cache 容器"
+    assert_contains "-e NO_PROXY=localhost,127.0.0.1,::1" "$(cat "$DOCKER_LOG")" "NO_PROXY 豁免本机"
+}
+
 t_deploy_harbor_checks() {
     # compose 插件缺失
     write_docker_stub 0 0 1 ""

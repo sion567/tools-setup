@@ -2120,6 +2120,14 @@ impl App {
                 fill("ip", &probe.primary_ip);
                 fill("gateway", &probe.primary_gateway);
             }
+            let container_part = {
+                let cs = probe.container_summary();
+                if cs.is_empty() {
+                    "容器: 未使用".to_string()
+                } else {
+                    cs
+                }
+            };
             summary = format!(
                 "{} · {}；直连:{} 代理:{}；{}；{}",
                 info.pretty,
@@ -2127,7 +2135,7 @@ impl App {
                 if health.direct_ok { "√" } else { "×" },
                 if health.proxy_ok { "√" } else { "×" },
                 probe.mirror_summary(),
-                probe.docker_summary()
+                container_part
             );
         }
         self.mark_dirty();

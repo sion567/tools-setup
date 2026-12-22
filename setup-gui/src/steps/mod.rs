@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 69, "内置步骤数变化，请同步更新分组快照"); // 63 + 私服系列6个(bk-registry-probe/host/cache/harbor、bk-registry-client、bk-push-images)
+        assert_eq!(reg.len(), 71, "内置步骤数变化，请同步更新分组快照"); // 63 + 私服系列6个(bk-registry-probe/host/cache/harbor、bk-registry-client、bk-push-images) + skopeo 直推系列2个(bk-sync-push/pull)
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,

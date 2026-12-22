@@ -109,7 +109,10 @@ fn row<'a>(m: &'a Machine, groups: &[crate::model::Group]) -> Vec<String> {
         bytes_gb(p.mem_total_bytes),
         disks,
         p.mirror_summary(),
-        p.docker_summary(),
+        {
+            let cs = p.container_summary();
+            if cs.is_empty() { "未使用".to_string() } else { cs }
+        },
         p.time_summary(),
         if p.kvm_installed || p.vm_count.is_some() {
             kvm_label(&p)
@@ -136,7 +139,7 @@ const HEADERS: &[&str] = &[
     "内存",
     "磁盘",
     "软件源",
-    "Docker",
+    "容器",
     "时间同步",
     "KVM",
     "出网/连接",
@@ -263,7 +266,7 @@ mod tests {
         assert!(line.contains("8核 Intel i7"));
         assert!(line.contains("16G"), "memory in GB: {line}");
         assert!(line.contains("源: 已国内(阿里云)"));
-        assert!(line.contains("Docker 27.5.1"), "docker summary: {line}");
+        assert!(line.contains("容器: docker 27.5.1"), "container summary: {line}");
         assert!(line.contains("时间: Asia/Shanghai · 已同步"));
         assert!(line.contains("可用 · 2 台 VM"));
         assert!(line.contains("控制面"));
