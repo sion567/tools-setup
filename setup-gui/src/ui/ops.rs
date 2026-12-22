@@ -172,7 +172,7 @@ pub struct OpsState {
     pub docker_loading: BTreeSet<String>,
     pub registry_sel: String,
     pub registry_data: BTreeMap<String, RegistryData>,
-    /// "mid:status" / "mid:del:<repo>:<tag>"
+    /// "mid:status"（状态拉取中）
     pub registry_loading: BTreeSet<String>,
     pub files_push_local: String,
     pub files_push_remote: String,
@@ -537,11 +537,9 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
             app.ops.registry_data.insert(mid.to_string(), d);
         }
         "ops-reg-del" => {
-            // 删完自动重拉一次状态：catalog 立即少一个 tag（磁盘释放要等 GC）
-            if app.ops.registry_loading.remove(&format!("{mid}:del")) {
-                app.ops.registry_loading.insert(format!("{mid}:status"));
-                run_ops_cmd(app, mid, "私服状态", REG_STATUS_CMD, "ops-reg-status", 60);
-            }
+            // 删完自动重拉一次状态：catalog 立即如实更新（磁盘释放要等 GC）
+            app.ops.registry_loading.insert(format!("{mid}:status"));
+            run_ops_cmd(app, mid, "私服状态", REG_STATUS_CMD, "ops-reg-status", 60);
         }
         "ops-file" => { /* 结果已写日志 */ }
         _ => {}
@@ -2168,7 +2166,8 @@ fn render_registry(app: &mut App, ui: &mut egui::Ui) {
         }
         if ui
             .small_button("GC 回收空间")
-            .on_hover_text("停 registry → garbage-collect 回收无引用 blob → 拉起；先删 tag 才有空间可回收，期间短暂停服")
+            .on_hover_text("停 registry → garbage-collect 回收无引用 blob → 拉起；先删 tag 才有空间可回收，\
+            期间短暂停服。注意：GC 只释放磁盘，不清 catalog 条目——无 tag 仓库点「移除残留目录」")
             .clicked()
         {
             let gc = concat!(
@@ -2243,12 +2242,16 @@ fn render_registry(app: &mut App, ui: &mut egui::Ui) {
             );
         }
 
+        ui.label(egui::RichText::new(format!("仓库目录（{} 个仓库）", data.repos.len())).strong());
+        // 清理顺序提示放显眼位置：移除残留目录在删 tag 后马上就会出现，
+        // 但磁盘要 GC 才释放——防止有人刚删完顺手就把残留目录移了（顺序反了不影响结果，只是白丢一次 GC 时机）
         ui.label(
-            egui::RichText::new(format!(
-                "仓库目录（{} 个仓库；点 tag 可删除——只摘引用，磁盘要等「GC 回收空间」才释放）",
-                data.repos.len()
-            ))
-            .strong(),
+            egui::RichText::new(
+                "推荐清理顺序：删 tag（只摘引用，客户端立即拉不到）→ 「GC 回收空间」（释放磁盘）→ 最后才对无 tag 项点「移除残留目录」清条目。\
+                 刚删完先别点移除——磁盘还没回收",
+            )
+            .weak()
+            .small(),
         );
         egui::Grid::new(("reg_repos", mid.as_str())).num_columns(3).spacing([10.0, 3.0]).show(ui, |ui| {
             for h in ["仓库", "tags", ""] {
@@ -2260,13 +2263,38 @@ fn render_registry(app: &mut App, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     let tags = r.tags.trim();
                     if tags.is_empty() || tags == "null" {
-                        ui.label(egui::RichText::new("(无 tag)").weak().small());
+                        // 删 tag 只摘引用；GC 只回收孤儿 blob 释放磁盘——都不会移除
+                        // 仓库目录本身，所以 catalog 仍会列出该仓库（tags 为空）。
+                        // 想让条目彻底消失：点「移除残留目录」删掉数据目录里的仓库目录
+                        ui.label(egui::RichText::new("(已删 tag，待回收)").weak().small());
+                        if ui
+                            .small_button("移除残留目录")
+                            .on_hover_text("删掉 registry 数据目录里该仓库的残留目录（catalog 条目随之消失）。\
+                            仅适用于 setup-registry.sh 部署的 registry host 实例；磁盘请先跑 GC")
+                            .clicked()
+                        {
+                            let cmd = format!(
+                                "docker exec registry rm -rf \
+                                 \"/var/lib/registry/docker/registry/v2/repositories/{repo}\" && \
+                                 echo '[ok] 已移除 {repo} 残留目录'",
+                                repo = r.name
+                            );
+                            k8s_action_tagged(
+                                app, &mid, &format!("移除残留目录 {}", r.name), &cmd, "ops-reg-del",
+                                Some((
+                                    format!("移除残留目录 {}", r.name),
+                                    format!("将删除 registry 数据目录里 {} 的仓库目录（不可恢复）。\
+                                     若还没跑 GC，先跑 GC 释放磁盘。确认？", r.name),
+                                )),
+                            );
+                        }
                     } else {
                         for tag in tags.split_whitespace() {
-                            let del_key = format!("{mid}:del:{}:{tag}", r.name);
-                            let busy = app.ops.registry_loading.contains(&del_key);
-                            let label = if busy { format!("{tag} …") } else { format!("{tag} ×") };
-                            if ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(label).small()))
+                            // 确认弹窗本身已防误触；不加 per-tag busy 标记——
+                            // 取消确认时标记无人清除会永久卡住（实测踩坑），
+                            // 删除完成后的自动刷新（ops-reg-del）会让列表如实更新
+                            if ui
+                                .small_button(egui::RichText::new(format!("{tag} ×")).small())
                                 .on_hover_text(format!("删除 {}/{}（摘除引用；磁盘等 GC 释放）", r.name, tag))
                                 .clicked()
                             {
@@ -2283,7 +2311,6 @@ fn render_registry(app: &mut App, ui: &mut egui::Ui) {
                                     repo = r.name,
                                     tag = tag,
                                 );
-                                app.ops.registry_loading.insert(del_key);
                                 k8s_action_tagged(
                                     app, &mid, &format!("删除 {}/{}", r.name, tag), &cmd, "ops-reg-del",
                                     Some((

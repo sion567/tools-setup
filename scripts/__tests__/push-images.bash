@@ -27,7 +27,7 @@ write_docker_stub() {
         echo '  tag) exit 0;;'
         echo '  images) [ -f "${TMP_DIR}/docker_fake_images" ] && cat "${TMP_DIR}/docker_fake_images"; exit 0;;'
         if [ -n "$1" ]; then
-            echo '  push) case "$2" in *'"$1"'*) exit 1;; esac; exit 0;;'
+            echo '  push) case "$2" in *'"$1"'*) echo "Error response from daemon: server gave HTTP response to HTTPS client" >&2; exit 1;; esac; exit 0;;'
         else
             echo '  push) exit 0;;'
         fi
@@ -167,6 +167,42 @@ app/api:2.0
         *app/web:1.0*) assert_eq "未推全量" "推了全量" "参数优先于 --all" ;;
         *) assert_eq "未推全量" "未推全量" "参数优先于 --all" ;;
     esac
+}
+
+# push 失败识别 http 私服未加 insecure-registries 的特征报错并给出解法
+t_push_https_hint() {
+    # failme 的 push 失败且带 HTTPS 特征报错；redis 正常成功
+    write_docker_stub "failme" ""
+    stub_curl 0
+    : > "$DOCKER_LOG"
+    run_fn main 10.0.0.1:5000 failme:1 redis:7
+    assert_eq 1 "$RC" "失败退出码"
+    assert_contains "HTTP/HTTPS 不匹配" "$OUT" "特征报错识别"
+    assert_contains "insecure-registries" "$OUT" "解法提示"
+    assert_contains "setup-registry-client.sh 10.0.0.1:5000 --restart" "$OUT" "给出接入命令"
+    # 正常成功的用例不应出现误报（前面 redis:7 成功；本用例日志含特征串但无失败时不触发——单测里失败场景已覆盖）
+}
+
+# 私服别名标签：跳过不重复推（否则叠成非法 addr/addr/名字）；成功后清理本机别名
+t_push_skips_and_cleans_aliases() {
+    write_docker_stub "" ""
+    stub_curl 0
+    : > "$DOCKER_LOG"
+    # 本机同时存在原名与上一轮 push 留下的别名标签（同一镜像 ID 两个名字）
+    printf 'apache/kafka:4.4.0
+192.168.40.9:5000/apache/kafka:4.4.0
+' > "$TMP_DIR/docker_fake_images"
+    run_fn main 192.168.40.9:5000 --all
+    assert_eq 0 "$RC" "含别名场景退出码"
+    assert_contains "成功 1 / 失败 0 / 跳过 1" "$OUT" "别名计为跳过"
+    assert_contains "跳过（私服别名标签，原名镜像另在列表）" "$OUT" "别名跳过提示"
+    local log; log="$(cat "$DOCKER_LOG")"
+    assert_contains "docker push 192.168.40.9:5000/apache/kafka:4.4.0" "$log" "原名正常推"
+    case "$log" in
+        *"5000/192.168.40.9:5000/"*) assert_eq "无双重前缀" "出现双重前缀" "不得推 addr/addr/名字" ;;
+        *) assert_eq "无双重前缀" "无双重前缀" "别名不重复推" ;;
+    esac
+    assert_contains "docker rmi 192.168.40.9:5000/apache/kafka:4.4.0" "$log" "成功后清理本机别名"
 }
 
 finish

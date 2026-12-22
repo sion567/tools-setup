@@ -26,7 +26,16 @@ fi
 # 配套: 服务端部署 setup-registry.sh；客户端配置 setup-registry-client.sh
 # ============================================================
 set -uo pipefail
-VERSION="v1.2.0"
+VERSION="v1.3.0"
+# 修复说明(v1.3.0):
+#   - 跳过"私服别名标签"（上一轮 push 用 docker tag 打的 addr/名字，与原名指向
+#     同一镜像 ID）：重复全量推送时它会把目标叠成非法的 addr/addr/名字（实测
+#     成功 41/失败 41 数量翻倍的根因）
+#   - push 成功后自动清理本机别名标签（原名仍在，只摘别名）——不再"镜像翻倍"
+# 修复说明(v1.2.1):
+#   - push 失败识别 "server gave HTTP response to HTTPS client" 特征报错
+#     （http 私服没加 insecure-registries，daemon 默认走 https 被拒——实测高频坑），
+#     汇总时直接打印 setup-registry-client.sh 解法命令
 # 修复说明(v1.2.0):
 #   - 新增 --all：推本机全部带 tag 镜像（GUI 默认勾选，点了就有反应）；
 #     来源优先级与 sync-images 对齐：命令行镜像 > --all > images.txt
@@ -131,6 +140,11 @@ main() {
 
   local img s
   for img in "${IMAGES[@]}"; do
+    # 跳过私服别名标签（上一次 push 用 docker tag 打上的 addr/名字，指向同一镜像 ID）：
+    # 再推会叠成 addr/addr/名字 的非法引用；成功推送后下方还会自动清理这类别名
+    case "$img" in
+      "${ADDR}/"*) warn "跳过（私服别名标签，原名镜像另在列表）: $img"; skip_cnt=$((skip_cnt+1)); continue ;;
+    esac
     # 跳过 dangling（<none>）和没有 tag 的，均无法在私服定位
     case "$img" in
       *"<none>"*) warn "跳过（dangling/无 tag）: $img"; skip_cnt=$((skip_cnt+1)); continue ;;
@@ -149,6 +163,11 @@ main() {
       if docker tag "$img" "${ADDR}/${img}" 2>>"$LOG" && docker push "${ADDR}/${img}" 2>>"$LOG"; then
         ok "    push 成功"
         ok_cnt=$((ok_cnt+1))
+        # 清理本机别名标签（docker tag 产生的 addr/名字；原名还在，只摘别名）
+        # 不清的话 docker images 会出现"镜像翻倍"，且下一轮全量会推成非法的 addr/addr/名字
+        if docker rmi "${ADDR}/${img}" >/dev/null 2>&1; then
+          ok "    已清理本机别名标签 ${ADDR}/${img}"
+        fi
       else
         err "    push 失败，详见 $LOG"; fail_cnt=$((fail_cnt+1)); FAILED+=("$img")
       fi
@@ -166,6 +185,14 @@ main() {
     echo " 失败镜像:"
     for s in "${FAILED[@]}"; do echo "   - $s"; done
     echo " 认证类失败（unauthorized）先: docker login ${ADDR}"
+    # http 私服没进 insecure-registries 的典型特征：daemon 默认走 https 被拒
+    if grep -q "server gave HTTP response to HTTPS client" "$LOG" 2>/dev/null; then
+      echo ""
+      echo " 检测到 HTTP/HTTPS 不匹配：本机 docker 未把私服加入 insecure-registries"
+      echo "   解法: sudo bash setup-registry-client.sh ${ADDR} --restart"
+      echo "   确认: docker info 2>/dev/null | grep -A3 'Insecure Registries'"
+      echo "   然后 docker tag/docker push 直接重推（layer 已在私服的会秒过）"
+    fi
   fi
   echo " 其他机器拉取: docker pull ${ADDR}/<镜像名:标签>"
   echo "========================================"
