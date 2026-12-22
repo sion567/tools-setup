@@ -305,6 +305,31 @@ fn machine_row(
                     .color(egui::Color32::from_rgb(90, 170, 250)),
             );
         }
+        if ui
+            .small_button("重启")
+            .on_hover_text("远程重启整机（后台延迟执行，机器会短暂离线）")
+            .clicked()
+        {
+            if running > 0 {
+                app.toast("该机器有作业在跑，等结束再重启");
+            } else {
+                app.confirm = Some(crate::app::ConfirmDialog {
+                    title: format!("重启机器 {}", m.name),
+                    body: format!(
+                        "将下发 reboot 重启「{}」，机器会短暂离线、所有 SSH 连接中断。\n\
+                         重启后需重测恢复连通。确认继续？",
+                        m.name
+                    ),
+                    yes_label: "重启".into(),
+                    action: crate::app::ConfirmAction::RunRawCmd {
+                        machine_id: m.id.clone(),
+                        title: format!("重启 {}", m.name),
+                        command: reboot_command(),
+                        tag: "ops-reboot".into(),
+                    },
+                });
+            }
+        }
         if ui.small_button("编辑").clicked() {
             app.machine_edit = Some(crate::app::MachineEdit::from_machine(
                 m,
