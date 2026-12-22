@@ -577,6 +577,12 @@ fn vm_child_row(
     });
 }
 
+/// 整机重启命令：后台延迟 2 秒执行 reboot，命令本身秒回、SSH 正常结束。
+/// 经 run_ops_cmd 的 `bash -c` 整体提权（reboot 需要 root），stdout 只留回显。
+pub(crate) fn reboot_command() -> String {
+    "nohup sh -c 'sleep 2; reboot' >/dev/null 2>&1 & echo \"[ok] reboot scheduled\"".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +643,15 @@ mod tests {
         let vm1 = machine("vm1-id", "vm1", Some("host-241"));
         let all = vec![vm1];
         assert!(nested_child_ids(&all).is_empty(), "跳板机不在列表时子机退回顶层");
+    }
+
+    #[test]
+    fn reboot_command_is_backgrounded_and_delayed() {
+        let c = reboot_command();
+        assert!(c.contains("nohup"), "必须 nohup 脱离 SSH 会话: {c}");
+        assert!(c.contains("sleep 2"), "必须延迟让命令先回显: {c}");
+        assert!(c.contains("reboot"), "必须真的重启: {c}");
+        assert!(c.contains(">/dev/null 2>&1 &"), "必须后台化且不吞掉回显: {c}");
+        assert!(c.contains("echo"), "必须有回显供日志/看门狗: {c}");
     }
 }
