@@ -7,3 +7,5 @@
 *.md                text eol=lf
 # images.txt 不入库（见 .gitignore），不经过 git，属性管不到它，这里不列
 images.txt.example  text eol=lf
+# Windows .bat 入口需要 CRLF 才能被 cmd.exe 稳定解析
+*.bat               text eol=crlf

@@ -43,19 +43,20 @@
 | 其余 12 个独立 `.sh` | 直接改 `scripts/xxx.sh` | `bash -n` → 对应套件 → 重建 GUI |
 | 生成器 / 测试 / `scripts/README.md` | 直接改对应文件 | `gen-parity`（或对应套件） |
 
-生成物流程展开（`gen-setup.sh [deb rhel kvm] [--out DIR]`，不带目标时生成全部已启用目标）：
+生成物流程展开（`gen-setup.sh [deb rhel kvm] [--out DIR]`，不带目标时生成全部已启用目标；Windows 可直接双击 `tools/gen-setup.bat`，或让 `cargo build` 经 `setup-gui/build.rs` 自动生成）：
 
 ```bash
 grep -rn '函数名' tools/script-src/   # 定位片段：deb/rhel 公共在 common.sh、家族在 deb.sh/rhel.sh；kvm 按职责分 5 段
-bash tools/gen-setup.sh               # 重新生成产物；手改产物会被 gen-parity 逐字节比对当场判红
+bash tools/gen-setup.sh               # 重新生成产物；手改产物会被 gen-parity 判红，且 cargo build 会覆盖
 bash scripts/__tests__/run.sh gen-parity
 bash scripts/__tests__/run.sh <关键字>
 cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，不重建 GUI 远端拿不到新脚本
 ```
 
+- `setup-gui/build.rs` 在每次编译前自动调用 `tools/gen-setup.sh`（可用 `SKIP_GEN_SETUP=1` 跳过，找不到 bash 时设 `GIT_BASH` 指向 `bash.exe`）；产物内容无变化时生成器不覆盖文件，避免无谓 mtime 变化。
 - 新增顶层变量要同步更新 `scripts/__tests__/gen-parity.bash` 的固定名单与静态检查；改 `VERSION` 要同步 `setup-gui/src/scripts.rs:374` 的版本断言。
 - `tools/gen-setup.sh` 自身的改动同样要跑 `gen-parity`（套件内含只操作临时副本的破坏性负向用例）。
-- 离线直接拷 `scripts/` 目录不需要 `tools/`，但脚本都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行）。
+- 离线直接拷 `scripts/` 目录不需要 `tools/`，但脚本都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行；唯一例外是 `*.bat` 用 CRLF 供 cmd.exe 解析）。
 
 ## GUI 远端执行语义（踩过两次的坑）
 

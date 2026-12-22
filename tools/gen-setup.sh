@@ -141,7 +141,11 @@ for product in "${products[@]}"; do
 done
 
 # 本次目标的产物全部通过语法检查后，沿用旧权限再统一原子替换
+# 内容未变时不覆盖，避免无谓的 mtime 变化（也让 cargo build.rs 不会反复重跑）
 for product in "${products[@]}"; do
+    if [ -f "$OUT_DIR/$product" ] && cmp -s "$TMP_GEN/$product" "$OUT_DIR/$product"; then
+        continue
+    fi
     if [ -f "$OUT_DIR/$product" ]; then
         chmod --reference="$OUT_DIR/$product" "$TMP_GEN/$product"
     fi
