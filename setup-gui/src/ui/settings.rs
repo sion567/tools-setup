@@ -136,7 +136,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         );
         egui::Grid::new("accel_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             ui.label("加速器地址");
-            field(ui, &mut dirty, &mut s.accelerator)
+            // 加速器常填多个 URL，比默认 220px 的单行输入宽一倍以上
+            field_w(ui, &mut dirty, &mut s.accelerator, 480.0)
                 .on_hover_text("如 https://docker.1ms.run 或多个：https://a.example https://b.example");
             ui.end_row();
         });
@@ -201,7 +202,17 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn field<'a>(ui: &'a mut egui::Ui, dirty: &mut bool, value: &'a mut String) -> egui::Response {
-    let resp = ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+    field_w(ui, dirty, value, 220.0)
+}
+
+/// 同 field，宽度可调（加速器等长内容输入用）
+fn field_w<'a>(
+    ui: &'a mut egui::Ui,
+    dirty: &mut bool,
+    value: &'a mut String,
+    width: f32,
+) -> egui::Response {
+    let resp = ui.add(egui::TextEdit::singleline(value).desired_width(width));
     if resp.changed() {
         *dirty = true;
     }

@@ -25,6 +25,7 @@ write_docker_stub() {
             echo '  image) exit 0;;'
         fi
         echo '  tag) exit 0;;'
+        echo '  images) [ -f "${TMP_DIR}/docker_fake_images" ] && cat "${TMP_DIR}/docker_fake_images"; exit 0;;'
         if [ -n "$1" ]; then
             echo '  push) case "$2" in *'"$1"'*) exit 1;; esac; exit 0;;'
         else
@@ -129,6 +130,43 @@ t_registry_unreachable_warns_but_continues() {
     run_fn main 10.0.0.9:5000 redis:7
     assert_eq 0 "$RC" "私服不可达不阻断"
     assert_contains "暂不可达" "$OUT" "不可达警告"
+}
+
+# ---- --all 全量模式（v1.2.0：来源优先级 镜像参数 > --all > images.txt）----
+
+t_push_all_flag() {
+    write_docker_stub "" ""
+    stub_curl 0
+    : > "$DOCKER_LOG"
+    # 无 images.txt、无镜像参数，仅 --all：推 docker images 全量
+    printf 'app/web:1.0
+app/api:2.0
+' > "$TMP_DIR/docker_fake_images"
+    run_fn main 10.0.0.1:5000 --all
+    assert_eq 0 "$RC" "--all 退出码"
+    assert_contains "成功 2 / 失败 0 / 跳过 0" "$OUT" "全量两台都推"
+    local log; log="$(cat "$DOCKER_LOG")"
+    assert_contains "docker push 10.0.0.1:5000/app/web:1.0" "$log" "web 已推"
+    assert_contains "docker push 10.0.0.1:5000/app/api:2.0" "$log" "api 已推"
+}
+
+t_push_images_beats_all() {
+    write_docker_stub "" ""
+    stub_curl 0
+    : > "$DOCKER_LOG"
+    # 镜像参数与 --all 同时给出：按参数推送（--all 忽略）
+    printf 'app/web:1.0
+app/api:2.0
+' > "$TMP_DIR/docker_fake_images"
+    run_fn main 10.0.0.1:5000 --all redis:7
+    assert_eq 0 "$RC" "参数优先退出码"
+    assert_contains "成功 1 / 失败 0 / 跳过 0" "$OUT" "只推参数镜像"
+    assert_contains "按参数推送" "$OUT" "--all 同传提示"
+    local log; log="$(cat "$DOCKER_LOG")"
+    case "$log" in
+        *app/web:1.0*) assert_eq "未推全量" "推了全量" "参数优先于 --all" ;;
+        *) assert_eq "未推全量" "未推全量" "参数优先于 --all" ;;
+    esac
 }
 
 finish

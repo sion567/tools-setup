@@ -5,7 +5,12 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # 镜像一步入私服工具（skopeo 版）
-# 版本: v1.0.0
+# 版本: v1.1.0
+# 修复说明(v1.1.0):
+#   - push 前探出 daemon 实际 API 版本并导出 DOCKER_API_VERSION：
+#     Docker 28+ 最低只收 API 1.44，老 skopeo 的 docker-daemon 传输固定发
+#     1.41，每张镜像都报 "client version 1.41 is too old" 直接失败（实测）。
+#     导出后老 skopeo 按 daemon 能力对话，无需升级 skopeo
 # 用途: 收集各机器 docker 镜像直接送进内网私服，不走 export/import 备份包：
 #   push  在有镜像的源机上跑：本机镜像 skopeo 直推私服（不落盘 tar）；
 #         本机缺的镜像可 --pull-missing 从公网/镜像站仓到仓直拷补齐（不落本机）
@@ -29,7 +34,7 @@ fi
 #       离线备份 export.sh / import.sh（移动硬盘流程照旧，与本脚本互补）
 # ============================================================
 set -uo pipefail
-VERSION="v1.0.0"
+VERSION="v1.1.0"
 RUN_DIR="$(pwd)"
 
 if [ -t 1 ]; then
@@ -173,6 +178,18 @@ do_push() {
   ensure_skopeo
   require_docker
   probe_registry "$ADDR"
+
+  # Docker 28+ 最低只收 API 1.44，老 skopeo 的 docker-daemon 传输固定发 1.41，
+  # 会被 daemon 拒绝（"client version 1.41 is too old"，每张镜像必失败）。
+  # 探出 daemon 实际 API 版本并导出，skopeo 按 daemon 能力对话，免升级 skopeo
+  local srv_api
+  srv_api="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null || true)"
+  if [ -n "$srv_api" ]; then
+    export DOCKER_API_VERSION="$srv_api"
+    ok "docker-daemon 传输使用 API $srv_api（DOCKER_API_VERSION）"
+  else
+    warn "未能读取 daemon API 版本（docker version 失败）；若 push 报 'client version too old' 请升级 skopeo"
+  fi
 
   # 镜像来源优先级：命令行参数 > --all（本机全量） > 当前目录 images.txt
   local -a IMAGES=()

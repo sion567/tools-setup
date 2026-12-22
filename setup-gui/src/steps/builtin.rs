@@ -1777,15 +1777,17 @@ netplan 与 NetworkManager 两条路径都有".into();
         daemon.json 对 kubelet 无效）；--mirror 对两个运行时同时生效；默认只提示重启，勾选才真重启".into();
 
     let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
-    pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {images}".into();
+    pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {all} {images}".into();
     pushimg.needs_root = true;
     pushimg.danger = Danger::Warn;
     pushimg.params = vec![
         ParamDef::text("workdir", "工作目录", "/root/docker-backup", None, true),
         ParamDef::text("addr", "私服地址", "", None, true)
             .with_help("host:port，如 192.168.40.9:5000"),
+        ParamDef::checkbox("all", "推送本机全部镜像（--all）", true, "--all")
+            .with_help("默认推本机全部带 tag 镜像；只推部分就取消勾选并填下面的镜像列表"),
         ParamDef::text("images", "镜像(可选)", "", None, false)
-            .with_help("空格分隔多个；留空则按本目录 images.txt 清单推"),
+            .with_help("空格分隔多个；填了则只推这些（优先于全量勾选）。都不填时按本目录 images.txt"),
     ];
     pushimg.description = "不走备份包直接 tag+push（只推本机已有的，不联网拉）；layer 去重，重复跑不浪费带宽".into();
 
@@ -1800,8 +1802,9 @@ netplan 与 NetworkManager 两条路径都有".into();
         ParamDef::text("ns", "命名空间(可选)", "", Some("--namespace"), false)
             .with_help("仓库名前缀，如 group-a → 私服/group-a/镜像名；registry 首次 push 自动建仓库，多机收集防同名互覆"),
         ParamDef::text("images", "镜像(可选)", "", None, false)
-            .with_help("空格分隔多个；留空且不勾全量则按本目录 images.txt 推"),
-        ParamDef::checkbox("all", "推送本机全部镜像（--all）", false, "--all"),
+            .with_help("空格分隔多个；填了则只推这些（优先于全量勾选）。都不填时按本目录 images.txt，没有就报错"),
+        ParamDef::checkbox("all", "推送本机全部镜像（--all）", true, "--all")
+            .with_help("默认推本机全部带 tag 镜像；只推部分就取消勾选并填上面的镜像列表"),
         ParamDef::checkbox("pull", "缺失自动从公网/镜像站仓到仓直拷补拉（--pull-missing）", false, "--pull-missing"),
     ];
     syncpush.description = "skopeo 从本机 docker 直拷进私服，不落盘 tar；本机缺的可顺带从公网补齐（不落本机）。\

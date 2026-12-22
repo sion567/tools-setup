@@ -26,7 +26,10 @@ fi
 # 配套: 服务端部署 setup-registry.sh；客户端配置 setup-registry-client.sh
 # ============================================================
 set -uo pipefail
-VERSION="v1.1.0"
+VERSION="v1.2.0"
+# 修复说明(v1.2.0):
+#   - 新增 --all：推本机全部带 tag 镜像（GUI 默认勾选，点了就有反应）；
+#     来源优先级与 sync-images 对齐：命令行镜像 > --all > images.txt
 RUN_DIR="$(pwd)"
 
 if [ -t 1 ]; then
@@ -41,10 +44,12 @@ err()  { echo "${RED}[ERR]${NC} $1"; }
 usage() {
   echo "push-images.sh $VERSION"
   cat <<'EOF'
-用法: ./push-images.sh <私服地址> [镜像...]
+用法: ./push-images.sh <私服地址> [--all] [镜像...]
 
   私服地址: host:port，如 192.168.40.9:5000（不带 http(s):// 前缀）
-  镜像:     镜像名:标签，可多个（空格分隔）；不传则读当前目录 images.txt
+  --all:    推本机全部带 tag 镜像
+  镜像:     镜像名:标签，可多个（空格分隔）。
+            来源优先级：镜像参数 > --all > 当前目录 images.txt
 
 环境变量:
   SKIP='镜像1 镜像2'   追加跳过的镜像（registry:2 / registry:3 默认已跳过）
@@ -66,28 +71,45 @@ main() {
   [ -n "$ADDR" ] || { usage; exit 1; }
   ADDR="${ADDR#http://}"; ADDR="${ADDR#https://}"; ADDR="${ADDR%/}"
 
-  # ---- 镜像来源：命令行参数优先，否则读 images.txt ----
+  # ---- 前置检查（--all 分支要读 docker images，提前到这里统一拦）----
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    err "docker 不可用（未安装 / daemon 未启动 / 无权限），已中止"; exit 1
+  fi
+
+  # ---- 镜像来源优先级：命令行参数 > --all（本机全量） > 当前目录 images.txt ----
+  local ALL=0
   local -a IMAGES=()
-  if [ $# -gt 0 ]; then
-    local arg img
-    for arg in "$@"; do
-      # GUI 模板会把参数整体 shell_quote（多镜像空格分隔落在同一个参数里），这里拆开
-      for img in $arg; do
-        IMAGES+=("$img")
-      done
-    done
-  else
-    if [ ! -f "$RUN_DIR/images.txt" ]; then
-      err "未指定镜像且当前目录没有 images.txt（先跑 ./gen-images.sh 或直接传镜像参数）"
-      exit 1
+  local arg img
+  for arg in "$@"; do
+    case "$arg" in
+      --all) ALL=1 ;;
+      *) # GUI 模板会把参数整体 shell_quote（多镜像空格分隔落在同一个参数里），这里拆开
+        for img in $arg; do
+          IMAGES+=("$img")
+        done ;;
+    esac
+  done
+  # 命令行给了具体镜像时按参数推送（--all 同时给出则忽略并提示，与 sync-images 一致）
+  if [ "${#IMAGES[@]}" -eq 0 ]; then
+    if [ "$ALL" = "1" ]; then
+      local line
+      while IFS= read -r line; do
+        [ -n "$line" ] && IMAGES+=("$line")
+      done < <(docker images --format '{{.Repository}}:{{.Tag}}')
+    else
+      if [ ! -f "$RUN_DIR/images.txt" ]; then
+        err "未指定镜像且当前目录没有 images.txt（先跑 ./gen-images.sh、直接传镜像参数或 --all 推本机全量）"
+        exit 1
+      fi
+      # 行尾 \r 防御：万一清单被 Windows 工具碰过
+      while IFS= read -r line; do
+        line="${line%%#*}"                 # 去行内注释
+        line="$(printf '%s' "$line" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        [ -n "$line" ] && IMAGES+=("$line")
+      done < "$RUN_DIR/images.txt"
     fi
-    # 行尾 \r 防御：万一清单被 Windows 工具碰过
-    local line
-    while IFS= read -r line; do
-      line="${line%%#*}"                 # 去行内注释
-      line="$(printf '%s' "$line" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-      [ -n "$line" ] && IMAGES+=("$line")
-    done < "$RUN_DIR/images.txt"
+  else
+    [ "$ALL" = "1" ] && warn "--all 与镜像参数同时给出，按参数推送"
   fi
 
   [ "${#IMAGES[@]}" -gt 0 ] || { err "没有可推送的镜像"; exit 1; }

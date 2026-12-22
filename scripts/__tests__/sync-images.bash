@@ -32,6 +32,8 @@ case "\$1" in
     exit 0 ;;
   images) [ -f "\${TMP_DIR}/docker_fake_images" ] && cat "\${TMP_DIR}/docker_fake_images"; exit 0 ;;
   load) echo "Loaded image: fake"; exit \${DOCKER_LOAD_RC:-0} ;;
+  version) [ "\${DOCKER_VERSION_FAIL:-0}" = "1" ] && exit 1
+    printf '%s' "\${DOCKER_API_FAKE:-1.51}" ;;
 esac
 exit 0
 EOF
@@ -42,7 +44,7 @@ EOF
 write_skopeo_stub() {
     cat > "$STUB_DIR/skopeo" <<'EOF'
 #!/bin/bash
-echo "skopeo $*" >> "${TMP_DIR}/skopeo.log"
+echo "skopeo $* DOCKER_API_VERSION=${DOCKER_API_VERSION:-}" >> "${TMP_DIR}/skopeo.log"
 exit "${SKOPEO_RC:-0}"
 EOF
     chmod +x "$STUB_DIR/skopeo"
@@ -330,6 +332,24 @@ t_pull_ssh_unreachable() {
     unset SSH_TRUE_RC
     assert_eq 1 "$RC" "免密不通退出码"
     assert_contains "ssh-copy-id" "$OUT" "给出免密配置指引"
+}
+
+# push 前探出 daemon API 版本并导出（Docker 28+ 最低 1.44，老 skopeo 固定发 1.41 会被拒）
+t_push_exports_daemon_api_version() {
+    write_docker_stub ""
+    stub_curl 0
+    write_skopeo_stub
+    reset_logs
+    run_fn main push 192.168.40.9:5000 nginx:1.25
+    assert_eq 0 "$RC" "push 退出码"
+    assert_contains "DOCKER_API_VERSION=1.51" "$(cat "$SKOPEO_LOG")" "skopeo 收到导出的 API 版本"
+    assert_contains "docker-daemon 传输使用 API 1.51" "$OUT" "协商提示"
+    # daemon 不回 API 版本时不误伤：只是警告，继续走
+    export DOCKER_VERSION_FAIL=1
+    run_fn main push 192.168.40.9:5000 redis:7
+    assert_eq 0 "$RC" "读不到 API 版本仍继续"
+    assert_contains "未能读取 daemon API 版本" "$OUT" "降级警告"
+    unset DOCKER_VERSION_FAIL
 }
 
 finish
