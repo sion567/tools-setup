@@ -9,7 +9,7 @@
 source "$(dirname "$0")/lib.sh"
 
 mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work"
-load_script docker_bakcup_scripts/sync-images.sh
+load_script sync-images.sh
 
 DOCKER_LOG="$TMP_DIR/docker.log"
 SKOPEO_LOG="$TMP_DIR/skopeo.log"

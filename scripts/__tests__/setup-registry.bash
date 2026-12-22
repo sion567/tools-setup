@@ -10,7 +10,7 @@ source "$(dirname "$0")/lib.sh"
 REGISTRY_DATA_DIR="$TMP_DIR/data/registry"
 CACHE_DATA_DIR="$TMP_DIR/data/cache"
 mkdir -p "$REGISTRY_DATA_DIR" "$CACHE_DATA_DIR"
-load_script docker_bakcup_scripts/setup-registry.sh
+load_script setup-registry.sh
 
 DOCKER_LOG="$TMP_DIR/docker.log"
 

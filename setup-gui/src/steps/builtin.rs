@@ -1665,7 +1665,7 @@ netplan 与 NetworkManager 两条路径都有".into();
             .with_help("需先在机器上 docker login（非交互环境脚本拒绝代登录）"),
     ];
 
-    // ---- 内网私服系列：解决"每台机器重复拉同一批镜像"（详见 docker_bakcup_scripts/README 第五节）----
+    // ---- 内网私服系列：解决"每台机器重复拉同一批镜像"（详见 scripts/README.md 的镜像备份/私服章节）----
     let mut reg_host = bk_base("bk-registry-host", "汇总机: 部署 registry 私服", 44, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
     reg_host.template = "REGISTRY_DATA_DIR={data_dir} bash {script} host {port}".into();
     reg_host.needs_root = true;

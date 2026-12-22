@@ -16,7 +16,7 @@ export CONTAINERD_CONFIG="$TMP_DIR/etc/containerd/config.toml"
 mkdir -p "$(dirname "$CONTAINERD_CONFIG")"
 printf 'version = 3\nconfig_path = "%s"\n' "$CONTAINERD_CERTS_DIR" > "$CONTAINERD_CONFIG"
 
-load_script docker_bakcup_scripts/setup-registry-client.sh
+load_script setup-registry-client.sh
 
 # 合并逻辑依赖真实解释器（python3/python/jq 至少其一）；都没有的环境只测手工指引兜底
 have_json_interpreter() {

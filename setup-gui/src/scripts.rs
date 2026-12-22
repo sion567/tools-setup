@@ -21,35 +21,35 @@ pub const K8S_OPS: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/k8s-ops.sh"));
 pub const BK_EXPORT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/export.sh"
+    "/../scripts/export.sh"
 ));
 pub const BK_IMPORT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/import.sh"
+    "/../scripts/import.sh"
 ));
 pub const BK_GEN_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/gen-images.sh"
+    "/../scripts/gen-images.sh"
 ));
 pub const BK_CHECK_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/check-images.sh"
+    "/../scripts/check-images.sh"
 ));
 pub const BK_SETUP_REGISTRY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/setup-registry.sh"
+    "/../scripts/setup-registry.sh"
 ));
 pub const BK_SETUP_REGISTRY_CLIENT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/setup-registry-client.sh"
+    "/../scripts/setup-registry-client.sh"
 ));
 pub const BK_PUSH_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/push-images.sh"
+    "/../scripts/push-images.sh"
 ));
 pub const BK_SYNC_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/docker_bakcup_scripts/sync-images.sh"
+    "/../scripts/sync-images.sh"
 ));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

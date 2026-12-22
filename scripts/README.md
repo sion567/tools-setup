@@ -1,4 +1,104 @@
-# Docker 镜像备份 / 导入工具集
+# Linux 装机助手 · 离线脚本手册
+
+本目录是自包含的脚本集，不依赖 GUI 即可在目标 Linux 机器上使用。把整个 `scripts/` 目录拷到机器上（推荐放到 `~/.config/linux-setup-gui/`，与 GUI 的远端存放路径一致），`chmod +x *.sh` 后按本手册执行即可。
+
+> 运行时输出为英文，代码注释与本文档为中文。脚本以 root 运行，会改网络、装包、配 containerd、初始化/重装 K8s、管理 KVM 与删除镜像，执行前先看清作用范围。
+
+## 一、脚本清单（速查）
+
+| 脚本 | 用途 |
+|---|---|
+| `setup-ip.sh` | 跨发行版静态 IP（netplan/nmcli/ifupdown/systemd-networkd），带确认或自动回滚兜底 |
+| `setup-time.sh` | chrony 时间同步与时区配置（deb/rhel 双家族） |
+| `setup-proxy.sh` | 客户端接入 3proxy，配置 apt/dnf/环境变量/docker 代理 |
+| `setup-deb.sh` | Debian/Ubuntu 系：apt 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
+| `setup-rhel.sh` | RHEL 系（Rocky/Alma/Fedora）：dnf 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
+| `kvm-setup.sh` | KVM 宿主机安装、桥接、云镜像创建、VM 生命周期、快照/克隆、inventory/oslist |
+| `k8s-ops.sh` | 与发行版无关的 K8s day-2 运维：巡检、Pod/日志、drain、etcd 备份恢复、证书、升级 |
+| `gen-images.sh` | 生成本机全量镜像清单 `images.txt`（供备份/推私服消费） |
+| `check-images.sh` | 预筛 containerd image store 下 `docker save` 会产出坏包的镜像 |
+| `export.sh` | 按 `images.txt` 导出镜像 tar、校验并打成完整包 |
+| `import.sh` | 校验导出包 → `docker load` →（可选）push 到 registry/Harbor |
+| `setup-registry.sh` | 汇总机/服务器部署内网私服（registry 托管 / 缓存 / Harbor） |
+| `setup-registry-client.sh` | 各机器配置 daemon.json 与 containerd hosts.toml 接入私服，含 `probe` 探测 |
+| `push-images.sh` | 本机已有镜像直接打 tag + push 到私服 |
+| `sync-images.sh` | skopeo 一步入私服：本机直推 / 仓到仓补拉 / ssh 反向收集 |
+
+数据模板：`images.txt.example`（复制为 `images.txt` 后按一行一个 `镜像名:标签` 填写；`images.txt` 不入库，由 `gen-images.sh` 或 GUI 现场生成）。
+
+## 二、新机器典型安装顺序
+
+```bash
+# 0. 前置：bash / root 或 sudo / curl；脚本需保持 LF 换行
+chmod +x *.sh
+
+# 1. 静态 IP（改当前 SSH 网卡会断会话，注意自动回滚兜底）
+sudo bash setup-ip.sh -i ens33 192.168.40.100/24 192.168.40.1 223.5.5.5,114.114.114.114
+
+# 2. 时间同步
+sudo bash setup-time.sh apply -z Asia/Shanghai
+
+# 3. 代理接入（本内网无直接出网能力）
+sudo bash setup-proxy.sh apply
+
+# 4. 换源 + Docker + Kubernetes（按发行版二选一）
+sudo bash setup-deb.sh mirror 1          # 或 setup-rhel.sh mirror 1
+sudo bash setup-deb.sh docker 1
+sudo bash setup-deb.sh k8s -k 1.37
+sudo bash setup-deb.sh runtime           # containerd 配置，必做
+
+# 5. 初始化控制面 / 装 CNI / 加入节点
+sudo bash setup-deb.sh init -a <本机IP> -c 10.244.0.0/16
+sudo bash setup-deb.sh cni flannel
+sudo bash setup-deb.sh join              # 在 worker 上执行
+
+# 6. 集群跑起来之后的 day-2 运维
+sudo bash k8s-ops.sh status
+sudo bash k8s-ops.sh etcd-backup
+
+# 7. KVM 宿主机（可选）
+sudo bash kvm-setup.sh check
+sudo bash kvm-setup.sh install
+sudo bash kvm-setup.sh bridge -i ens33
+sudo bash kvm-setup.sh create -n vm1 --cloud
+```
+
+各脚本的完整子命令与参数见 `sudo bash <脚本>.sh help`；`setup-ip.sh` / `setup-time.sh` / `setup-proxy.sh` 支持 `-n` 试运行或 `status` 只读查看，改动网络前建议先试。
+
+## 三、输出契约
+
+- 状态打标：`[STATUS] ok|changed|skipped|failed`（行首，取最后一次出现）；未打标时按退出码兜底（0=ok）。`changed` / `skipped` 都按成功语义推进连跑队列。
+- 结构化输出：`kvm-setup.sh inventory` 用 `---END---` 定界、`oslist` 用 `---OSIDS---` 定界；凭据通过 `---RESULT-BEGIN---` 结果块回传。
+- 关键失败诊断：`kubeadm init` 失败保留 `dump_kube_init_diag()` 输出；`verify_containerd_cri` 失败保留 plugins/config/journal。
+
+## 四、最小版本兼容表（2026-12 基线）
+
+| 组件 | 当前基线 | 说明 |
+|---|---|---|
+| Kubernetes | 默认 `1.37`，窗口 `[1.36, 1.37, 1.38]` | pkgs.k8s.io 只保留最近 3 个 minor；窗口滑动需抬 `K8S_SERIES_DEFAULT` |
+| containerd | ≥ `1.7`，K8s 1.36+ 要求 ≥ `2.0` | 支持 config v2（1.x）与 v3（2.x），v3 需先清 `config_path` 再配 mirrors |
+| pause | `3.10` | 与 kubeadm 要求一致，runtime 会预拉并双注册 |
+| calico | `v3.33.0` | CIDR 解注释兼容已内置 |
+| flannel | master 清单 + 三源回退 | 镜像两代域名已做 sed 兼容；`/opt/cni/bin` 由 `cni_binaries()` 兜底 |
+| registry | `registry:3.1.4` | 2.8 已 EOL；`REGISTRY_IMAGE` 可覆盖 |
+
+完整兼容面、上游日历与升级记录见 `docs/脚本升级日程与版本兼容台账.md`（若只拷了 `scripts/`，以本表为准）。
+
+## 五、生成物说明
+
+`setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh` 由 `tools/script-src/` 下的源片段生成，产物头部有“自动生成，请勿手改”说明。**离线使用直接拷产物即可**，不需要 `tools/`；要改脚本逻辑请改源片段并跑 `bash tools/gen-setup.sh`，再重建 GUI。
+
+## 六、测试与换行符
+
+```bash
+bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
+```
+
+桩测试不碰真实系统、不联网，外部命令由 `stub` 替代。所有脚本与 `images.txt` **必须保持 LF 换行**，不要用 Windows 记事本改完存成 CRLF，否则 Linux 上 shebang 会变成 `#!/usr/bin/env bash\r` 而报错。
+
+---
+
+## 七、镜像备份与内网私服详解
 
 镜像站被封锁、国内源关闭后拉不到镜像。本工具集两条路解决：①把**本机已有的全部镜像**全量导出备份、统一汇总管理（离线包流程）；②**部署内网私服**，一台机器拉一次、全内网共享（`setup-registry.sh` / `setup-registry-client.sh` / `push-images.sh`，见第五节，推荐）。两条路互补：备份流程兜底，私服日常用；汇总机上的备份包将来也可直接 load + push 进私服。
 
@@ -185,5 +285,5 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 - 全程离线：本地已有的镜像直接 `docker save`；**本地缺失的默认不联网 pull**（当前环境拉不通，避免卡超时），直接记 FAILED 跳过。个别机器能访问内网源想顺带补拉时：`ALLOW_PULL=1 ./export.sh 组名`。
 - 合并包/分片默认不生成（full-export 交付已足够，避免同一批数据重复占一倍磁盘）；确需分片传输时 `WITH_MERGED=1 ./export.sh 组名`。实测 zstd 对镜像 tar 仅省约 1%，装不装均可。
 - **containerd image store 的 docker save 缺层 bug**（moby#49473）：新版 Docker 默认用 containerd 管理镜像，镜像间共享 layer 时 `docker save` 可能只导出元数据（tar 仅几百 KB，真实内容丢失，且这种坏包能通过 sha256 校验）。**各组机器导出前先跑 `./check-images.sh` 提前筛查**；export.sh 导出时还有体积自检兜底（输出 < 镜像本体 10% 判 FAILED 并删坏包，v1.4.5 起）；import.sh 已兼容 OCI 格式识别。中招镜像本机无法自愈（blob 已缺失/被 GC，删了重下若仍走去重路径还会复发），处置：①其他机器找 CONTENT SIZE 正常的同名镜像导出传过来 ②在用容器 `docker export` 保底（单层扁平镜像，丢元数据）③**首选 skopeo 拷成 tar 再 docker load**（绕过 pull 去重路径，最稳）：`skopeo copy --override-os linux --override-arch amd64 docker://docker.1ms.run/library/<名>:<tag> docker-archive:<名>.tar:<名>:<tag>` 然后 `docker load` 并验收 CONTENT SIZE。引擎升级只防新 pull 的坑，救不了存量。
-- 脚本和 `images.txt` 必须保持 LF 换行（仓库已配 `.gitattributes`；export.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
+- 脚本和 `images.txt` 必须保持 LF 换行（仓库根已配 `.gitattributes`；export.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
 - `sync-images.sh` 的 docker-daemon 传输与 `docker save` 同受 containerd image store 缺 blob 影响（moby#49473，见上一条），直推前可先跑 `./check-images.sh` 预筛；纯 containerd（无 docker）的 K8s 节点不在它的范围内。

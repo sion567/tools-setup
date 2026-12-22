@@ -1,0 +1,9 @@
+# 全仓文本文件一律 LF（eol=lf 优先于 core.autocrlf，与 .editorconfig 一致）；二进制由 git 自动识别、不转换
+*                  text=auto eol=lf
+# 要在 Linux 上执行的脚本与数据模板，显式再钉一遍
+*.sh               text eol=lf
+*.bash              text eol=lf
+*.tpl               text eol=lf
+*.md                text eol=lf
+# images.txt 不入库（见 .gitignore），不经过 git，属性管不到它，这里不列
+images.txt.example  text eol=lf

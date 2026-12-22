@@ -6,13 +6,17 @@
 
 ## 目录与职责
 
-- `scripts/setup-deb.sh` / `scripts/setup-rhel.sh`：Debian/Ubuntu 与 RHEL/Fedora 两套对称装机脚本
-  （mirror/docker/k8s/runtime/init/join/cni/status/reset 等 action）。**改一边必须同步改另一边**，
-  `scripts/__tests__/net-guard.bash` 会检查两边共享原语是否逐字一致。
+- `scripts/`：扁平存放 15 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
+  （`images.txt` 由 `gen-images.sh` / GUI 现场生成，不入库）；目录内只有 `__tests__/` 一个子目录。
+- `scripts/setup-deb.sh` / `scripts/setup-rhel.sh`（A2 起还有 `scripts/kvm-setup.sh`）：**生成物，勿手改**。
+  源片段在 `tools/script-src/`（`common.sh` + 家族片段 + 模板），改完跑 `bash tools/gen-setup.sh`，
+  再重建 GUI 才算交付；`scripts/__tests__/gen-parity.bash` 逐字节比对生成物与重新生成结果，手改产物当场红。
 - `scripts/k8s-ops.sh`、`scripts/kvm-setup.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），七套件 380+ 断言。
+- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），13 套（12 套基线 654 条断言 + `gen-parity`）；
+  其中 `net-guard.bash` 保证 `setup-ip.sh` 与 `kvm-setup.sh` 的 11 个『确认/回滚』兜底原语逐字一致，
+  改了一边忘另一边当场红（与 deb/rhel 两份装机脚本无关）。
 - `docs/脚本升级日程与版本兼容台账.md`：上游版本兼容面、踩坑记录、升级清单。
   升级/踩新坑后回填；功能规划看 `docs/ROADMAP.md`。
 
@@ -28,6 +32,8 @@
 - 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
   涉及 GUI 逻辑再跑 Rust 测试（改脚本时记得脚本是内嵌的，要重建 GUI 才算交付）。
 - 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试会 `load_script`）。
+- 生成物（`setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh`）勿手改：改 `tools/script-src/` 源片段后先跑
+  `bash tools/gen-setup.sh`，再跑 `bash scripts/__tests__/run.sh gen-parity`，最后重建 GUI 才算交付。
 - 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。
 
 ## GUI 远端执行语义（踩过两次的坑）

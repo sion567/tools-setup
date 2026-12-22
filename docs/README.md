@@ -1,7 +1,7 @@
 # Linux 装机助手（setup-gui）
 
 Rust + egui 桌面应用：通过 SSH 远程执行 `scripts/` 目录的装机脚本（setup-deb.sh / setup-rhel.sh /
-setup-ip.sh / setup-time.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / docker_bakcup_scripts），点点点完成新机器初始化。
+setup-ip.sh / setup-time.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / 镜像备份与私服脚本），点点点完成新机器初始化。
 不修改任何原始脚本；脚本随 exe 内嵌分发，上传前仅在内存中做代理常量注入。
 
 > 后续规划、已知边界与设计决策记录见 [ROADMAP.md](ROADMAP.md)。

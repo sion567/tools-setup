@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# AUTO-GENERATED, DO NOT EDIT. Edit tools/script-src/ and run:
+#   bash tools/gen-setup.sh
 # ============================================================
 # kvm-setup.sh —— Linux 宿主机的 KVM 装机与虚拟机管理工具
 #
@@ -79,6 +81,7 @@ VERSION="1.18"
 if [ "${DEBUG:-0}" = "1" ]; then
     set -x
 fi
+
 
 # ---------- 默认参数 ----------
 # GUI 上传脚本的远端目录（与 setup-gui/src/scripts.rs 的 APP_DIR 保持一致）
@@ -363,8 +366,6 @@ wget_quiet_progress() { # $1=URL $2=输出文件
     echo "[ok] download complete: $(basename "$out")"
 }
 
-VM_DIR="/var/lib/libvirt/images"
-
 # 按 os-variant 找已下载过的云镜像缓存：联网解析目录失败时直接用它，
 # 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本/同架构，避免旧版顶包。
 cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
@@ -399,6 +400,208 @@ cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
     done
     return 0
 }
+
+# ---------- oslist：列出本机可用的 os-variant（create 的 -o 值） ----------
+# 来源是宿主机的 osinfo-db；列不出来的系统照样能装，用最接近的代号即可。
+# 人读列表之外，末尾追加一个 ---OSIDS--- 块（每行一个短 ID）给 GUI 读:
+# 创建虚拟机的 os-variant 下拉候选来自这里，GUI 不必再去猜三种工具的输出格式
+OSLIST_FILTER='ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd'
+
+# 把筛选后的清单行变成给机器读的短 ID 块。三种工具输出都认:
+# * osinfo-query 表格 "  ubuntu24.04 | Ubuntu 24.04 LTS | 24.04" → 取 | 前第一列
+# * virt-install 2.x "ubuntu20.04 : Ubuntu 20.04"               → 取 : 前
+# * virt-install 4.x "ubuntu24.04, ubuntunoble"（id + 别名，没有 osinfo-tools
+#   时的输出）→ 按逗号拆开逐个输出；别名也是合法的 create -o 值
+emit_osids() { # $1=筛选后的清单行（可空）
+    echo "$OSIDS_BEGIN"
+    printf '%s\n' "$1" | awk 'NF {
+        line = $0
+        sub(/[|:].*/, "", line)
+        n = split(line, tok, ",")
+        for (i = 1; i <= n; i++) {
+            t = tok[i]
+            gsub(/^[ \t]+|[ \t]+$/, "", t)
+            if (t != "") print t
+        }
+    }'
+    echo "$SECTIONS_END"
+}
+
+do_oslist() {
+    need_cmd virt-install
+    echo "== OS variants (-o) known to this host, common families =="
+    echo "   (full power: any OS can be installed; the id only tunes virtual hardware)"
+    echo ""
+
+    local rows="" matched rich=0
+    if command -v osinfo-query >/dev/null 2>&1; then
+        # osinfo-tools 提供: 带名称和版本号的详细信息
+        rich=1
+        rows=$(osinfo-query os --fields short-id,name,version 2>/dev/null || true)
+    else
+        # 只装了 virt-install 时的兜底: --osinfo list(4.x) / --os-variant list(2.x)
+        rows=$(virt-install --osinfo list 2>/dev/null || true)
+        [ -n "$rows" ] || rows=$(virt-install --os-variant list 2>/dev/null || true)
+    fi
+    # 常用系统筛选: 人读列表与末尾的短 ID 块用同一份正则、同一批行，两边不会各列各的
+    matched=$(printf '%s\n' "$rows" | grep -iE "$OSLIST_FILTER" || true)
+    if [ "$rich" = 1 ]; then
+        if [ -n "$matched" ]; then
+            printf '%s\n' "$matched"
+        else
+            echo "   (none matched; update osinfo-db with your package manager, or run: kvm-setup.sh osdb-update)"
+        fi
+        echo ""
+        echo "Full list: osinfo-query os"
+    else
+        if [ -z "$rows" ]; then
+            echo "   (virt-install could not list variants; install osinfo-tools with your package manager)"
+        elif [ -n "$matched" ]; then
+            printf '%s\n' "$matched"
+        else
+            echo "   (none matched in: $rows)"
+        fi
+        echo ""
+        echo "Richer list: install osinfo-tools with your package manager, then: osinfo-query os"
+    fi
+
+    echo ""
+    echo "Example: sudo bash $0 create -n vm1 --cloud -o ubuntu24.04 -p 'YourPass123'"
+    emit_osids "$matched"
+}
+
+# ---------- osdb-update：更新宿主机的 osinfo-db（oslist 的数据源） ----------
+# 背景: osinfo-db 是发行版打包的数据快照，Ubuntu/RHEL 稳定版仓库常年停在旧版本
+# （缺新 Fedora 条目，oslist 下拉就没有）。上游发布站 2026 年从 pagure 迁到
+# GitLab（osinfo-db-latest.xz 旧短链已 404，别写回）。
+# 策略按"不经外网优先"排序:
+#   1) 发行版包升级（走国内镜像源；Fedora 宿主机通常一步到位）
+#   2) 升级后已含目标 fedora 条目 → 完成，全程不碰 GitLab
+#   3) 本地 release 包：--from FILE，或 GUI 文件传输放到 <家目录>/APP_DIR 下
+#   4) 最后才从上游 GitLab 下载（--no-upstream 可禁用，纯离线）
+# OSDB_MIN_FEDORA 跟随脚本 VERSION 维护：db v20260812 收录到 fedora44。
+OSDB_MIN_FEDORA=44
+OSDB_RELEASE="v20260812"
+
+# osinfo-db 里最新的 fedoraNN 条目号（无 fedora 条目或 osinfo-query 缺失时输出空）
+osdb_fedora_max() {
+    local ids
+    if command -v osinfo-query >/dev/null 2>&1; then
+        ids=$(osinfo-query os --fields short-id 2>/dev/null || true)
+    else
+        # 与 oslist 同口径：只装 virt-install 时也能判断 osinfo-db 新旧，
+        # 避免把"查不到"误当成"数据库太旧"而白走一趟上游下载。
+        ids=$(virt-install --osinfo list 2>/dev/null || true)
+        if [ -z "$ids" ]; then
+            ids=$(virt-install --os-variant list 2>/dev/null || true)
+        fi
+    fi
+    printf '%s\n' "$ids" \
+        | grep -oE 'fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
+}
+
+do_osdb_update() {
+    need_root "$@"
+    local from="" no_upstream=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --from)       [ -n "${2:-}" ] || die "osdb-update: --from needs a file path"; from=$2; shift 2 ;;
+            --no-upstream) no_upstream=1; shift ;;
+            *) die "osdb-update: unknown argument $1 (usage: osdb-update [--from FILE] [--no-upstream])" ;;
+        esac
+    done
+
+    # 导入工具缺失时先补装（走发行版源，不经 GitLab；oslist 依赖的 osinfo-query 顺带确认）
+    if ! command -v osinfo-db-import >/dev/null 2>&1; then
+        echo "[info] osinfo-db-import not found, installing from distro repo..."
+        if command -v dnf >/dev/null 2>&1; then
+            dnf install -y osinfo-db-tools || die "dnf install osinfo-db-tools failed"
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y osinfo-db-tools || die "yum install osinfo-db-tools failed"
+        elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq || true
+            apt-get install -y osinfo-db-tools || die "apt-get install osinfo-db-tools failed"
+            command -v osinfo-db-import >/dev/null 2>&1 \
+                || die "osinfo-db-import still missing after installing osinfo-db-tools"
+        else
+            die "no dnf/yum/apt-get; install osinfo-db-tools manually first"
+        fi
+    fi
+    if command -v osinfo-query >/dev/null 2>&1; then
+        :
+    else
+        echo "[info] osinfo-query missing - using virt-install list for freshness check (full list: install osinfo-tools)"
+    fi
+
+    local cur target=$OSDB_MIN_FEDORA
+    cur=$(osdb_fedora_max)
+    echo "[info] current newest fedora entry: ${cur:-none} (target >= $target)"
+
+    # 第 1 跳：发行版包升级（可能不够新，失败不致命）
+    echo "[info] [1/3] upgrading osinfo-db from distro repo..."
+    if command -v dnf >/dev/null 2>&1; then
+        dnf upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] dnf upgrade osinfo-db: skipped (not in repo or already newest)"
+    elif command -v yum >/dev/null 2>&1; then
+        yum upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] yum upgrade osinfo-db: skipped (not in repo or already newest)"
+    elif command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq || true
+        apt-get install --only-upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] apt osinfo-db: skipped (already newest in repo)"
+    else
+        echo "[warn] no dnf/yum/apt-get, skip distro repo step"
+    fi
+    cur=$(osdb_fedora_max)
+    echo "[info] after distro upgrade: ${cur:-none}"
+    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+        echo "[ok] osinfo-db is fresh enough - no upstream fetch needed"
+        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+        return 0
+    fi
+
+    # 第 2 跳：本地 release 包（--from 指定，或 GUI 文件传输放到脚本上传目录）
+    if [ -z "$from" ]; then
+        local uh
+        # || true：getent 缺失/查不到时 pipefail 会让整条管道非零，set -e 会静默退出
+        uh=$(getent passwd "${SUDO_USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)
+        uh=${uh:-$HOME}
+        from=$(ls -1 "$uh/$APP_DIR"/osinfo-db-*.tar.xz 2>/dev/null | sort -V | tail -1 || true)
+        [ -n "$from" ] && echo "[info] found local osinfo-db package: $from"
+    fi
+    if [ -n "$from" ]; then
+        echo "[info] [2/3] importing local package: $from"
+        osinfo-db-import --system "$from" || die "import failed: $from (corrupt download? re-transfer it)"
+        cur=$(osdb_fedora_max)
+        echo "[info] after local import: ${cur:-none}"
+        if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+            echo "[ok] osinfo-db updated from local package"
+            echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+            return 0
+        fi
+    fi
+
+    # 第 3 跳：上游 GitLab（国内网络可能不稳；--no-upstream 纯离线时跳过）
+    if [ "$no_upstream" = "1" ]; then
+        die "osinfo-db still below target ($cur < $target) and upstream fetch disabled (--no-upstream). Provide a package: osdb-update --from <file>"
+    fi
+    local ver="${OSDB_RELEASE#v}"
+    local url="https://gitlab.com/api/v4/projects/libosinfo%2Fosinfo-db/packages/generic/release-assets/${OSDB_RELEASE}/osinfo-db-${ver}%2Etar%2Exz"
+    echo "[info] [3/3] fetching upstream db from GitLab ($OSDB_RELEASE)..."
+    local tmp="/tmp/osinfo-db-${ver}.tar.xz.$$"
+    curl -sL --max-time 300 -o "$tmp" "$url" && [ -s "$tmp" ] \
+        || { rm -f "$tmp"; die "download failed: $url (network? use --from with a manually transferred file, or --no-upstream to stop here)"; }
+    echo "[info] importing $tmp"
+    osinfo-db-import --system "$tmp" || { rm -f "$tmp"; die "import failed (downloaded file invalid?)"; }
+    rm -f "$tmp"
+    cur=$(osdb_fedora_max)
+    echo "[info] after upstream import: ${cur:-none}"
+    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
+        echo "[ok] osinfo-db updated from upstream ($OSDB_RELEASE)"
+        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
+    else
+        die "osinfo-db still below target ($cur < $target); newest upstream may not contain it yet - edit OSDB_RELEASE in this script"
+    fi
+}
+
+VM_DIR="/var/lib/libvirt/images"
 
 TS=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/var/backups/kvm-config/$TS"
@@ -1257,206 +1460,6 @@ do_img_url() {
         echo "[ok] reachable (size unknown)"
     fi
     echo "[STATUS] ok"
-}
-
-# ---------- oslist：列出本机可用的 os-variant（create 的 -o 值） ----------
-# 来源是宿主机的 osinfo-db；列不出来的系统照样能装，用最接近的代号即可。
-# 人读列表之外，末尾追加一个 ---OSIDS--- 块（每行一个短 ID）给 GUI 读:
-# 创建虚拟机的 os-variant 下拉候选来自这里，GUI 不必再去猜三种工具的输出格式
-OSLIST_FILTER='ubuntu|debian|rocky|almalinux|centos|fedora|opensuse|suse|win|freebsd'
-
-# 把筛选后的清单行变成给机器读的短 ID 块。三种工具输出都认:
-# * osinfo-query 表格 "  ubuntu24.04 | Ubuntu 24.04 LTS | 24.04" → 取 | 前第一列
-# * virt-install 2.x "ubuntu20.04 : Ubuntu 20.04"               → 取 : 前
-# * virt-install 4.x "ubuntu24.04, ubuntunoble"（id + 别名，没有 osinfo-tools
-#   时的输出）→ 按逗号拆开逐个输出；别名也是合法的 create -o 值
-emit_osids() { # $1=筛选后的清单行（可空）
-    echo "$OSIDS_BEGIN"
-    printf '%s\n' "$1" | awk 'NF {
-        line = $0
-        sub(/[|:].*/, "", line)
-        n = split(line, tok, ",")
-        for (i = 1; i <= n; i++) {
-            t = tok[i]
-            gsub(/^[ \t]+|[ \t]+$/, "", t)
-            if (t != "") print t
-        }
-    }'
-    echo "$SECTIONS_END"
-}
-
-do_oslist() {
-    need_cmd virt-install
-    echo "== OS variants (-o) known to this host, common families =="
-    echo "   (full power: any OS can be installed; the id only tunes virtual hardware)"
-    echo ""
-
-    local rows="" matched rich=0
-    if command -v osinfo-query >/dev/null 2>&1; then
-        # osinfo-tools 提供: 带名称和版本号的详细信息
-        rich=1
-        rows=$(osinfo-query os --fields short-id,name,version 2>/dev/null || true)
-    else
-        # 只装了 virt-install 时的兜底: --osinfo list(4.x) / --os-variant list(2.x)
-        rows=$(virt-install --osinfo list 2>/dev/null || true)
-        [ -n "$rows" ] || rows=$(virt-install --os-variant list 2>/dev/null || true)
-    fi
-    # 常用系统筛选: 人读列表与末尾的短 ID 块用同一份正则、同一批行，两边不会各列各的
-    matched=$(printf '%s\n' "$rows" | grep -iE "$OSLIST_FILTER" || true)
-    if [ "$rich" = 1 ]; then
-        if [ -n "$matched" ]; then
-            printf '%s\n' "$matched"
-        else
-            echo "   (none matched; update osinfo-db with your package manager, or run: kvm-setup.sh osdb-update)"
-        fi
-        echo ""
-        echo "Full list: osinfo-query os"
-    else
-        if [ -z "$rows" ]; then
-            echo "   (virt-install could not list variants; install osinfo-tools with your package manager)"
-        elif [ -n "$matched" ]; then
-            printf '%s\n' "$matched"
-        else
-            echo "   (none matched in: $rows)"
-        fi
-        echo ""
-        echo "Richer list: install osinfo-tools with your package manager, then: osinfo-query os"
-    fi
-
-    echo ""
-    echo "Example: sudo bash $0 create -n vm1 --cloud -o ubuntu24.04 -p 'YourPass123'"
-    emit_osids "$matched"
-}
-
-# ---------- osdb-update：更新宿主机的 osinfo-db（oslist 的数据源） ----------
-# 背景: osinfo-db 是发行版打包的数据快照，Ubuntu/RHEL 稳定版仓库常年停在旧版本
-# （缺新 Fedora 条目，oslist 下拉就没有）。上游发布站 2026 年从 pagure 迁到
-# GitLab（osinfo-db-latest.xz 旧短链已 404，别写回）。
-# 策略按"不经外网优先"排序:
-#   1) 发行版包升级（走国内镜像源；Fedora 宿主机通常一步到位）
-#   2) 升级后已含目标 fedora 条目 → 完成，全程不碰 GitLab
-#   3) 本地 release 包：--from FILE，或 GUI 文件传输放到 <家目录>/APP_DIR 下
-#   4) 最后才从上游 GitLab 下载（--no-upstream 可禁用，纯离线）
-# OSDB_MIN_FEDORA 跟随脚本 VERSION 维护：db v20260812 收录到 fedora44。
-OSDB_MIN_FEDORA=44
-OSDB_RELEASE="v20260812"
-
-# osinfo-db 里最新的 fedoraNN 条目号（无 fedora 条目或 osinfo-query 缺失时输出空）
-osdb_fedora_max() {
-    local ids
-    if command -v osinfo-query >/dev/null 2>&1; then
-        ids=$(osinfo-query os --fields short-id 2>/dev/null || true)
-    else
-        # 与 oslist 同口径：只装 virt-install 时也能判断 osinfo-db 新旧，
-        # 避免把"查不到"误当成"数据库太旧"而白走一趟上游下载。
-        ids=$(virt-install --osinfo list 2>/dev/null || true)
-        if [ -z "$ids" ]; then
-            ids=$(virt-install --os-variant list 2>/dev/null || true)
-        fi
-    fi
-    printf '%s\n' "$ids" \
-        | grep -oE 'fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
-}
-
-do_osdb_update() {
-    need_root "$@"
-    local from="" no_upstream=0
-    while [ $# -gt 0 ]; do
-        case $1 in
-            --from)       [ -n "${2:-}" ] || die "osdb-update: --from needs a file path"; from=$2; shift 2 ;;
-            --no-upstream) no_upstream=1; shift ;;
-            *) die "osdb-update: unknown argument $1 (usage: osdb-update [--from FILE] [--no-upstream])" ;;
-        esac
-    done
-
-    # 导入工具缺失时先补装（走发行版源，不经 GitLab；oslist 依赖的 osinfo-query 顺带确认）
-    if ! command -v osinfo-db-import >/dev/null 2>&1; then
-        echo "[info] osinfo-db-import not found, installing from distro repo..."
-        if command -v dnf >/dev/null 2>&1; then
-            dnf install -y osinfo-db-tools || die "dnf install osinfo-db-tools failed"
-        elif command -v yum >/dev/null 2>&1; then
-            yum install -y osinfo-db-tools || die "yum install osinfo-db-tools failed"
-        elif command -v apt-get >/dev/null 2>&1; then
-            apt-get update -qq || true
-            apt-get install -y osinfo-db-tools || die "apt-get install osinfo-db-tools failed"
-            command -v osinfo-db-import >/dev/null 2>&1 \
-                || die "osinfo-db-import still missing after installing osinfo-db-tools"
-        else
-            die "no dnf/yum/apt-get; install osinfo-db-tools manually first"
-        fi
-    fi
-    if command -v osinfo-query >/dev/null 2>&1; then
-        :
-    else
-        echo "[info] osinfo-query missing - using virt-install list for freshness check (full list: install osinfo-tools)"
-    fi
-
-    local cur target=$OSDB_MIN_FEDORA
-    cur=$(osdb_fedora_max)
-    echo "[info] current newest fedora entry: ${cur:-none} (target >= $target)"
-
-    # 第 1 跳：发行版包升级（可能不够新，失败不致命）
-    echo "[info] [1/3] upgrading osinfo-db from distro repo..."
-    if command -v dnf >/dev/null 2>&1; then
-        dnf upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] dnf upgrade osinfo-db: skipped (not in repo or already newest)"
-    elif command -v yum >/dev/null 2>&1; then
-        yum upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] yum upgrade osinfo-db: skipped (not in repo or already newest)"
-    elif command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq || true
-        apt-get install --only-upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] apt osinfo-db: skipped (already newest in repo)"
-    else
-        echo "[warn] no dnf/yum/apt-get, skip distro repo step"
-    fi
-    cur=$(osdb_fedora_max)
-    echo "[info] after distro upgrade: ${cur:-none}"
-    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
-        echo "[ok] osinfo-db is fresh enough - no upstream fetch needed"
-        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
-        return 0
-    fi
-
-    # 第 2 跳：本地 release 包（--from 指定，或 GUI 文件传输放到脚本上传目录）
-    if [ -z "$from" ]; then
-        local uh
-        # || true：getent 缺失/查不到时 pipefail 会让整条管道非零，set -e 会静默退出
-        uh=$(getent passwd "${SUDO_USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)
-        uh=${uh:-$HOME}
-        from=$(ls -1 "$uh/$APP_DIR"/osinfo-db-*.tar.xz 2>/dev/null | sort -V | tail -1 || true)
-        [ -n "$from" ] && echo "[info] found local osinfo-db package: $from"
-    fi
-    if [ -n "$from" ]; then
-        echo "[info] [2/3] importing local package: $from"
-        osinfo-db-import --system "$from" || die "import failed: $from (corrupt download? re-transfer it)"
-        cur=$(osdb_fedora_max)
-        echo "[info] after local import: ${cur:-none}"
-        if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
-            echo "[ok] osinfo-db updated from local package"
-            echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
-            return 0
-        fi
-    fi
-
-    # 第 3 跳：上游 GitLab（国内网络可能不稳；--no-upstream 纯离线时跳过）
-    if [ "$no_upstream" = "1" ]; then
-        die "osinfo-db still below target ($cur < $target) and upstream fetch disabled (--no-upstream). Provide a package: osdb-update --from <file>"
-    fi
-    local ver="${OSDB_RELEASE#v}"
-    local url="https://gitlab.com/api/v4/projects/libosinfo%2Fosinfo-db/packages/generic/release-assets/${OSDB_RELEASE}/osinfo-db-${ver}%2Etar%2Exz"
-    echo "[info] [3/3] fetching upstream db from GitLab ($OSDB_RELEASE)..."
-    local tmp="/tmp/osinfo-db-${ver}.tar.xz.$$"
-    curl -sL --max-time 300 -o "$tmp" "$url" && [ -s "$tmp" ] \
-        || { rm -f "$tmp"; die "download failed: $url (network? use --from with a manually transferred file, or --no-upstream to stop here)"; }
-    echo "[info] importing $tmp"
-    osinfo-db-import --system "$tmp" || { rm -f "$tmp"; die "import failed (downloaded file invalid?)"; }
-    rm -f "$tmp"
-    cur=$(osdb_fedora_max)
-    echo "[info] after upstream import: ${cur:-none}"
-    if [ "${cur:-0}" -ge "$target" ] 2>/dev/null; then
-        echo "[ok] osinfo-db updated from upstream ($OSDB_RELEASE)"
-        echo "     re-run 'kvm-setup.sh oslist' (GUI: 列出可用 os-variant) to refresh"
-    else
-        die "osinfo-db still below target ($cur < $target); newest upstream may not contain it yet - edit OSDB_RELEASE in this script"
-    fi
 }
 
 # ---------- install：安装 KVM 工具链 ----------
@@ -2508,8 +2511,6 @@ main() {
     esac
 }
 
-# 直接执行才跑 main；被 source（scripts/__tests__/ 的脚本测试）时只加载函数。
-# 注意脚本顶部的 set -Eeuo pipefail 与 ERR trap 在 source 时同样生效，测试侧自行接手。
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     main "$@"
 fi
