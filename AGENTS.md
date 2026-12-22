@@ -32,9 +32,30 @@
 - 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
   涉及 GUI 逻辑再跑 Rust 测试（改脚本时记得脚本是内嵌的，要重建 GUI 才算交付）。
 - 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试会 `load_script`）。
-- 生成物（`setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh`）勿手改：改 `tools/script-src/` 源片段后先跑
-  `bash tools/gen-setup.sh`，再跑 `bash scripts/__tests__/run.sh gen-parity`，最后重建 GUI 才算交付。
+- 改脚本前先按下面「修改脚本的标准流程」判断改 `tools/script-src/` 还是直接改 `scripts/`。
 - 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。
+
+## 修改脚本的标准流程
+
+| 要改的东西 | 改哪里 | 之后必跑 |
+|---|---|---|
+| `setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh`（**生成物，勿手改**） | `tools/script-src/` 对应片段或 `template-*.tpl` | `gen-setup.sh` → `gen-parity` → 对应套件 → 重建 GUI |
+| 其余 12 个独立 `.sh` | 直接改 `scripts/xxx.sh` | `bash -n` → 对应套件 → 重建 GUI |
+| 生成器 / 测试 / `scripts/README.md` | 直接改对应文件 | `gen-parity`（或对应套件） |
+
+生成物流程展开（`gen-setup.sh [deb rhel kvm] [--out DIR]`，不带目标时生成全部已启用目标）：
+
+```bash
+grep -rn '函数名' tools/script-src/   # 定位片段：deb/rhel 公共在 common.sh、家族在 deb.sh/rhel.sh；kvm 按职责分 5 段
+bash tools/gen-setup.sh               # 重新生成产物；手改产物会被 gen-parity 逐字节比对当场判红
+bash scripts/__tests__/run.sh gen-parity
+bash scripts/__tests__/run.sh <关键字>
+cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，不重建 GUI 远端拿不到新脚本
+```
+
+- 新增顶层变量要同步更新 `scripts/__tests__/gen-parity.bash` 的固定名单与静态检查；改 `VERSION` 要同步 `setup-gui/src/scripts.rs:374` 的版本断言。
+- `tools/gen-setup.sh` 自身的改动同样要跑 `gen-parity`（套件内含只操作临时副本的破坏性负向用例）。
+- 离线直接拷 `scripts/` 目录不需要 `tools/`，但另一侧都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行）。
 
 ## GUI 远端执行语义（踩过两次的坑）
 
