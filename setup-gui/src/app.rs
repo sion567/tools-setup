@@ -272,6 +272,8 @@ impl MachineEdit {
 pub(crate) enum ConfirmAction {
     /// 运维台任意命令（带确认的写操作）；tag 用于完成后的分发（默认 "ops-act"）
     RunRawCmd { machine_id: String, title: String, command: String, tag: String },
+    /// 整机重启：分发时重新检查在途作业，避免非模态确认框期间启动的作业被打断
+    Reboot { machine_id: String },
     DeleteMachine(String),
     /// 清理 netplan 残留后继续执行 pending_step
     CleanThenRun,
@@ -1667,10 +1669,11 @@ impl App {
             );
         }
         self.mark_dirty();
-        // KVM 生命周期操作成功后待刷新清单（等该机器作业清零再触发）；
-        // 宿主机活性探测不算生命周期操作（避免每轮探测都触发清单刷新）
-        if step_tag.starts_with("kvm-")
-            && step_tag != "kvm-host-probe"
+        // KVM 生命周期操作成功后待刷新清单（等该机器作业清零再触发）。
+        // 只读查询（oslist/check/list/img-url 等）不改 VM 状态，不能连带刷清单：
+        // 「刷新候选」重跑 oslist 时若跟着拉 inventory，空机器会误报「清单为空」，
+        // 把人误导到 libvirtd 上（实际只是没有 VM / 本就没跑过 inventory）。
+        if kvm_step_needs_inv_refresh(&step_tag)
             && matches!(status, crate::history::S_OK | crate::history::S_CHANGED)
         {
             self.kvm_refresh_after = true;
@@ -2349,6 +2352,56 @@ mod tests {
         t.push("X");
         assert_eq!(t.data, "X");
     }
+
+    #[test]
+    fn kvm_read_only_steps_do_not_refresh_inventory() {
+        // 只读查询不改 VM 状态，跑完不该连带刷清单（「刷新候选」重跑 oslist 尤其明显）
+        for s in [
+            "kvm-oslist",
+            "kvm-check",
+            "kvm-list",
+            "kvm-img-url",
+            "kvm-snapshot-list",
+            "kvm-osdb-update",
+            "kvm-host-probe",
+        ] {
+            assert!(!kvm_step_needs_inv_refresh(s), "{s} 不应触发清单刷新");
+        }
+        // 真正改 VM 状态的步骤仍要刷新
+        for s in [
+            "kvm-create",
+            "kvm-start",
+            "kvm-stop",
+            "kvm-destroy",
+            "kvm-clone",
+            "kvm-install",
+            "kvm-uninstall",
+            "kvm-bridge",
+            "kvm-natrange",
+            "kvm-snapshot",
+            "kvm-snapshot-restore",
+            "kvm-snapshot-delete",
+        ] {
+            assert!(kvm_step_needs_inv_refresh(s), "{s} 应触发清单刷新");
+        }
+        assert!(!kvm_step_needs_inv_refresh("mirror"));
+    }
+}
+
+/// KVM 步骤跑完后是否需要自动刷新虚拟机清单。
+/// 只读查询不改 VM 状态，排除掉：否则 KVM 页「刷新候选」重跑 oslist 会连带拉
+/// inventory，在空机器上报「清单为空（virsh 无输出）」，看着像 libvirtd 挂了。
+pub(crate) fn kvm_step_needs_inv_refresh(step_tag: &str) -> bool {
+    const READ_ONLY: &[&str] = &[
+        "kvm-host-probe", // 宿主机活性探测：每轮都刷会把空机器刷出告警
+        "kvm-check",      // 硬件就绪检查
+        "kvm-oslist",     // 列出 os-variant（「刷新候选」走的就是它）
+        "kvm-osdb-update", // 更新 osinfo-db
+        "kvm-list",       // 人读 VM 列表
+        "kvm-img-url",    // 预览镜像 URL
+        "kvm-snapshot-list", // 列出快照
+    ];
+    step_tag.starts_with("kvm-") && !READ_ONLY.contains(&step_tag)
 }
 
 /// 解析备份脚本汇总行里的 "失败: N"（兼容 "失败:12" 与 "失败: 12" 两种排版）

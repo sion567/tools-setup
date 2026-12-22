@@ -310,7 +310,7 @@ fn machine_row(
             .on_hover_text("远程重启整机（后台延迟执行，机器会短暂离线）")
             .clicked()
         {
-            if running > 0 {
+            if !reboot_allowed(running) {
                 app.toast("该机器有作业在跑，等结束再重启");
             } else {
                 app.confirm = Some(crate::app::ConfirmDialog {
@@ -321,11 +321,8 @@ fn machine_row(
                         m.name
                     ),
                     yes_label: "重启".into(),
-                    action: crate::app::ConfirmAction::RunRawCmd {
+                    action: crate::app::ConfirmAction::Reboot {
                         machine_id: m.id.clone(),
-                        title: format!("重启 {}", m.name),
-                        command: reboot_command(),
-                        tag: "ops-reboot".into(),
                     },
                 });
             }
@@ -605,7 +602,16 @@ fn vm_child_row(
 /// 整机重启命令：后台延迟 2 秒执行 reboot，命令本身秒回、SSH 正常结束。
 /// 经 run_ops_cmd 的 `bash -c` 整体提权（reboot 需要 root），stdout 只留回显。
 pub(crate) fn reboot_command() -> String {
-    "nohup sh -c 'sleep 2; reboot' >/dev/null 2>&1 & echo \"[ok] reboot scheduled\"".into()
+    // </dev/null 让后台子进程不继承 SSH stdin 读端，SSH 服务器等 stdin EOF 时也能立即返回
+    // </dev/null 让后台子进程不继承 SSH stdin 读端，SSH 服务器等 stdin EOF 时也能立即返回
+    "nohup sh -c 'sleep 2; reboot' </dev/null >/dev/null 2>&1 & echo \"[ok] reboot scheduled\""
+        .into()
+}
+
+/// 重启守卫：只有空闲（无在途作业）机器才允许重启。
+/// 确认框非模态，开框到点确认之间可能有 patrol/采样作业启动，分发时须重查。
+pub(crate) fn reboot_allowed(running: usize) -> bool {
+    running == 0
 }
 
 #[cfg(test)]
@@ -676,7 +682,17 @@ mod tests {
         assert!(c.contains("nohup"), "必须 nohup 脱离 SSH 会话: {c}");
         assert!(c.contains("sleep 2"), "必须延迟让命令先回显: {c}");
         assert!(c.contains("reboot"), "必须真的重启: {c}");
+        assert!(c.contains("</dev/null"), "后台子进程须脱离 SSH stdin: {c}");
         assert!(c.contains(">/dev/null 2>&1 &"), "必须后台化且不吞掉回显: {c}");
         assert!(c.contains("echo"), "必须有回显供日志/看门狗: {c}");
+    }
+
+    #[test]
+    fn reboot_allowed_only_when_idle() {
+        // 确认框非模态，开框后到点确认之间可能有作业启动（patrol/采样）；
+        // 分发时必须重新检查，有在途作业就拒绝，避免重启打断根操作。
+        assert!(reboot_allowed(0), "空闲才允许重启");
+        assert!(!reboot_allowed(1), "1 个在途作业就拒绝");
+        assert!(!reboot_allowed(3), "多个在途作业更应拒绝");
     }
 }

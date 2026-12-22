@@ -1173,6 +1173,22 @@ fn run_confirm(app: &mut App, action: ConfirmAction) {
         ConfirmAction::RunRawCmd { machine_id, title, command, tag } => {
             crate::ui::ops::run_ops_cmd(app, &machine_id, &title, &command, &tag, 300);
         }
+        ConfirmAction::Reboot { machine_id } => {
+            // 确认框非模态：开框后可能需要重查有无作业启动（patrol/采样），
+            // 分发时再看一眼，避免重启打断刚启动的根操作。
+            let running = app.running.get(&machine_id).copied().unwrap_or(0);
+            if !crate::ui::machines::reboot_allowed(running) {
+                app.toast("该机器有作业在跑，等结束再重启");
+                return;
+            }
+            let title = app
+                .state
+                .machine(&machine_id)
+                .map(|m| format!("重启 {}", m.name))
+                .unwrap_or_else(|| "重启机器".into());
+            let command = crate::ui::machines::reboot_command();
+            crate::ui::ops::run_ops_cmd(app, &machine_id, &title, &command, "ops-reboot", 300);
+        }
     }
 }
 
