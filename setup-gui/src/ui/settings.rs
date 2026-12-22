@@ -126,6 +126,22 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.separator();
 
+        ui.heading("镜像加速器（注入 setup-registry-client.sh 头部常量）");
+        ui.label(
+            egui::RichText::new(
+                "「设置公共加速器」步骤用它配 docker/containerd 的 docker.io mirror。\
+                 逗号或空格分隔可配多个，按列出顺序回退；GUI 在上传脚本前注入。哪个项目组用哪个，点对应步骤即可。",
+            )
+            .weak(),
+        );
+        egui::Grid::new("accel_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+            ui.label("加速器地址");
+            field(ui, &mut dirty, &mut s.accelerator)
+                .on_hover_text("如 https://docker.1ms.run 或多个：https://a.example https://b.example");
+            ui.end_row();
+        });
+        ui.separator();
+
         ui.heading("执行参数");
         egui::Grid::new("exec_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
             ui.label("总超时（秒）");

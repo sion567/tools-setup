@@ -889,6 +889,58 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             description: "Docker CE + containerd.io + buildx/compose 插件；代理链路自动复用".into(),
             native: false,
         },
+        // ---- 私服 / 公共加速器（接入哪个点哪个；两者都不点 = 不做镜像源配置）----
+        StepDef {
+            id: "registry-private".into(),
+            group: GROUP_DOCKER.into(),
+            title: "设置私服接入（docker+containerd）".into(),
+            order: 41,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
+            template: "bash {script} {addr} {restart}".into(),
+            params: vec![
+                ParamDef::text("addr", "私服地址", "", None, true)
+                    .with_help("host:port，如 192.168.40.9:5000；多个空格分隔"),
+                ParamDef::checkbox("restart", "写完自动重启 docker 和 containerd", true, "--restart"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "公司内网全量走私服的机器用：daemon.json insecure-registries + \
+                containerd certs.d 一起配（kubelet 拉 docker.io 也走私服链）。\
+                私服里的镜像要先 push 进去（镜像备份页 / push-images）".into(),
+            native: false,
+        },
+        StepDef {
+            id: "registry-accelerator".into(),
+            group: GROUP_DOCKER.into(),
+            title: "设置公共加速器（docker 拉镜像走公网）".into(),
+            order: 42,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
+            template: "bash {script} --mirror --restart".into(),
+            params: vec![ParamDef::checkbox(
+                "restart",
+                "写完自动重启 docker 和 containerd",
+                true,
+                "--restart",
+            )],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只跑 docker 的项目组用：daemon.json registry-mirrors + containerd \
+                docker.io mirror 指到公共加速器（地址在「设置 → 镜像加速器」维护，可多个按序回退），\
+                不碰 daemon.json 的 insecure-registries".into(),
+            native: false,
+        },
         // ---- K8s ----
         StepDef {
             id: "k8s".into(),

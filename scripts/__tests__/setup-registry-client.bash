@@ -288,4 +288,57 @@ t_containerd_absent_skips() {
     assert_contains "未检测到 containerd" "$OUT" "跳过提示"
 }
 
+# ---- 公共加速器模式（--mirror 无值取 ACCELERATOR_DEFAULT 常量；多 mirror 合并写入）----
+
+t_accelerator_default_multi() {
+    stub id <<'IDEOF'
+#!/bin/bash
+printf '0'
+IDEOF
+    stub systemctl <<'SYSEOF'
+#!/bin/bash
+exit 0
+SYSEOF
+    CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
+    # 常量支持逗号/空格分隔多个加速器，按序回退；只给 --mirror 不给私服地址也合法
+    ACCELERATOR_DEFAULT="https://a.example,https://b.example"
+    DAEMON_JSON="$TMP_DIR/d5.json"
+    run_fn main --mirror --restart
+    assert_eq 0 "$RC" "accelerator-only 退出码"
+    local j; j="$(cat "$DAEMON_JSON")"
+    assert_contains '"https://a.example"' "$j" "加速器 1 写入 registry-mirrors"
+    assert_contains '"https://b.example"' "$j" "加速器 2 写入 registry-mirrors"
+    assert_contains "docker.io 镜像自动走加速器" "$OUT" "accelerator-only 拉取提示"
+    # docker.io hosts.toml 一次合并写入全部 mirror（此前逐个写互相覆盖）
+    local f="$CONTAINERD_CERTS_DIR/docker.io/hosts.toml"
+    assert_contains '[host."https://a.example"]' "$(cat "$f")" "hosts.toml 加速器 1"
+    assert_contains '[host."https://b.example"]' "$(cat "$f")" "hosts.toml 加速器 2"
+    # 不碰 insecure-registries（accelerator-only 机器不需要）
+    if grep -q '"insecure-registries"' "$DAEMON_JSON"; then
+        assert_eq "有 insecure" "无 insecure" "accelerator-only 不应写 insecure-registries"
+    else
+        assert_eq "无 insecure" "无 insecure" "accelerator-only 不写 insecure-registries"
+    fi
+}
+
+t_accelerator_multi_flag_merge() {
+    CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
+    ACCELERATOR_DEFAULT=""
+    DAEMON_JSON="$TMP_DIR/d6.json"
+    run_fn main --mirror http://m1:5001 --mirror http://m2:5001
+    assert_eq 0 "$RC" "多 --mirror 退出码"
+    local f="$CONTAINERD_CERTS_DIR/docker.io/hosts.toml"
+    assert_contains '[host."http://m1:5001"]' "$(cat "$f")" "mirror 1"
+    assert_contains '[host."http://m2:5001"]' "$(cat "$f")" "mirror 2"
+    assert_eq 1 "$(grep -c 'server = ' "$f")" "server 上游只出现一次"
+}
+
+t_accelerator_unconfigured_dies() {
+    ACCELERATOR_DEFAULT=""
+    DAEMON_JSON="$TMP_DIR/d7.json"
+    run_fn main --mirror
+    assert_eq 1 "$RC" "加速器未配置退出码"
+    assert_contains "未配置公共加速器" "$OUT" "未配置报错"
+}
+
 finish

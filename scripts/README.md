@@ -217,9 +217,10 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 ```bash
 sudo bash setup-registry-client.sh 192.168.40.9:5000                        # 只接托管私服
 sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 --restart
+sudo bash setup-registry-client.sh --mirror --restart                       # 只配公共加速器（不给私服地址）
 ```
 
-自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）。`insecure-registries`/`registry-mirrors` 要重启 docker 才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
+自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）；**containerd（K8s 节点）同步写 `/etc/containerd/certs.d/` 的 hosts.toml**——daemon.json 对 kubelet 无效，K8s 节点必须靠它。`--mirror` 不带值时用脚本常量 `ACCELERATOR_DEFAULT`（公共加速器，可逗号/空格分隔多个按序回退；GUI「设置 → 镜像加速器」在上传脚本时注入该常量）。`insecure-registries`/`registry-mirrors`/hosts.toml 要重启 docker（和 containerd）才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
 
 #### 7.5.3 推镜像进私服（三种方式）
 

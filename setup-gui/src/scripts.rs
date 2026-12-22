@@ -237,17 +237,26 @@ pub fn render_proxy_script(proxy: &ProxyConfig) -> String {
     set_const(&c, "NO_PROXY_LIST", &proxy.no_proxy)
 }
 
-/// 需要上传的脚本清单 -> (脚本文件名, 内容)；绝对路径在拿到家目录后由 jobs 层计算
+/// 按全局设置生成可上传的 setup-registry-client.sh 副本：
+/// 「设置 → 镜像加速器」注入 ACCELERATOR_DEFAULT 常量（设置公共加速器步骤用它）
+pub fn render_registry_client_script(accelerator: &str) -> String {
+    set_const(BK_SETUP_REGISTRY_CLIENT, "ACCELERATOR_DEFAULT", accelerator)
+}
+
+/// 需要上传的脚本清单 -> (脚本文件名, 内容)；绝对路径在拿到家目录后由 jobs 层计算。
+/// proxy / accelerator 等设置值在此时注入对应脚本头部常量
 pub fn prepare_uploads(
     names: &[ScriptName],
-    proxy: &ProxyConfig,
+    settings: &crate::settings::Settings,
 ) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     for n in names {
-        let content = if *n == ScriptName::SetupProxy {
-            render_proxy_script(proxy)
-        } else {
-            n.content().to_string()
+        let content = match *n {
+            ScriptName::SetupProxy => render_proxy_script(&settings.proxy),
+            ScriptName::BkSetupRegistryClient => {
+                render_registry_client_script(&settings.accelerator)
+            }
+            _ => n.content().to_string(),
         };
         out.push((n.file_name().to_string(), content.into_bytes()));
     }

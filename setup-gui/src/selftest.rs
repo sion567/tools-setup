@@ -134,7 +134,7 @@ async fn selftest(host: &str, port: u16, user: &str, pass: &str) -> Result<()> {
     println!("[7/7] 生产同款流程：~/.config/linux-setup-gui 上传与执行 …");
     let uploads = crate::scripts::prepare_uploads(
         &[crate::scripts::ScriptName::SetupDeb, crate::scripts::ScriptName::SetupProxy],
-        &crate::settings::Settings::default().proxy,
+        &crate::settings::Settings::default(),
     );
     let home = crate::scripts::resolve_home_cached(&mut backend, "selftest").await;
     println!("      解析家目录: {home}");

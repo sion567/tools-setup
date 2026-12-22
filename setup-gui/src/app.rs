@@ -938,7 +938,7 @@ impl App {
                 _ => {
                     uploads = crate::scripts::prepare_uploads(
                         &step.embedded_scripts(),
-                        &self.state.settings.proxy,
+                        &self.state.settings,
                     );
                 }
             }
@@ -1904,7 +1904,7 @@ impl App {
         };
         let uploads = crate::scripts::prepare_uploads(
             &[crate::scripts::ScriptName::SetupIp],
-            &self.state.settings.proxy,
+            &self.state.settings,
         );
         self.spawn_raw(m, title.to_string(), tag, req, uploads)
     }

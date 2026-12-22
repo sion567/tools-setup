@@ -57,6 +57,10 @@ pub struct Settings {
     pub exec_timeout_secs: u64,
     pub no_output_watchdog_secs: u64,
     pub max_parallel: usize,
+    /// 公共镜像加速器（逗号/空格分隔可多个，按序回退）。
+    /// 上传 setup-registry-client.sh 时注入其 ACCELERATOR_DEFAULT 常量，
+    /// 「设置公共加速器」步骤用它配 docker/containerd 的 docker.io mirror
+    pub accelerator: String,
     /// 自定义脚本目录（默认 exe 同目录下 scripts/）
     pub custom_scripts_dir: Option<String>,
 }
@@ -72,6 +76,7 @@ impl Default for Settings {
             exec_timeout_secs: 3600,
             no_output_watchdog_secs: 180,
             max_parallel: 8,
+            accelerator: "https://docker.1ms.run".into(),
             custom_scripts_dir: None,
         }
     }

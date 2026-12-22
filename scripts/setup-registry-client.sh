@@ -5,7 +5,14 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # Docker 客户端接入私服配置工具 —— 在各组机器上运行
-# 版本: v1.1.0
+# 版本: v1.3.0
+# 修复说明(v1.3.0):
+#   - 支持"只配公共加速器"模式：--mirror 不带值时使用脚本常量
+#     ACCELERATOR_DEFAULT（GUI 在上传前把「设置 → 镜像加速器」注入这里，
+#     逗号/空格分隔可配多个，按序回退）——适合只跑 docker、不需要私服的机器
+#   - docker.io 的 hosts.toml 改为一次性合并写入全部 mirror（此前逐个写会
+#     互相覆盖，只留最后一个）；--mirror 多次指定同样合并
+#   - 只给 --mirror 不给私服地址也合法了（accelerator-only 机器）
 # 修复说明(v1.1.0):
 #   - 新增 probe 子命令：探测本机可用的私服地址（NAT 虚拟机场景默认网关
 #     即宿主机，逐个候选试 /v2/），通过后看 _catalog 有货没货、5001 缓存
@@ -25,8 +32,10 @@ fi
 #   probe: 不需要 root；候选 = 默认网关（NAT 场景即宿主机）+ 直连地址
 #          （桥接场景填 91 的内网 IP），逐个测 http://地址:端口/v2/
 #   选项:
-#     --mirror <地址>   额外把地址写入 registry-mirrors（缓存实例用，
-#                       只对 docker.io 生效，gcr.io 等不缓存）
+#     --mirror [地址]   把地址写入 docker 的 registry-mirrors 和 containerd 的
+#                       docker.io mirror（缓存实例/公共加速器用，只对 docker.io
+#                       生效，gcr.io 等不缓存）。不带值时用 ACCELERATOR_DEFAULT
+#                       常量（可逗号/空格分隔多个，按序回退）
 #     --restart         写完配置自动重启 docker 和 containerd（会打断运行中的
 #                       容器，默认不重启，只提示手动执行）
 #
@@ -40,7 +49,11 @@ fi
 #   - --restart 同时重启 containerd；remove 同时清理本脚本生成的 hosts.toml
 # ============================================================
 set -uo pipefail
-VERSION="v1.2.0"
+VERSION="v1.3.0"
+
+# 公共加速器默认值：GUI 在上传前把「设置 → 镜像加速器」注入此常量；
+# 命令行也可以用环境变量覆盖。逗号/空格分隔多个，按序回退
+ACCELERATOR_DEFAULT="${ACCELERATOR_DEFAULT:-}"
 
 DAEMON_JSON="/etc/docker/daemon.json"
 # containerd 侧（测试可经环境变量改到临时目录）
@@ -99,6 +112,32 @@ server = "$server"
   capabilities = ["pull", "resolve"]
 EOF
   ok "containerd 已配置: $dir/hosts.toml"
+}
+
+# docker.io 的 mirror 可能多个（缓存实例 + 公共加速器…）：
+# 一次性合并写入（此前逐个写会互相覆盖只留最后一个）；按列出顺序回退
+write_dockerio_mirrors() {
+  local mirrors_csv="$1"
+  [ -n "$mirrors_csv" ] || return 0
+  local dir="$CERTS_DIR/docker.io"
+  mkdir -p "$dir"
+  if [ -f "$dir/hosts.toml" ] && ! grep -qF "$HOSTS_MARKER" "$dir/hosts.toml"; then
+    warn "$dir/hosts.toml 已存在且不是本脚本生成的，跳过不覆盖"
+    return
+  fi
+  [ -f "$dir/hosts.toml" ] && cp -a "$dir/hosts.toml" "$dir/hosts.toml.bak.$TS"
+  local m
+  {
+    echo "$HOSTS_MARKER"
+    echo 'server = "https://registry-1.docker.io"'
+    for m in $(echo "$mirrors_csv" | tr ',' ' '); do
+      [ -n "$m" ] || continue
+      echo ""
+      echo "[host.\"$(normalize_mirror "$m")\"]"
+      echo '  capabilities = ["pull", "resolve"]'
+    done
+  } > "$dir/hosts.toml"
+  ok "containerd 已配置: $dir/hosts.toml（mirror 按序回退）"
 }
 
 # insecure-registries 条目只能写 host[:port]，用户粘成带 scheme 的先剥掉
@@ -355,10 +394,7 @@ apply_config() {
     for a in $(echo "$insecure_csv" | tr ',' ' '); do
       [ -n "$a" ] && write_cri_hosts "$a" "http://$a" "http://$a"
     done
-    local m
-    for m in $(echo "$mirrors_csv" | tr ',' ' '); do
-      [ -n "$m" ] && write_cri_hosts "docker.io" "https://registry-1.docker.io" "$m"
-    done
+    write_dockerio_mirrors "$mirrors_csv"
   else
     echo "未检测到 containerd（非 K8s 节点），跳过 certs.d 配置"
   fi
@@ -465,14 +501,25 @@ main() {
     case "$a" in
       --restart) do_restart=1 ;;
       --mirror)
-        [ $# -gt 0 ] || die "--mirror 后面要跟地址"
+        # 值可省略：省略时用 ACCELERATOR_DEFAULT 常量（可逗号/空格分隔多个）
+        local mv="" one
+        if [ $# -gt 0 ] && case "$1" in --*|show|remove|probe) false ;; *) true ;; esac; then
+          mv="$1"; shift
+        fi
+        if [ -z "$mv" ]; then
+          mv="${ACCELERATOR_DEFAULT:-}"
+          [ -n "$mv" ] || die "--mirror 未带值且未配置公共加速器（设置页维护 ACCELERATOR_DEFAULT，或 --mirror <URL> 指定）"
+        fi
         # remove 模式下 --mirror 指定的是要从 registry-mirrors 里删的地址
         if [ "$want_remove" = "1" ]; then
-          remove_mirrors+=("$(normalize_mirror "$1")")
+          for one in $(printf '%s' "$mv" | tr ',;' '  '); do
+            [ -n "$one" ] && remove_mirrors+=("$(normalize_mirror "$one")")
+          done
         else
-          mirrors+=("$(normalize_mirror "$1")")
-        fi
-        shift ;;
+          for one in $(printf '%s' "$mv" | tr ',;' '  '); do
+            [ -n "$one" ] && mirrors+=("$(normalize_mirror "$one")")
+          done
+        fi ;;
       show) want_show=1 ;;
       remove) want_remove=1 ;;
       probe) want_probe=1 ;;
@@ -498,18 +545,25 @@ main() {
     exit 0
   fi
 
-  [ "${#addrs[@]}" -gt 0 ] || { usage; die "至少要给一个私服地址，如 192.168.40.9:5000"; }
-  check_addr "${addrs[@]}"
+  # 私服地址与 mirror 至少有其一（accelerator-only 机器只配 mirror）
+  if [ "${#addrs[@]}" -eq 0 ] && [ "${#mirrors[@]}" -eq 0 ]; then
+    usage; die "至少要给一个私服地址或 --mirror（accelerator-only 机器可只给 --mirror）"
+  fi
+  [ "${#addrs[@]}" -gt 0 ] && check_addr "${addrs[@]}"
 
   local insecure_csv mirrors_csv=""
-  insecure_csv="$(IFS=,; echo "${addrs[*]}")"
+  insecure_csv="$(IFS=,; echo "${addrs[*]:-}")"
   [ "${#mirrors[@]}" -gt 0 ] && mirrors_csv="$(IFS=,; echo "${mirrors[*]}")"
 
   apply_config "$insecure_csv" "$mirrors_csv" "$do_restart"
 
   echo ""
   echo "验证: sudo bash setup-registry-client.sh show"
-  echo "拉取: docker pull $(echo "${addrs[0]}")/redis:7-alpine   # 私服里的镜像"
+  if [ "${#addrs[@]}" -gt 0 ]; then
+    echo "拉取: docker pull ${addrs[0]}/redis:7-alpine   # 私服里的镜像"
+  else
+    echo "拉取: docker pull nginx:alpine   # docker.io 镜像自动走加速器"
+  fi
 }
 
 # 子命令处理函数单独起名，避免与 flag 变量/子命令字面量混淆

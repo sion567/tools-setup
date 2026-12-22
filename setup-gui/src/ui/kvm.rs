@@ -507,7 +507,7 @@ pub fn refresh_inventory(app: &mut App, machine_id: &str) {
     };
     let uploads = crate::scripts::prepare_uploads(
         &[crate::scripts::ScriptName::KvmSetup],
-        &app.state.settings.proxy,
+        &app.state.settings,
     );
     app.kvm.inventory_loading = true;
     app.spawn_raw(m, "刷新虚拟机清单".into(), "kvm-inventory".into(), req, uploads);
