@@ -894,29 +894,19 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                             let others: Vec<_> = machines
                                 .iter()
                                 .filter(|m| Some(&m.id) != e.id.as_ref())
-                                .map(|m| (m.id.clone(), m.name.clone(), m.host.clone()))
+                                .cloned()
                                 .collect();
-                            let sel_label = others
-                                .iter()
-                                .find(|(id, _, _)| *id == e.jump_via)
-                                .map(|(_, n, _)| n.clone())
-                                .unwrap_or_else(|| "选择…".into());
-                            egui::ComboBox::from_id_salt("jump_via_combo")
-                                .selected_text(sel_label)
-                                .show_ui(ui, |ui| {
-                                    for (id, name, host) in &others {
-                                        ui.selectable_value(
-                                            &mut e.jump_via,
-                                            id.clone(),
-                                            format!("{name} ({host})"),
-                                        );
-                                    }
-                                });
+                            crate::ui::machine_combo::machine_combo(
+                                ui,
+                                "jump_via_combo",
+                                &others,
+                                &mut e.jump_via,
+                            );
                         });
                         ui.label(
                             egui::RichText::new(
-                                "NAT 段 VM 等不可直达的机器经此机器跳转。支持跳板链：\
-                                vm2 的跳板选 241、x1 的跳板选 vm2，连接时自动逐跳串联\
+                                "NAT 段 VM 等不可直达的机器经此机器跳转。按层级缩进显示，选上级机器作跳板。\
+                                支持跳板链：vm2 的跳板选 241、x1 的跳板选 vm2，连接时自动逐跳串联\
                                 （等价 ssh -J 241,vm2 目标机，各跳用各自账号）",
                             )
                             .weak()
