@@ -108,7 +108,7 @@ t_functions() {
 }
 
 t_top_level() {
-    local t prod vars v state trap_out ts_val backup_ok line var_ok
+    local t prod vars v state trap_out ts_val backup_ok var_ok
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         if [ "$t" = deb ]; then

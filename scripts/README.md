@@ -100,9 +100,9 @@ bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh 
 
 ## 七、镜像备份与内网私服详解
 
-镜像站被封锁、国内源关闭后拉不到镜像。本工具集两条路解决：①把**本机已有的全部镜像**全量导出备份、统一汇总管理（离线包流程）；②**部署内网私服**，一台机器拉一次、全内网共享（`setup-registry.sh` / `setup-registry-client.sh` / `push-images.sh`，见本章第五节，推荐）。两条路互补：备份流程兜底，私服日常用；汇总机上的备份包将来也可直接 load + push 进私服。
+镜像站被封锁、国内源关闭后拉不到镜像。本工具集两条路解决：①把**本机已有的全部镜像**全量导出备份、统一汇总管理（离线包流程）；②**部署内网私服**，一台机器拉一次、全内网共享（`setup-registry.sh` / `setup-registry-client.sh` / `push-images.sh`，见 7.5 节，推荐）。两条路互补：备份流程兜底，私服日常用；汇总机上的备份包将来也可直接 load + push 进私服。
 
-### 一、脚本分工、在哪台机器跑
+### 7.1 脚本分工、在哪台机器跑
 
 | 脚本 | 作用 | 在哪跑 |
 |------|------|--------|
@@ -121,7 +121,7 @@ bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh 
 
 ---
 
-### 二、源机：备份流程（每台机器 / 每组都这么跑一遍）
+### 7.2 源机：备份流程（每台机器 / 每组都这么跑一遍）
 
 ```bash
 # 1. 生成清单：本机全部带 tag 镜像，自动去重、排除 dangling
@@ -153,7 +153,7 @@ vim images.txt
 
 ---
 
-### 三、传包到汇总机
+### 7.3 传包到汇总机
 
 **方式 A（推荐）**：直接传 `<组名>-full-export-日期.tar`。
 
@@ -174,7 +174,7 @@ cat 测试组-part-* | zstd -d | tar -xf -               # 压缩过（源机装
 
 ---
 
-### 四、汇总机：导入流程
+### 7.4 汇总机：导入流程
 
 收到的 full-export 包解压到 `submissions/<组名>/` 下：
 
@@ -193,11 +193,11 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 
 ---
 
-### 五、内网私服：一次部署，全内网共享（推荐）
+### 7.5 内网私服：一次部署，全内网共享（推荐）
 
 **解决的痛点**：每组每台机器各自从公网拉同一批镜像，源又不稳。上了私服后变成"一台机器拉一次，其他机器内网秒拉"。
 
-#### 5.1 服务端部署（汇总机/服务器，三选一或并存）
+#### 7.5.1 服务端部署（汇总机/服务器，三选一或并存）
 
 ```bash
 ./setup-registry.sh host              # registry 托管实例（5000端口，可 push）—— 最轻量，推荐起步
@@ -212,7 +212,7 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 - 三个实例互不冲突可并存；`show` / `test` / `remove host|cache|harbor` 管理它们；端口、目录、上游等均可用环境变量覆盖（见脚本头注释）。
 - 部署完别忘防火墙放行端口（firewalld/ufw/云安全组）。
 
-#### 5.2 客户端接入（各组机器，各跑一次）
+#### 7.5.2 客户端接入（各组机器，各跑一次）
 
 ```bash
 sudo bash setup-registry-client.sh 192.168.40.9:5000                        # 只接托管私服
@@ -221,14 +221,14 @@ sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 
 
 自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）。`insecure-registries`/`registry-mirrors` 要重启 docker 才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
 
-#### 5.3 推镜像进私服（三种方式）
+#### 7.5.3 推镜像进私服（三种方式）
 
 ```bash
 # 方式 A：本机已有镜像直接推（不走备份包，最快）
 ./push-images.sh 192.168.40.9:5000                      # 按 images.txt 清单推
 ./push-images.sh 192.168.40.9:5000 redis:7-alpine       # 或指定镜像
 
-# 方式 B：各组备份包 load 后整批推（现有流程，原第五节用法）
+# 方式 B：各组备份包 load 后整批推（现有流程，即 7.2 备份 + 7.4 导入的组合）
 ./import.sh registry submissions 192.168.40.9:5000      # registry 私服
 ./import.sh harbor submissions registry.internal:80/base # Harbor（需先 docker login）
 
@@ -242,12 +242,12 @@ sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 
 
 **方式 C 补充说明**：
 
-- `--tls-verify=false` 是 skopeo 单次调用参数，内网 http 私服直连，**不需要**给 docker 配 insecure-registries、不写 daemon.json、不重启 docker（方式 A/B 想推到非 443 端口的私服都得先跑 5.2 客户端接入，方式 C 跳过这一步）。
+- `--tls-verify=false` 是 skopeo 单次调用参数，内网 http 私服直连，**不需要**给 docker 配 insecure-registries、不写 daemon.json、不重启 docker（方式 A/B 想推到非 443 端口的私服都得先跑 7.5.2 客户端接入，方式 C 跳过这一步）。
 - **命名空间**：registry:2/3 没有"命名空间"对象，仓库就是多段路径，首次 push 自动创建、无需预建；`--namespace <ns>`（或 `NAMESPACE` 环境变量）只是给仓库名加前缀（`私服地址/<ns>/镜像名`）。多台机器往私服收集时按组名/来源机分段，同名镜像不会互相覆盖 tag；其他机器拉取时同样带前缀：`docker pull 192.168.40.9:5000/group-a/redis:7`。真正的"项目 + 权限 + 配额"只有 Harbor 有。
 - **pull 子命令**（反向收集）在私服机上跑，源机只需有 docker + 能被 ssh 免密登录（先 `ssh-copy-id`，脚本用 BatchMode 不交互输密码）；`ssh 源机 docker save | docker load` 流式传输不落盘，默认目标 `127.0.0.1:5000`（`REGISTRY_ADDR` 可覆盖，回环地址免任何 daemon 配置）。
 - 补拉上游默认 docker.io，`SYNC_UPSTREAM=https://docker.1ms.run` 可指向镜像站；skopeo 未安装时脚本自动 `apt/dnf install skopeo`，离线机器请先手工装。
 
-#### 5.4 其他机器拉取
+#### 7.5.4 其他机器拉取
 
 ```bash
 docker pull 192.168.40.9:5000/redis:7-alpine
@@ -257,7 +257,7 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 
 ---
 
-### 六、常用命令速查
+### 7.6 常用命令速查
 
 ```bash
 ./gen-images.sh                    # 生成 images.txt（已存在会先备份成 .bak）
@@ -276,7 +276,7 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 ./export.sh --help / --version     # 各脚本同支持
 ```
 
-### 七、注意事项
+### 7.7 注意事项
 
 - **代理机器上的连通性检查一律 `--noproxy '*'`**：配置了 http_proxy 的机器（setup-proxy.sh），curl 访问 localhost/内网地址会被代理劫持成 502（实测：`curl http://localhost:5000/v2/_catalog` 返回 502 Bad Gateway）；`no_proxy` 的 CIDR 写法大多数 curl 不认，所以本工具集所有探内网地址的 curl 都显式带 `--noproxy '*'`。自己手工验证时也记得带，或临时 `unset http_proxy https_proxy`。
 - `images.txt` 每行一个 `镜像名:标签`，`#` 开头为注释；模板见 `images.txt.example`。
