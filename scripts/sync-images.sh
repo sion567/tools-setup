@@ -104,6 +104,24 @@ require_docker() {
   fi
 }
 
+# 从 /etc/environment 现读代理 URL（剥引号）；没有则返回 1。
+# skopeo copy 的 HTTP 请求走 skopeo 进程自己的环境（客户端出网，不吃任何 daemon
+# 配置），而 GUI 长连接的会话变量是连接建立那一刻的快照——「代理接入 apply」之后
+# 不会刷新（GUI 用 sudo -E 执行，旧值会原样带进脚本）。补拉公网镜像时从这里现读
+# 注入，不依赖会话新旧。ENV_PROXY_FILE 可覆盖路径（测试用）。
+env_file_proxy() {
+  local line f="${ENV_PROXY_FILE:-/etc/environment}"
+  [ -r "$f" ] || return 1
+  line=$(grep -m1 -E '^https_proxy=' "$f" || true)
+  [ -n "$line" ] || line=$(grep -m1 -E '^http_proxy=' "$f" || true)
+  [ -n "$line" ] || return 1
+  line="${line#*=}"
+  line="${line%\"}"; line="${line#\"}"
+  line="${line%\'}"; line="${line#\'}"
+  [ -n "$line" ] || return 1
+  printf '%s' "$line"
+}
+
 # 内网地址探测一律 --noproxy '*'（配置了代理的机器上 curl 访问内网会被劫持成 502）
 probe_registry() { # $1=地址
   if curl --noproxy '*' -s -o /dev/null --max-time 5 "http://${1}/v2/" 2>/dev/null; then
@@ -254,11 +272,23 @@ do_push() {
       fi
     elif [ "$PULL" = "1" ]; then
       echo "    本机没有该镜像，从 ${UPSTREAM} 仓到仓直拷补拉..." | tee -a "$LOG"
-      if skopeo copy --all --tls-verify=false "docker://${UPSTREAM}/${img}" "$dest" 2>>"$LOG"; then
+      local sp pull_ok=0
+      sp=$(env_file_proxy || true)
+      if [ -n "$sp" ]; then
+        echo "    (公网补拉走 /etc/environment 里的代理)" | tee -a "$LOG"
+        if env http_proxy="$sp" https_proxy="$sp" \
+          skopeo copy --all --tls-verify=false "docker://${UPSTREAM}/${img}" "$dest" 2>>"$LOG"; then
+          pull_ok=1
+        fi
+      elif skopeo copy --all --tls-verify=false "docker://${UPSTREAM}/${img}" "$dest" 2>>"$LOG"; then
+        pull_ok=1
+      fi
+      if [ "$pull_ok" = "1" ]; then
         ok "    补拉成功"
         ok_cnt=$((ok_cnt+1))
       else
-        err "    补拉失败，详见 $LOG"; fail_cnt=$((fail_cnt+1)); FAILED+=("$img")
+        err "    补拉失败，详见 $LOG（公网补拉需要代理：先跑代理接入 apply，或本机有直连出口）"
+        fail_cnt=$((fail_cnt+1)); FAILED+=("$img")
       fi
     else
       err "    本机没有该镜像，跳过（要补拉加 --pull-missing 或 PULL_MISSING=1）: $img"

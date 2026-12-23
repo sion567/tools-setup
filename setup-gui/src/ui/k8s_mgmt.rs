@@ -31,11 +31,12 @@ impl Default for K8sMgmtState {
     }
 }
 
-/// 控制面侧的步骤，按执行顺序：init → cni → join-cp（抓取 join 命令存入集群）
-const CP_INIT_STEPS: [&str; 3] = ["init", "cni", "join-cp"];
+/// 控制面侧的步骤，按执行顺序：init 前只读环境预检 → init → cni → join-cp（抓取 join 命令存入集群）
+const CP_INIT_STEPS: [&str; 4] = ["init-precheck", "init", "cni", "join-cp"];
 /// 与"这台机器在集群里做到哪一步"绑定的进度步骤：reset 成功或移出集群后全部作废，
 /// 否则成员表的「初始化/加入/升级节点」徽章还亮着旧 ✓，看起来像操作没生效
-const CLUSTER_PROGRESS_STEPS: [&str; 11] = [
+const CLUSTER_PROGRESS_STEPS: [&str; 12] = [
+    "init-precheck",
     "init",
     "cni",
     "join-cp",
@@ -69,7 +70,7 @@ pub(crate) fn k8s_batch_steps_for_role(role: Role) -> &'static [&'static str] {
 /// 不可连跑的原因（可连跑返回 None），用于置灰复选框的悬停提示
 pub(crate) fn k8s_batch_disabled_reason(step_id: &str, has_join_cmd: bool) -> Option<&'static str> {
     match step_id {
-        "init" | "cni" | "join-cp" | "k8s-node-prep" => None,
+        "init-precheck" | "init" | "cni" | "join-cp" | "k8s-node-prep" => None,
         builtin::NATIVE_JOIN_WORKER if has_join_cmd => None,
         builtin::NATIVE_JOIN_WORKER => {
             Some("所属集群还没有 join 命令：先在控制面执行「生成 worker join 命令」，再连跑节点准备+加入")
@@ -639,7 +640,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 k8s_group_header(
                     ui,
                     "初始化控制面",
-                    "① 初始化控制面（hostname 必须唯一，firewalld 激活要勾关闭）",
+                    "① 初始化控制面（先跑环境预检；hostname 必须唯一，firewalld 激活要勾关闭）",
                     sel,
                     &init_ids,
                 );
@@ -1179,11 +1180,17 @@ mod tests {
         };
 
         let mut cp = m("cp1", Role::ControlPlane, None, Some("c1"));
-        for sid in ["init", "cni", "join-cp", "kops-upgrade-control"] {
+        for sid in ["init-precheck", "init", "cni", "join-cp", "kops-upgrade-control"] {
             cp.enabled_steps.insert(sid.into());
         }
-        assert_eq!(k8s_selected_batch_steps(&cp, false), vec!["init", "cni", "join-cp"]);
-        assert_eq!(k8s_standard_batch_steps(Role::ControlPlane), vec!["init", "cni", "join-cp"]);
+        assert_eq!(
+            k8s_selected_batch_steps(&cp, false),
+            vec!["init-precheck", "init", "cni", "join-cp"]
+        );
+        assert_eq!(
+            k8s_standard_batch_steps(Role::ControlPlane),
+            vec!["init-precheck", "init", "cni", "join-cp"]
+        );
         assert!(k8s_batch_disabled_reason("kops-upgrade-control", true).is_some());
         assert!(k8s_batch_disabled_reason("reset", true).is_some());
 

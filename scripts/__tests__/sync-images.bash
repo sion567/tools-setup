@@ -243,6 +243,37 @@ t_push_missing_direct_copy_with_flag() {
     assert_contains "docker://docker.io/missing:1" "$(cat "$SKOPEO_LOG")" "env 开关等价"
 }
 
+t_pull_missing_uses_env_file_proxy() {
+    # skopeo 的 HTTP 请求走它自己的进程环境（客户端出网，不吃任何 daemon 配置）：
+    # 会话没有代理变量（GUI 旧会话快照，apply 之后不刷新）时，公网补拉必须从
+    # /etc/environment 现读注入
+    write_docker_stub "missing"
+    stub_curl 0
+    printf 'http_proxy="http://puser:secret@192.168.40.198:8888"\nhttps_proxy="http://puser:secret@192.168.40.198:8888"\n' \
+        > "$TMP_DIR/environment"
+    stub skopeo <<'EOF'
+#!/usr/bin/env bash
+echo "skopeo $* https_proxy=[${https_proxy:-none}]" >> "${TMP_DIR}/skopeo.log"
+exit 0
+EOF
+    reset_logs
+    ENV_PROXY_FILE="$TMP_DIR/environment" PULL_MISSING=1 \
+        run_fn main push 10.0.0.1:5000 'missing:1'
+    assert_eq 0 "$RC" "文件代理注入后补拉成功"
+    assert_contains "公网补拉走 /etc/environment 里的代理" "$OUT" "提示代理来源"
+    assert_contains "https_proxy=[http://puser:secret@192.168.40.198:8888]" "$(cat "$SKOPEO_LOG")" \
+        "skopeo 收到注入的代理（引号已剥）"
+
+    # 无代理文件：保持直连原路径，不注入
+    rm -f "$TMP_DIR/environment"
+    write_docker_stub "missing"
+    reset_logs
+    ENV_PROXY_FILE="$TMP_DIR/environment" PULL_MISSING=1 \
+        run_fn main push 10.0.0.1:5000 'missing:1'
+    assert_eq 0 "$RC" "无文件代理时按原路径补拉"
+    assert_contains "https_proxy=[none]" "$(cat "$SKOPEO_LOG")" "skopeo 未被注入代理"
+}
+
 t_skopeo_missing_triggers_install_and_hint() {
     # 模拟"只有 apt-get、没有 skopeo"的机器：假 command 表把 skopeo 判成不存在
     FAKE_CMDS="docker curl apt-get"

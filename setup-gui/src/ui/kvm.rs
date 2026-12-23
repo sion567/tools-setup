@@ -136,8 +136,12 @@ impl ConsoleSession {
 
 /// 从创建记录里取该 VM 当时用的账号密码（宿主机 machine_id + VM 名）。
 /// 已按 IP 登记过的 Machine 优先级更高，沿用用户后来手工改过的凭据。
-fn find_created_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(String, String)> {
-    app.state
+pub(crate) fn find_created_cred(
+    state: &crate::model::AppState,
+    host_machine_id: &str,
+    vm_name: &str,
+) -> Option<(String, String)> {
+    state
         .vm_created_creds
         .iter()
         .find(|c| c.host_machine_id == host_machine_id && c.vm_name == vm_name)
@@ -1235,7 +1239,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                                         m.login_password().unwrap_or("").to_string(),
                                                         m.is_root,
                                                     ),
-                                                    None => match find_created_cred(app, &mid, &vm.name) {
+                                                    None => match find_created_cred(&app.state, &mid, &vm.name) {
                                                         Some((u, p)) => (u.clone(), p, u.trim() == "root"),
                                                         None => ("ubuntu".into(), String::new(), false),
                                                     },

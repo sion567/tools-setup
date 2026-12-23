@@ -104,6 +104,10 @@ DEFAULT_OS_VARIANT="ubuntu24.04"
 IMG_BASE_TUNA="https://mirrors.tuna.tsinghua.edu.cn"
 IMG_BASE_NJU="https://mirrors.nju.edu.cn"
 IMG_BASE_ALIYUN="https://mirrors.aliyun.com"
+# 镜像下载的代理兜底来源：wget 认的是进程环境变量，而 GUI 长连接的会话变量是
+# 连接建立那一刻的快照——「代理接入 apply」之后不会刷新（sudo -E 会把旧值原样
+# 带进脚本）。会话里没有代理变量时从这里现读（KVM_ENV_PROXY_FILE 可覆盖，测试用）
+KVM_ENV_PROXY_FILE="${KVM_ENV_PROXY_FILE:-/etc/environment}"
 
 # Fedora 云镜像没有 -latest 稳定文件名（文件名带点版本号，如
 # Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2，每次 compose 都会变），
@@ -290,16 +294,45 @@ https://cloud.debian.org/images/cloud/$codename/latest/debian-$rel-generic-$at.q
     esac
 }
 
-# 会话里是否有可用的代理环境变量（/etc/environment 经 PAM/sudo 注入的也算）
+# 会话里是否有可用的代理环境变量；会话没有时看 /etc/environment（apply 写入的）——
+# GUI 长连接的会话变量是连接建立时的旧快照，apply 之后不会刷新
 has_proxy_env() {
-    [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]
+    [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ] && return 0
+    grep -qE '^(http_proxy|https_proxy|HTTP_PROXY|HTTPS_PROXY|all_proxy)=' \
+        "${KVM_ENV_PROXY_FILE:-/etc/environment}" 2>/dev/null
+}
+
+# 从 KVM_ENV_PROXY_FILE 读第一个代理 URL（剥引号）；没有则返回 1
+file_proxy_url() {
+    local f="${KVM_ENV_PROXY_FILE:-/etc/environment}" line
+    [ -r "$f" ] || return 1
+    line=$(grep -m1 -E '^https_proxy=' "$f" || true)
+    [ -n "$line" ] || line=$(grep -m1 -E '^http_proxy=' "$f" || true)
+    [ -n "$line" ] || return 1
+    line="${line#*=}"
+    line="${line%\"}"; line="${line#\"}"
+    line="${line%\'}"; line="${line#\'}"
+    [ -n "$line" ] || return 1
+    printf '%s' "$line"
+}
+
+# 代理路线的 wget：优先会话变量；会话没有（旧快照）就从 /etc/environment 现读注入
+proxy_route_wget() { # 其余参数原样传给 wget（URL 由调用者放在最后）
+    if [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+        command wget "$@"
+        return $?
+    fi
+    local p
+    p=$(file_proxy_url) || { command wget "$@"; return $?; }
+    http_proxy="$p" https_proxy="$p" command wget "$@"
 }
 
 # 探测云镜像 URL 实际可达的抓取路线，结果写到 URL_FETCH_ROUTE（direct|proxy|env）:
 # * mirrors.* 先直连（能直连时最快，也避开"代理对部分国内源返回 403"的坑）；
 #   直连不通且会话里有代理环境变量，再走代理试一次——纯代理内网没有直接出口，
 #   旧实现只试直连，国内源永远失败、每次都回退到慢的官方源（91-log）
-# * 其他 URL（官方源）按环境默认：有代理环境变量 wget 自己就会走代理
+# * 其他 URL（官方源）按环境默认：有代理环境变量 wget 自己就会走代理；
+#   会话没有代理变量（旧快照）但 /etc/environment 有时，现读注入再试一次
 # 返回 0=可达；1=不可达（两条路都不通）
 probe_url_route() { # $1=URL
     local url=$1
@@ -307,15 +340,19 @@ probe_url_route() { # $1=URL
         http://mirrors.*|https://mirrors.*) ;;
         *)
             URL_FETCH_ROUTE="env"
-            command wget --quiet --spider --tries=1 --timeout=8 "$url"
-            return $?
+            command wget --quiet --spider --tries=1 --timeout=8 "$url" && return 0
+            if proxy_route_wget --quiet --spider --tries=1 --timeout=10 "$url" 2>/dev/null; then
+                URL_FETCH_ROUTE="proxy"
+                return 0
+            fi
+            return 1
             ;;
     esac
     if command wget --no-proxy --quiet --spider --tries=1 --timeout=8 "$url" 2>/dev/null; then
         URL_FETCH_ROUTE="direct"
         return 0
     fi
-    if has_proxy_env && command wget --quiet --spider --tries=1 --timeout=10 "$url" 2>/dev/null; then
+    if has_proxy_env && proxy_route_wget --quiet --spider --tries=1 --timeout=10 "$url" 2>/dev/null; then
         URL_FETCH_ROUTE="proxy"
         return 0
     fi
@@ -325,19 +362,19 @@ probe_url_route() { # $1=URL
 
 # 按选定的抓取路线执行 wget（探测由 probe_url_route 负责）:
 # * URL_FETCH_ROUTE=direct -> 强制直连（--no-proxy）
-# * URL_FETCH_ROUTE=proxy  -> 按环境代理（不传 --no-proxy）
-# * 未指定 -> mirrors.* 默认直连、其余走环境默认（兼容旧调用）
+# * URL_FETCH_ROUTE=proxy  -> 代理路线（会话没有代理变量时从 /etc/environment 现读注入）
+# * 未指定 -> mirrors.* 默认直连、其余走代理路线（会话代理优先，旧快照时读文件）
 # $1=URL，其余参数原样传给 wget。
 wget_for_url() {
     local url=$1
     shift
     case "${URL_FETCH_ROUTE:-}" in
         direct) command wget --no-proxy "$@" "$url" ;;
-        proxy)  command wget "$@" "$url" ;;
+        proxy)  proxy_route_wget "$@" "$url" ;;
         *)
             case "$url" in
                 http://mirrors.*|https://mirrors.*) command wget --no-proxy "$@" "$url" ;;
-                *)                                   command wget "$@" "$url" ;;
+                *)                                   proxy_route_wget "$@" "$url" ;;
             esac ;;
     esac
 }

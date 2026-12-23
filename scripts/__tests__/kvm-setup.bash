@@ -702,6 +702,8 @@ fi
 exit 0
 EOF
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    # 路线判定本身不依赖 /etc/environment（文件代理兜底在 t_route_and_fetch_use_file_proxy 里测）
+    export KVM_ENV_PROXY_FILE="$TMP_DIR/no-env-file"
     local cn="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
 
     # 1) 有直连出口: 直连成功，不走代理
@@ -741,6 +743,48 @@ EOF
     assert_eq 1 "$(grep -c -- '--no-proxy' "$TMP_DIR/wget-calls.log")" "direct route forces --no-proxy"
 
     unset WGET_DIRECT_OK WGET_PROXY_OK http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    unset KVM_ENV_PROXY_FILE
+}
+
+# 会话没有代理变量（GUI 旧会话快照，apply 之后不刷新）但 /etc/environment 有时：
+# 路线探测与下载器都要现读文件注入代理——wget 认的是进程环境
+t_route_and_fetch_use_file_proxy() {
+    printf 'http_proxy="http://puser:secret@192.168.40.198:8888"\nhttps_proxy="http://puser:secret@192.168.40.198:8888"\n' \
+        > "$TMP_DIR/environment"
+    export KVM_ENV_PROXY_FILE="$TMP_DIR/environment"
+    export WGET_PROXY_OK=1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    stub wget <<'EOF'
+#!/usr/bin/env bash
+has_noproxy=0
+for a in "$@"; do [ "$a" = "--no-proxy" ] && has_noproxy=1; done
+printf 'noproxy=%s https_proxy=[%s]\n' "$has_noproxy" "${https_proxy:-none}" >> "$TMP_DIR/wget-calls.log"
+if [ "$has_noproxy" = 1 ]; then
+    [ -n "${WGET_DIRECT_OK:-}" ] || exit 1
+fi
+# 模拟"无直连出口"的机器：走代理路线的 wget 只有真拿到代理变量才算成功
+# （旧会话快照里没有代理变量 → 环境默认路由必失败，逼出文件代理兜底）
+[ -n "${https_proxy:-}" ] || exit 1
+EOF
+    local cn="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cloud-images/noble/current/noble-server-cloudimg-amd64.img"
+
+    # 探测：国内源直连失败 → 会话无代理变量 → 现读 /etc/environment 走代理
+    run_fn _route_test "$cn"
+    assert_eq "rc=0 route=proxy" "$OUT" "file-only proxy: proxy route detected"
+    assert_contains "https_proxy=[http://puser:secret@192.168.40.198:8888]" "$(cat "$TMP_DIR/wget-calls.log")" \
+        "wget 收到的代理来自文件（引号已剥）"
+
+    # 下载器按 proxy 路线执行时同样注入
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _use_route proxy "$cn"
+    assert_contains "https_proxy=[http://puser:secret@192.168.40.198:8888]" "$(cat "$TMP_DIR/wget-calls.log")" \
+        "wget_for_url proxy 路线同样注入文件代理"
+
+    # 官方源默认路线：会话无代理变量时也走文件代理兜底
+    : > "$TMP_DIR/wget-calls.log"
+    run_fn _route_test "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+    assert_eq "rc=0 route=proxy" "$OUT" "official URL: falls back to file proxy"
+    unset KVM_ENV_PROXY_FILE
 }
 
 # ---------- 桥接 ----------

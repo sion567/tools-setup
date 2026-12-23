@@ -149,6 +149,18 @@ t_net_guard_schedule_arms_and_cancel_stops() {
 # 没有 systemd（容器等）: 退到脱离会话的后台进程，照样能查询、能取消
 t_net_guard_schedule_falls_back_to_background_process() {
     export SYSTEMD_RUN_FAIL=1
+    # 兜底后台进程（setsid bash -c "sleep $secs; restore.sh"）必须真实存活到取消：
+    # 覆盖全局 no-op sleep 桩，按参数真睡（封顶 30s 防意外挂死）；net_guard_cancel
+    # 会 kill 它，不会等满。注意布防函数自己还有个 sleep 1（等后台就绪），
+    # 一律睡固定时长的桩会让它也白等
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+d="${1:-0}"
+case "$d" in *[!0-9]*) d=0 ;; esac
+[ "$d" -gt 30 ] && d=30
+# 必须用绝对路径：PATH 首位是桩目录，exec sleep 会解析回桩自己造成无限递归
+exec /usr/bin/sleep "$d"
+EOF
     run_fn with_body 'echo "echo restored"' net_guard_schedule 120
     assert_eq 0 "$RC" "exit code"
     assert_contains "previous network config is restored" "$OUT" "armed without systemd"
@@ -159,6 +171,11 @@ t_net_guard_schedule_falls_back_to_background_process() {
     run_fn net_guard_pending
     assert_eq 1 "$RC" "cancelled: the background process is gone"
     unset SYSTEMD_RUN_FAIL
+    # 恢复全局 no-op sleep 桩（本文件其余用例不需要真等待）
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
 }
 
 # 登记回滚时打一行标记给 GUI: 地址、网卡、秒数

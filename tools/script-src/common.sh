@@ -1,6 +1,10 @@
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
+# ctr 拉镜像走的是 ctr 进程自己的环境（客户端出网，不吃 daemon 的 drop-in）；
+# 从这里读代理注入 ctr 命令——不用会话里的环境变量（GUI 长连接是连接建立时的旧快照，
+# apply 之后不会刷新，见 setup-proxy.sh / AGENTS.md）
+ENV_PROXY_FILE="${ENV_PROXY_FILE:-/etc/environment}"
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
 # 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
 # 块默认注释，do_cni 里做了放开+改网段的兼容处理
@@ -48,62 +52,195 @@ containerd_version_ok() {
     (( major > 1 || (major == 1 && minor >= 7) ))
 }
 
-# containerd 2.x（config version 3）的默认配置在 io.containerd.cri.v1.images.registry
-# 里带 config_path；它与 do_runtime 追加的 registry.mirrors 互斥，会报
-#   invalid cri image config: `mirrors` cannot be set when `config_path` is provided
-# 使 images 插件 error，进而 io.containerd.grpc.v1.cri 也 error（runtime 插件却仍 ok），
-# 表现为 unknown service runtime.v1.RuntimeService。这里把该段 config_path 清空。
-fix_containerd_v3_mirror_conflict() {
-    local cfg="$1"
-    grep -q 'io.containerd.cri.v1.images' "$cfg" || return 0
-    awk '
-        /^[[:space:]]*\[.*io\.containerd\.cri\.v1\.images.*\.registry\][[:space:]]*$/ { in_reg = 1; print; next }
-        in_reg && /^[[:space:]]*\[/ { in_reg = 0 }
+# containerd 统一使用 certs.d/<registry>/hosts.toml 机制（config_path 机制）：
+#   * 所有 registry 段的 config_path 必须指向 certs_dir，不能为空（空了 hosts.toml 不生效）
+#   * containerd 2.x 里 config_path 非空与旧式 registry.mirrors 互斥（会报
+#     `mirrors` cannot be set when `config_path` is provided，导致 CRI 不可用），
+#     因此把遗留的 registry.mirrors 段整体移除（迁移由 migrate_containerd_mirrors 先做）
+enable_containerd_certs_d() {
+    local cfg="$1" certs_dir="$2"
+    # 先记下 CRI 插件大版本：下面的 awk 会删掉旧式 mirror 段，事后就认不出了
+    local plugin_key='io.containerd.grpc.v1.cri'
+    grep -q 'io.containerd.cri.v1.images' "$cfg" && plugin_key='io.containerd.cri.v1.images'
+    awk -v certs="$certs_dir" '
+        function is_registry_header(s) {
+            return s ~ /^[[:space:]]*\[.*\.registry\][[:space:]]*$/
+        }
+        function is_mirror_header(s) {
+            return s ~ /^[[:space:]]*\[.*\.registry\.mirrors\.[^]]*\][[:space:]]*$/
+        }
+        /^[[:space:]]*\[/ {
+            if (in_reg && !seen_cfg) {
+                print "  config_path = \"" certs "\""
+            }
+            seen_cfg = 0
+            if (is_mirror_header($0)) {
+                in_mirror = 1
+                in_reg = 0
+                next
+            }
+            in_mirror = 0
+            in_reg = is_registry_header($0)
+            print
+            next
+        }
+        in_mirror { next }
         in_reg && /^[[:space:]]*config_path[[:space:]]*=/ {
             match($0, /^[[:space:]]*/)
-            print substr($0, RSTART, RLENGTH) "config_path = \"\""
+            print substr($0, RSTART, RLENGTH) "config_path = \"" certs "\""
+            seen_cfg = 1
             next
         }
         { print }
+        END {
+            if (in_reg && !seen_cfg) {
+                print "  config_path = \"" certs "\""
+            }
+        }
     ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+    # 模板里若没有 registry 段，按大版本补一个（已有段已在上面原地补 config_path，避免重复表）
+    if ! grep -Eq '^[[:space:]]*\[.*\.registry\][[:space:]]*$' "$cfg"; then
+        cat >> "$cfg" <<EOF
+
+[plugins."$plugin_key".registry]
+  config_path = "$certs_dir"
+EOF
+    fi
+    echo "[ok] containerd config_path -> $certs_dir (certs.d mechanism)"
 }
 
-# Docker Hub（docker.io）在中国常被墙/代理拦截：flannel、冒烟测试的 nginx/busybox 都来自
-# docker.io。探测可直连的国内镜像站，把前两个可用地址写入 registry.mirrors."docker.io"。
-# 候选可用 DOCKER_HUB_MIRRORS（空格分隔）覆盖。
-configure_docker_hub_mirror() {
-    local cfg="$1" plugin_key="$2"
-    grep -q 'registry.mirrors."docker.io"' "$cfg" && return 0
-    local m code chosen=()
-    for m in ${DOCKER_HUB_MIRRORS:-https://docker.xuanyuan.me https://docker.1ms.run https://docker.m.daocloud.io https://hub.rat.dev}; do
-        code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-            --connect-timeout 3 --max-time 6 "${m%/}/v2/" 2>/dev/null || true)
-        case "$code" in
-            200|401)
-                chosen+=("$m")
-                echo "[ok] docker.io mirror reachable: $m (HTTP $code)"
-                ;;
-            *)
-                echo "[skip] docker.io mirror unreachable: $m (HTTP ${code:-none})"
-                ;;
-        esac
-        [ "${#chosen[@]}" -ge 2 ] && break
-    done
-    if [ "${#chosen[@]}" -gt 0 ]; then
-        {
+# 写 certs.d/<host>/hosts.toml（增量：已有文件一律不覆盖，保护用户/私服接入步骤的配置）
+# $1=certs_dir $2=host $3=server 上游 $4...=端点 URL（可多个，按序回退）
+# 可选环境变量 CERTS_SKIP_VERIFY_HOSTS：空格分隔的 host:port，命中端点时写 skip_verify = true
+write_certs_d_hosts() {
+    local certs_dir="$1" host="$2" server="$3"; shift 3
+    local dir="$certs_dir/$host"
+    local f="$dir/hosts.toml"
+    [ -f "$f" ] && { echo "[info] $f already exists, keeping it"; return 0; }
+    local ep seen=" " ep_host skip_hosts="${CERTS_SKIP_VERIFY_HOSTS:-}"
+    mkdir -p "$dir"
+    {
+        echo "# generated by setup-registry-client.sh"
+        echo "server = \"$server\""
+        for ep in "$@"; do
+            [ -n "$ep" ] || continue
+            ep="${ep%/}"
+            case "$seen" in *" $ep "*) continue ;; esac
+            seen="$seen$ep "
             echo ""
-            echo "[plugins.\"$plugin_key\".registry.mirrors.\"docker.io\"]"
-            printf '  endpoint = ['
-            local first=1
-            for m in "${chosen[@]}"; do
-                [ "$first" -eq 1 ] && first=0 || printf ', '
-                printf '"%s"' "${m%/}"
-            done
-            printf ']\n'
-        } >> "$cfg"
-        echo "[ok] docker.io mirror -> ${chosen[*]}"
-    else
-        echo "[warn] no docker.io mirror reachable (flannel/nginx/busybox may fail to pull)" >&2
+            echo "[host.\"$ep\"]"
+            echo '  capabilities = ["pull", "resolve"]'
+            ep_host="${ep#*://}"
+            ep_host="${ep_host%%/*}"
+            if [ -n "$skip_hosts" ]; then
+                case " $skip_hosts " in
+                    *" $ep_host "*) echo '  skip_verify = true' ;;
+                esac
+            fi
+        done
+    } > "$f"
+    echo "[ok] containerd hosts.toml -> $f"
+}
+
+# 把旧式 config.toml 的 registry.mirrors."<host>" 迁移到 certs.d/<host>/hosts.toml，
+# 再由 enable_containerd_certs_d 删除旧式段；已有 hosts.toml 不覆盖。
+# endpoint 数组支持单行或多行写法，host 支持单/双引号；旧 registry.configs.<host>.tls 的
+# insecure_skip_verify = true 会迁移为对应端点的 skip_verify = true。
+migrate_containerd_mirrors() {
+    local cfg="$1" certs_dir="$2"
+    grep -q 'registry\.mirrors\.' "$cfg" || return 0
+    local rows host endpoint
+    rows=$(awk -v sq="'" '
+        function flush_buf(   s) {
+            if (buf == "") return
+            gsub(sq, "\"", buf)
+            while (match(buf, /"[^"]*"/)) {
+                s = substr(buf, RSTART, RLENGTH)
+                gsub(/"/, "", s)
+                if (s != "") print cur_host "\t" s
+                buf = substr(buf, RSTART + RLENGTH)
+            }
+            buf = ""
+        }
+        /^[[:space:]]*\[/ {
+            if (in_ep) { flush_buf(); in_ep = 0 }
+            in_sec = 0
+            if ($0 ~ /^[[:space:]]*\[.*registry\.mirrors\.[^]]+\][[:space:]]*$/) {
+                h = $0
+                sub(/^.*registry\.mirrors\./, "", h)
+                sub(/\][[:space:]]*$/, "", h)
+                gsub(sq, "", h)
+                gsub(/"/, "", h)
+                cur_host = h
+                in_sec = 1
+            }
+            next
+        }
+        in_sec && !in_ep && $0 ~ /^[[:space:]]*endpoint[[:space:]]*=/ {
+            buf = $0
+            sub(/^[^=]*=[[:space:]]*/, "", buf)
+            if (index(buf, "[") > 0) {
+                sub(/^\[/, "", buf)
+                if (index(buf, "]") > 0) {
+                    sub(/\].*$/, "", buf)
+                } else {
+                    in_ep = 1
+                }
+            }
+            if (!in_ep) flush_buf()
+            next
+        }
+        in_ep {
+            b = $0
+            if (index(b, "]") > 0) {
+                sub(/\].*$/, "", b)
+                buf = buf " " b
+                in_ep = 0
+                flush_buf()
+            } else {
+                buf = buf " " b
+            }
+        }
+    ' "$cfg")
+    if [ -z "$rows" ]; then
+        echo "[warn] legacy registry.mirrors found in $cfg but no endpoint could be parsed; leaving it untouched" >&2
+        return 1
+    fi
+    local skip_hosts
+    skip_hosts=$(awk -v sq="'" '
+        /^[[:space:]]*\[/ {
+            in_tls = 0
+            if ($0 ~ /^[[:space:]]*\[.*registry\.configs\.[^]]+\.tls\][[:space:]]*$/) {
+                h = $0
+                sub(/^.*registry\.configs\./, "", h)
+                sub(/\.tls\][[:space:]]*$/, "", h)
+                gsub(sq, "", h)
+                gsub(/"/, "", h)
+                tls_host = h
+                in_tls = 1
+            }
+            next
+        }
+        in_tls && /^[[:space:]]*insecure_skip_verify[[:space:]]*=[[:space:]]*true/ { print tls_host }
+    ' "$cfg" | tr '\n' ' ')
+    local CERTS_SKIP_VERIFY_HOSTS="$skip_hosts"
+    echo "[info] migrating legacy registry.mirrors sections to $certs_dir"
+    local cur_host="" eps=() server
+    while IFS=$'\t' read -r host endpoint; do
+        [ -n "$host" ] || continue
+        if [ -n "$cur_host" ] && [ "$cur_host" != "$host" ]; then
+            server="https://$cur_host"
+            [ "$cur_host" = "docker.io" ] && server="https://registry-1.docker.io"
+            write_certs_d_hosts "$certs_dir" "$cur_host" "$server" "${eps[@]}"
+            eps=()
+        fi
+        cur_host="$host"
+        eps+=("$endpoint")
+    done <<< "$rows"
+    if [ -n "$cur_host" ]; then
+        server="https://$cur_host"
+        [ "$cur_host" = "docker.io" ] && server="https://registry-1.docker.io"
+        write_certs_d_hosts "$certs_dir" "$cur_host" "$server" "${eps[@]}"
     fi
 }
 
@@ -155,6 +292,55 @@ verify_containerd_cri() {
             | grep -iE 'failed to load plugin|cri|level=(error|fatal)' | tail -n 10 >&2 || true
     fi
     return 1
+}
+
+# 预拉 pause 并打上配置/kubeadm 会用到的名字（do_containerd_config 调用）。
+# $1=pause_ref（config.toml/kubeadm 侧的完整引用）$2=pause_src（实际拉取的上游引用）
+# 拉取由 ctr **客户端**出网（不吃 daemon 的 drop-in）——所以这里从 /etc/environment
+# 现读代理注入 ctr 命令（会话变量可能是 apply 之前建立的旧快照，不可靠）。
+# 拉取报错不能吞：预拉失败是 init 挂掉的常见根因，[warn] 里必须带出 ctr 的真实
+# 报错（曾经只打一行干 warn，且旧版丢失了 proxy export，用户无从排查）。
+prepull_pause_image() {
+    local pause_ref="$1" pause_src="$2"
+    command -v ctr >/dev/null 2>&1 || return 0
+    [ -n "$pause_src" ] || return 0
+    # ctr 是独立进程，拉取走它自己的环境：会话变量可能是旧快照（apply 之前建立的
+    # GUI 长连接不会刷新），所以直接从 /etc/environment 现读现注入本条命令。
+    # 旧版 do_runtime 有这一步（apt_proxy_url + export），0.1 重构时一度丢失，
+    # 导致无直连机器首次配置 containerd 时 pause 预拉必失败
+    local sys_proxy=""
+    if [ -r "$ENV_PROXY_FILE" ]; then
+        sys_proxy=$(grep -m1 -E '^https_proxy=' "$ENV_PROXY_FILE" || true)
+        [ -n "$sys_proxy" ] || sys_proxy=$(grep -m1 -E '^http_proxy=' "$ENV_PROXY_FILE" || true)
+        sys_proxy="${sys_proxy#*=}"
+        sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
+        sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
+    fi
+    local pull_err=""
+    if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
+        if [ -n "$sys_proxy" ]; then
+            echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
+            pull_err=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+                ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+        else
+            pull_err=$(ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+        fi
+    fi
+    if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
+        [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
+            ctr -n k8s.io images tag "$pause_src" "$PAUSE_IMAGE" >/dev/null 2>&1 || true
+        echo "[ok] pause pre-pulled and tagged: $pause_ref"
+        return 0
+    fi
+    echo "[warn] pause pre-pull failed (tag $pause_ref); kubelet may fail to start control-plane pods" >&2
+    if [ -n "$pull_err" ]; then
+        printf '%s\n' "$pull_err" | tail -n 3 | sed 's/^/    /' >&2
+    fi
+    echo "       the pull runs in the ctr client (not the containerd daemon); its proxy comes" >&2
+    echo "       from $ENV_PROXY_FILE - written by 'proxy apply'. Check that file and the proxy" >&2
+    echo "       service, then re-run containerd-config, or pull manually:" >&2
+    echo "         ctr -n k8s.io images pull $pause_src" >&2
+    return 0
 }
 
 # ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
@@ -244,6 +430,305 @@ dump_kube_init_diag() {
     grep -nE 'sandbox|pinned_images|config_path|registry\.mirrors' /etc/containerd/config.toml 2>/dev/null | head -n 20 >&2 || true
     echo "--- journalctl -u kubelet (tail) ---" >&2
     journalctl -u kubelet -n 30 --no-pager 2>/dev/null >&2 || true
+}
+
+# ---------- precheck: init 前的只读环境预检 ----------
+# 不改配置/不写文件/不装包；把镜像仓库、CRI、本地 pause、代理 drop-in 等
+# 环境问题在 kubeadm init 之前暴露出来，失败时明确“这是环境问题而非脚本问题”。
+# 返回 0 = 无阻塞项（可有 [warn]），1 = 有 [fail] 阻塞项。
+do_precheck() {
+    need_root "$@"
+    local fails=0 warns=0 proxy="" cfg="" dropin=""
+    local sandbox_ref="" imgs="" present=0 img rel name tag full url mcode
+    local hdrs code auth realm service tj mtok
+    local img_ok=0 img_fail=0 swap_out="" free_mb="" ntp="" se="" ipfwd=""
+    local repo_host repo_path pause_repo pause_tag k8s_etc cri_out
+
+    echo "== Environment precheck (setup script v$VERSION, READ-ONLY) =="
+    echo "Nothing is changed by this step. [fail] items are environment/network/registry problems, not a script bug."
+
+    precheck_load_proxy || true
+    proxy="${PRECHECK_PROXY:-}"
+    if [ -n "$proxy" ]; then
+        export http_proxy="$proxy" https_proxy="$proxy"
+        echo "[ok] download proxy from system config: $proxy"
+    else
+        echo "[info] no system download proxy configured (using ambient environment)"
+    fi
+
+    if command -v kubeadm >/dev/null 2>&1; then
+        echo "[ok] kubeadm present ($(kubeadm version -o short 2>/dev/null || true))"
+    else
+        echo "[fail] kubeadm not found (run the k8s install step first)"
+        fails=$((fails + 1))
+    fi
+    if command -v kubectl >/dev/null 2>&1; then
+        echo "[ok] kubectl present"
+    else
+        echo "[fail] kubectl not found (run the k8s install step first)"
+        fails=$((fails + 1))
+    fi
+
+    if ! command -v containerd >/dev/null 2>&1; then
+        echo "[fail] containerd not found (run the containerd-install step first)"
+        fails=$((fails + 1))
+    elif ! containerd_version_ok; then
+        echo "[fail] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7; run containerd-install step)"
+        fails=$((fails + 1))
+    else
+        echo "[ok] containerd $(containerd_version) (>= 1.7)"
+        if cri_out=$(verify_containerd_cri 2>&1); then
+            echo "[ok] containerd CRI runtime active"
+        else
+            echo "[fail] containerd CRI runtime not usable (run containerd-config step; check journalctl -u containerd)"
+            printf '%s\n' "$cri_out" | tail -n 6 | sed 's/^/    /'
+            fails=$((fails + 1))
+        fi
+    fi
+
+    if command -v swapon >/dev/null 2>&1; then
+        swap_out=$(LC_ALL=C swapon --show 2>/dev/null || true)
+        if [ -n "$swap_out" ]; then
+            echo "[warn] swap is ON - keep --disable-swap selected for init (or run node-prep --disable-swap)"
+            warns=$((warns + 1))
+        else
+            echo "[ok] swap is OFF"
+        fi
+    else
+        echo "[warn] swapon not available; cannot check swap state"
+        warns=$((warns + 1))
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        echo "[warn] firewalld is active - RHEL family needs --disable-firewall (or open required ports)"
+        warns=$((warns + 1))
+    else
+        echo "[ok] firewalld not active"
+    fi
+    if command -v getenforce >/dev/null 2>&1; then
+        se=$(getenforce 2>/dev/null || true)
+        if [ "$se" = "Enforcing" ]; then
+            echo "[warn] SELinux is Enforcing - RHEL family needs --selinux-permissive (or a suitable policy)"
+            warns=$((warns + 1))
+        else
+            echo "[ok] SELinux: ${se:-unknown}"
+        fi
+    fi
+
+    k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
+    if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
+        echo "[fail] previous cluster state found in $k8s_etc (run reset -y before re-init)"
+        fails=$((fails + 1))
+    else
+        echo "[ok] no existing control-plane state in $k8s_etc"
+    fi
+
+    if command -v sysctl >/dev/null 2>&1; then
+        ipfwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null || true)
+        if [ "$ipfwd" = "1" ]; then
+            echo "[ok] net.ipv4.ip_forward = 1"
+        else
+            echo "[warn] net.ipv4.ip_forward=${ipfwd:-unknown} (init applies kernel sysctl before kubeadm)"
+            warns=$((warns + 1))
+        fi
+    fi
+    if command -v timedatectl >/dev/null 2>&1; then
+        ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+        if [ "$ntp" = "yes" ]; then
+            echo "[ok] system clock synchronized (NTP)"
+        else
+            echo "[warn] system clock not reported synchronized (check chrony/timesyncd)"
+            warns=$((warns + 1))
+        fi
+    fi
+
+    cfg="${CONTAINERD_CONFIG:-/etc/containerd/config.toml}"
+    dropin="${CONTAINERD_PROXY_DROPIN:-/etc/systemd/system/containerd.service.d/proxy.conf}"
+    if [ -n "$proxy" ]; then
+        if [ -r "$dropin" ] && grep -q 'EnvironmentFile' "$dropin" 2>/dev/null; then
+            echo "[ok] containerd proxy drop-in present: $dropin"
+        else
+            echo "[warn] system proxy configured but containerd proxy drop-in missing ($dropin; run 'proxy containerd' action only if CRI needs outbound internet)"
+            warns=$((warns + 1))
+        fi
+    fi
+
+    if [ ! -r "$cfg" ]; then
+        echo "[fail] containerd config not readable: $cfg (run containerd-config step first)"
+        fails=$((fails + 1))
+    else
+        sandbox_ref=$(awk -v sq="'" '
+            function clean(s) {
+                sub(/^[[:space:]]*[^=]*=[[:space:]]*/, "", s)
+                gsub("\"", "", s)
+                gsub(sq, "", s)
+                sub(/[[:space:]]*(#.*)?$/, "", s)
+                return s
+            }
+            /^[[:space:]]*(sandbox_image|sandbox)[[:space:]]*=/ { print clean($0); exit }
+        ' "$cfg")
+        if [ -z "$sandbox_ref" ]; then
+            echo "[warn] sandbox image not found in $cfg (using $PAUSE_IMAGE)"
+            sandbox_ref="$PAUSE_IMAGE"
+            warns=$((warns + 1))
+        fi
+        echo "[info] containerd sandbox = $sandbox_ref"
+
+        if command -v ctr >/dev/null 2>&1; then
+            imgs=$(ctr -n k8s.io images ls -q 2>/dev/null || true)
+        fi
+        if [ -n "$imgs" ] && awk -v r="$sandbox_ref" '$0 == r { f = 1 } END { exit(f ? 0 : 1) }' <<< "$imgs"; then
+            present=1
+        fi
+        if [ "$present" -eq 0 ] && command -v crictl >/dev/null 2>&1; then
+            pause_repo="${sandbox_ref%:*}"
+            pause_tag="${sandbox_ref##*:}"
+            if crictl images 2>/dev/null | awk -v r="$pause_repo" -v t="$pause_tag" '$1 == r && $2 == t { f = 1 } END { exit(f ? 0 : 1) }'; then
+                present=1
+            fi
+        fi
+        if [ "$present" -eq 1 ]; then
+            echo "[ok] pause image present locally: $sandbox_ref"
+        else
+            echo "[fail] pause image not present locally: $sandbox_ref (run containerd-config step to pre-pull/tag it; kubelet cannot create sandboxes)"
+            fails=$((fails + 1))
+        fi
+
+        certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
+        if ! awk -v sq="'" '
+            /^[[:space:]]*\[/ { in_reg = ($0 ~ /^[[:space:]]*\[.*\.registry\][[:space:]]*$/) }
+            in_reg && /^[[:space:]]*config_path[[:space:]]*=/ {
+                line = $0
+                sub(/^[^=]*=[[:space:]]*/, "", line)
+                sub(/[[:space:]]*(#.*)?$/, "", line)
+                gsub(/"/, "", line)
+                gsub(sq, "", line)
+                if (line != "") ok = 1
+            }
+            END { exit(ok ? 0 : 1) }
+        ' "$cfg"; then
+            echo "[fail] containerd config_path not enabled (certs.d/*/hosts.toml would not work; run containerd-config step)"
+            fails=$((fails + 1))
+        elif [ -f "$certs_dir/docker.io/hosts.toml" ] && grep -q '^\[host\.' "$certs_dir/docker.io/hosts.toml"; then
+            echo "[ok] docker.io mirror configured in $certs_dir/docker.io/hosts.toml"
+        else
+            echo "[fail] no docker.io mirror in $certs_dir/docker.io/hosts.toml (run k8s-registry-accelerator / 设置公共加速器 first; flannel/smoke nginx/busybox cannot pull)"
+            fails=$((fails + 1))
+        fi
+    fi
+
+    repo_host="${IMAGE_REPO%%/*}"
+    if [ "$repo_host" = "$IMAGE_REPO" ]; then repo_path=""; else repo_path="${IMAGE_REPO#*/}"; fi
+    hdrs=$(curl -sS -D - -o /dev/null --connect-timeout 4 --max-time 8 "https://${repo_host}/v2/" 2>/dev/null || true)
+    code=$(printf '%s\n' "$hdrs" | awk 'toupper($1) ~ /^HTTP\// { c = $2 } END { print c }')
+    case "$code" in
+        200|401)
+            echo "[ok] registry reachable: https://${repo_host}/v2/ (HTTP $code)"
+            auth=$(printf '%s\n' "$hdrs" | tr -d '\r' | awk 'tolower($1) == "www-authenticate:" { sub(/^[^:]*:[[:space:]]*/, ""); print }')
+            realm=""
+            service=""
+            case "$auth" in
+                *[Bb][Ee][Aa][Rr][Ee][Rr]*)
+                    realm=$(printf '%s' "$auth" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
+                    service=$(printf '%s' "$auth" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
+                    ;;
+            esac
+            if command -v kubeadm >/dev/null 2>&1; then
+                imgs=$(kubeadm config images list --image-repository "$IMAGE_REPO" 2>/dev/null || true)
+                if [ -z "$imgs" ]; then
+                    echo "[warn] cannot list kubeadm images (kubeadm config images list returned empty)"
+                    warns=$((warns + 1))
+                else
+                    img_ok=0
+                    img_fail=0
+                    while IFS= read -r img; do
+                        case "$img" in
+                            "$IMAGE_REPO"/*) ;;
+                            *) continue ;;
+                        esac
+                        rel="${img#"$IMAGE_REPO"/}"
+                        name="${rel%:*}"
+                        tag="${rel##*:}"
+                        if [ "$name" = "$rel" ] || [ -z "$name" ] || [ -z "$tag" ]; then
+                            continue
+                        fi
+                        full="${repo_path:+$repo_path/}$name"
+                        url="https://${repo_host}/v2/${full}/manifests/${tag}"
+                        mcode=""
+                        if [ -n "$realm" ] && [ -n "$service" ]; then
+                            tj=$(curl -sS --connect-timeout 3 --max-time 6 \
+                                "${realm}?service=${service}&scope=repository:${full}:pull" 2>/dev/null || true)
+                            mtok=$(printf '%s' "$tj" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                            [ -n "$mtok" ] || mtok=$(printf '%s' "$tj" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                            if [ -n "$mtok" ]; then
+                                mcode=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $mtok" \
+                                    --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
+                            else
+                                mcode=$(curl -sS -o /dev/null -w '%{http_code}' \
+                                    --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
+                            fi
+                        else
+                            mcode=$(curl -sS -o /dev/null -w '%{http_code}' \
+                                --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
+                        fi
+                        case "$mcode" in
+                            200|206|301|302|307)
+                                img_ok=$((img_ok + 1))
+                                ;;
+                            *)
+                                echo "[fail] registry image unavailable: $img (manifest HTTP ${mcode:-000})"
+                                img_fail=$((img_fail + 1))
+                                ;;
+                        esac
+                    done <<< "$imgs"
+                    if [ "$img_fail" -gt 0 ]; then
+                        fails=$((fails + img_fail))
+                        echo "[fail] $img_fail of $((img_ok + img_fail)) kubeadm images unreachable at $IMAGE_REPO (registry/proxy issue, not a script bug; retry later or fix proxy)"
+                    elif [ "$img_ok" -gt 0 ]; then
+                        echo "[ok] all $img_ok kubeadm images reachable at $IMAGE_REPO"
+                    else
+                        echo "[warn] kubeadm image list had no $IMAGE_REPO entries; skipped image manifest check"
+                        warns=$((warns + 1))
+                    fi
+                fi
+            fi
+            ;;
+        *)
+            echo "[fail] registry unreachable: https://${repo_host}/v2/ (HTTP ${code:-000}; check proxy/network or retry later)"
+            fails=$((fails + 1))
+            ;;
+    esac
+
+    free_mb=$(df -Pm /var/lib/containerd 2>/dev/null | awk 'END { print $4 }' || true)
+    case "${free_mb:-}" in
+        ''|*[!0-9]*)
+            echo "[warn] cannot read free space under /var/lib/containerd"
+            warns=$((warns + 1))
+            ;;
+        *)
+            if [ "$free_mb" -lt 1024 ]; then
+                echo "[warn] low free space on /var/lib/containerd: ${free_mb}MB (kubeadm images need ~300MB+)"
+                warns=$((warns + 1))
+            else
+                echo "[ok] free space on /var/lib/containerd: ${free_mb}MB"
+            fi
+            ;;
+    esac
+
+    echo ""
+    if [ "$fails" -gt 0 ]; then
+        echo "ENVIRONMENT CHECK FAILED ($fails fail, $warns warn): fix the [fail] items above first."
+        echo "These are environment/network/registry problems, not a script bug. Re-run init after fixing."
+        # 这是预期失败结论，不是脚本异常：摘掉 ERR trap，避免打印 aborted/failed command
+        trap - ERR
+        return 1
+    fi
+    if [ "$warns" -gt 0 ]; then
+        echo "ENVIRONMENT CHECK PASSED WITH WARNINGS ($warns warn)"
+    else
+        echo "ENVIRONMENT CHECK PASSED"
+    fi
+    return 0
 }
 
 # ---------- cni: 网络插件（flannel 默认 / calico 生产可选） ----------

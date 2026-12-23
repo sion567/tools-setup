@@ -88,8 +88,9 @@ pub fn is_kvm_basic_step(id: &str) -> bool {
 /// 划界原则 = 作用对象：这些动作作用于集群（init 一次、join 依赖 init、
 /// 升级有官方顺序），不是单机动作；装包/容器运行时留在向导（见 GROUP_K8S）。
 /// 升级五步原先在 GROUP_K8S_OPS，排水/解除排水是升级伴生动作一起迁移。
-pub const K8S_MGMT_STEPS: [&str; 13] = [
+pub const K8S_MGMT_STEPS: [&str; 14] = [
     "k8s-node-prep",
+    "init-precheck",
     "init",
     "cni",
     "join-cp",
@@ -171,6 +172,11 @@ pub fn health_cmd(health_url: &str, proxy: &crate::settings::ProxyConfig) -> Str
             "(env 2>/dev/null | grep -iE '^(https?_proxy|all_proxy|no_proxy)='; ",
             "grep -rih 'Proxy' /etc/apt/apt.conf.d/ 2>/dev/null | head -2; ",
             "grep -i proxy /etc/environment 2>/dev/null | head -2) | head -6; ",
+            // 容器代理卡「无需执行」的判定依据：daemon 代理 drop-in 是否已写入
+            // （apply 的产物只有环境变量/apt//etc/environment，覆盖不到这两份）
+            "echo ---PROXYDROP---; ",
+            "test -f /etc/systemd/system/docker.service.d/proxy.conf && echo DOCKER_PROXY_DROPIN; ",
+            "test -f /etc/systemd/system/containerd.service.d/proxy.conf && echo CONTAINERD_PROXY_DROPIN; ",
             "echo ---END---"
         ),
         url = health_url,
@@ -207,25 +213,43 @@ pub fn parse_health(output: &str) -> crate::model::HealthReport {
     let proxy_tcp = get("---PROXYTCP---");
     let via_proxy = get("---PROXY---");
     // 机器自身是否配置了代理（环境变量 / apt 配置 / /etc/environment）——
-    // 有配置时"直连"结论若为真，也是绕过代理后的真直连
+    // 有配置时"直连"结论若为真，也是绕过代理后的真直连。
+    // 窗口必须用 ---PROXYDROP--- 截断：后面的 drop-in 标记行非空，混进来会把
+    // "没配代理但有 drop-in"的机器误判成 has_proxy_env
     let proxy_env_raw = output
         .split("---PROXYENV---")
         .nth(1)
+        .unwrap_or("")
+        .split("---PROXYDROP---")
+        .next()
         .unwrap_or("")
         .split("---END---")
         .next()
         .unwrap_or("");
     let has_proxy_env = proxy_env_raw.lines().map(str::trim).any(|l| !l.is_empty());
+    let proxy_drop = output
+        .split("---PROXYDROP---")
+        .nth(1)
+        .unwrap_or("")
+        .split("---END---")
+        .next()
+        .unwrap_or("");
+    let docker_proxy_dropin = proxy_drop.contains("DOCKER_PROXY_DROPIN");
+    let containerd_proxy_dropin = proxy_drop.contains("CONTAINERD_PROXY_DROPIN");
     let h = crate::model::HealthReport {
         direct_ok: direct.contains("HTTP/"),
         proxy_ok: proxy_tcp.contains("OPEN") && via_proxy.contains("HTTP/"),
         has_proxy_env,
+        docker_proxy_dropin,
+        containerd_proxy_dropin,
         detail: format!(
-            "直连: {}; 代理端口: {}; 走代理: {}; 机器代理配置: {}",
+            "直连: {}; 代理端口: {}; 走代理: {}; 机器代理配置: {}; drop-in: docker {}/containerd {}",
             if direct.is_empty() { "无响应" } else { &direct },
             proxy_tcp,
             if via_proxy.is_empty() { "无响应" } else { &via_proxy },
-            if has_proxy_env { "有" } else { "无" }
+            if has_proxy_env { "有" } else { "无" },
+            if docker_proxy_dropin { "有" } else { "无" },
+            if containerd_proxy_dropin { "有" } else { "无" }
         ),
         checked_at: crate::util::now_string(),
     };
@@ -492,10 +516,18 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         report.mirror_kind = "unknown".into();
     }
 
-    // Docker：首行 `docker -v` 输出；随后尝试 daemon.json 提取 registry-mirrors
-    let mut docker_lines = docker_raw.lines().map(str::trim).filter(|l| !l.is_empty());
-    report.docker_version = docker_lines.next().unwrap_or("").to_string();
-    let json_text = docker_lines.collect::<Vec<_>>().join("\n");
+    // Docker：首行必须是 "Docker version ..." 才算版本行——docker 未装时 docker -v
+    // 无输出（2>/dev/null 连 not found 一起吞掉），残留的 /etc/docker/daemon.json 会成为
+    // 首行，不能把它当版本行（曾让状态栏渲染出 "docker {"）；此时整段仍按 daemon.json
+    // 解析，registry-mirrors 照常提取。随后尝试 daemon.json 提取 registry-mirrors
+    let docker_lines: Vec<&str> = docker_raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let (version_line, json_text) = match docker_lines.split_first() {
+        Some((first, rest)) if first.starts_with("Docker version") => {
+            (Some(*first), rest.join("\n"))
+        }
+        _ => (None, docker_lines.join("\n")),
+    };
+    report.docker_version = version_line.unwrap_or("").to_string();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_text) {
         if let Some(arr) = v.get("registry-mirrors").and_then(|m| m.as_array()) {
             report.docker_mirrors = arr
@@ -505,11 +537,22 @@ pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
         }
     }
 
-    // containerd：`containerd --version` 首行（K8s 节点的 CRI 运行时）
-    report.containerd_version = section("---CONTAINERD---")
+    // containerd：`containerd --version` 首行（K8s 节点的 CRI 运行时）。
+    // 窗口必须用下一段标记截断：containerd 未装时命令无输出，不截断的话
+    // 首个非空行是后面的 "---KVM---" 标记（曾让状态栏渲染出假的「容器: containerd」）。
+    // 行还要以 "containerd" 开头才算版本行（与 docker 段的 "Docker version" 前缀防呆同思路）
+    let containerd_raw = section("---CONTAINERD---");
+    let containerd_raw = containerd_raw
+        .split("---KVM---")
+        .next()
+        .unwrap_or("")
+        .split("---HEALTH---")
+        .next()
+        .unwrap_or("");
+    report.containerd_version = containerd_raw
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| l.starts_with("containerd"))
         .unwrap_or("")
         .to_string();
 
@@ -813,8 +856,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             params: vec![ParamDef::select(
                 "action",
                 "动作",
-                &[("apply", "apply: 配置全局代理（apt/dnf 源 + /etc/environment，脚本下载与 containerd 拉镜像共用）"),
-                  ("docker", "docker: 另配 docker 守护进程代理并重启"),
+                &[("apply", "apply: 只配上网拿包（apt/dnf 源 + /etc/environment，不碰容器）"),
                   ("test", "test: 端到端连通性测试"),
                   ("show", "show: 查看当前配置"),
                   ("remove", "remove: 撤销本脚本写过的配置")],
@@ -827,9 +869,9 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             caps: CapFlags::default(),
             suggest_skip_if_direct: true,
             description: "本内网无直接出网能力时需要；直连体检通过时会建议跳过。\
-                是后续下载与 K8s 镜像拉取的代理基础（apt 源 + /etc/environment；\
-                runtime 子命令据此给 containerd 注入拉镜像代理，docker daemon 需另跑 docker 动作）。\
-                设置页可改代理参数，上传前自动注入脚本常量块".into(),
+                apply 只配 apt/dnf 拿包通道与 /etc/environment，**不预埋容器代理**；\
+                dockerd / containerd 的代理在 Docker 组 / K8s 集群组的「容器代理配置」卡片单独配置\
+                （只连内网私服的机器无需配）。设置页可改代理参数，上传前自动注入脚本常量块".into(),
             native: false,
         },
         // ---- 换源 ----
@@ -889,20 +931,55 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             description: "Docker CE + containerd.io + buildx/compose 插件；代理链路自动复用".into(),
             native: false,
         },
+        // ---- 容器代理配置：从「代理接入」拆出的显式动作卡，紧跟安装步骤（不漏配）----
+        StepDef {
+            id: "proxy-docker".into(),
+            group: GROUP_DOCKER.into(),
+            title: "容器代理配置".into(),
+            order: 41,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
+            template: "bash {script} docker".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: true,
+            description: "给 dockerd 配代理并重启 docker：写 \
+                /etc/systemd/system/docker.service.d/proxy.conf（EnvironmentFile=-/etc/environment）。\
+                依赖先跑「代理接入 apply」写好 /etc/environment（未写时脚本会告警）；\
+                只连内网私服、不需要 dockerd 出网的机器可不跑（直连体检通过时也会建议跳过）。\
+                重启 docker 会打断运行中的容器".into(),
+            native: false,
+        },
         // ---- 私服 / 公共加速器（接入哪个点哪个；两者都不点 = 不做镜像源配置）----
         StepDef {
             id: "registry-private".into(),
             group: GROUP_DOCKER.into(),
-            title: "设置私服接入（docker+containerd）".into(),
-            order: 41,
+            title: "设置私服接入（只改 Docker）".into(),
+            order: 42,
             families: vec![],
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
-            template: "bash {script} {addr} {restart}".into(),
+            template: "bash {script} --target docker {tls} {addr} {restart}".into(),
             params: vec![
                 ParamDef::text("addr", "私服地址", "", None, true)
-                    .with_help("host:port，如 192.168.40.9:5000；多个空格分隔"),
-                ParamDef::checkbox("restart", "写完自动重启 docker 和 containerd", true, "--restart"),
+                    .with_help("host:port，如 192.168.40.91:5000；多个用空格或逗号分隔"),
+                ParamDef::select(
+                    "tls",
+                    "私服协议",
+                    &[
+                        ("", "HTTP 私服（默认，加入 insecure-registries）"),
+                        ("--https", "可信 HTTPS 私服（不加入 insecure-registries）"),
+                        ("--self-signed", "自签 HTTPS 私服（加入 insecure-registries）"),
+                    ],
+                    0,
+                )
+                .with_help("受系统 CA 信任的 HTTPS 私服无需加入 insecure-registries"),
+                ParamDef::checkbox("restart", "写完自动重启 docker", true, "--restart"),
             ],
             needs_root: true,
             pty: false,
@@ -910,35 +987,39 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "公司内网全量走私服的机器用：daemon.json insecure-registries + \
-                containerd certs.d 一起配（kubelet 拉 docker.io 也走私服链）。\
-                私服里的镜像要先 push 进去（镜像备份页 / push-images）".into(),
+            description: "只改 Docker 的 /etc/docker/daemon.json：把私服地址写入 insecure-registries \
+                （可信 HTTPS 私服不加入），让 docker pull 192.168.40.91:5000/redis:7 这类带前缀的 \
+                镜像直连私服。**不碰 containerd、不碰 registry-mirrors**。要让 nginx 等 docker.io \
+                原名走加速器/内网缓存，请再跑「设置公共加速器」；K8s 节点请到 K8s 集群组配置 containerd。\
+                地址按累加合并，多次/多个地址互不覆盖".into(),
             native: false,
         },
         StepDef {
             id: "registry-accelerator".into(),
             group: GROUP_DOCKER.into(),
-            title: "设置公共加速器（docker 拉镜像走公网）".into(),
-            order: 42,
+            title: "设置公共加速器（只改 Docker）".into(),
+            order: 43,
             families: vec![],
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
-            template: "bash {script} --mirror --restart".into(),
-            params: vec![ParamDef::checkbox(
-                "restart",
-                "写完自动重启 docker 和 containerd",
-                true,
-                "--restart",
-            )],
+            template: "bash {script} --target docker --mirror {mirror} {restart}".into(),
+            params: vec![
+                ParamDef::text("mirror", "加速器地址(可留空)", "", None, false)
+                    .with_help("留空=用「设置 → 镜像加速器」里的列表（设置页为空时本步会报错，\
+可直接在此填地址）；可填多个（逗号/空格分隔，按序回退），也可填内网代理缓存地址，如 192.168.40.91:5000"),
+                ParamDef::checkbox("restart", "写完自动重启 docker", true, "--restart"),
+            ],
             needs_root: true,
             pty: false,
             confirm_token: None,
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "只跑 docker 的项目组用：daemon.json registry-mirrors + containerd \
-                docker.io mirror 指到公共加速器（地址在「设置 → 镜像加速器」维护，可多个按序回退），\
-                不碰 daemon.json 的 insecure-registries".into(),
+            description: "只改 Docker 的 /etc/docker/daemon.json 的 registry-mirrors，让 \
+                docker pull nginx 这类 docker.io 镜像走公共加速器或内网 pull-through 缓存；\
+                http:// 的 mirror 会自动把 host:port 补进 insecure-registries（否则 Docker 报 \
+                server gave HTTP response to HTTPS client）。**不碰 containerd**。地址留空用「设置 → 镜像加速器」；\
+                重复执行以最后一次的 mirror 列表整份替换（旧配置有备份）".into(),
             native: false,
         },
         // ---- K8s ----
@@ -962,15 +1043,16 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             description: "官方 pkgs.k8s.io 源；含 cri-tools（节点排障用 crictl）；deb 系装完自动锁版本".into(),
             native: false,
         },
-        // ---- containerd ----
+        // ---- containerd：安装 / 配置 / 私服接入 / 公共加速器，四件事彻底拆开 ----
         StepDef {
-            id: "runtime".into(),
+            id: "containerd-install".into(),
             group: GROUP_K8S.into(),
-            title: "配置 containerd".into(),
-            order: 60,
+            title: "安装 containerd".into(),
+            order: 58,
             families: both.clone(),
-            roles: vec![],            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-            template: "bash {script} runtime".into(),
+            roles: vec![],
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} containerd-install".into(),
             params: vec![],
             needs_root: true,
             pty: false,
@@ -978,9 +1060,118 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "缺 containerd 时自动安装（无需先装 Docker；优先发行版仓库，缺包回退 docker-ce 源 containerd.io）；\
-                SystemdCgroup=true + 国内 pause 镜像（kubeadm 硬要求，必做）；\
-                机器配过代理时自动注入 containerd 拉镜像代理，kubeadm init 拉镜像不再超时".into(),
+            description: "只安装/升级 containerd 到 >= 1.7（CRI v1，kubeadm 硬要求）：已有 >= 1.7 直接跳过；\
+                低于 1.7 时打印红色 [ERROR] 提示并自动从 docker-ce 源升级 containerd.io \
+                （只装 runtime，不装 Docker）。不改 config.toml、不碰 certs.d".into(),
+            native: false,
+        },
+        StepDef {
+            id: "proxy-containerd".into(),
+            group: GROUP_K8S.into(),
+            title: "容器代理配置".into(),
+            order: 59,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
+            template: "bash {script} containerd".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: true,
+            description: "给 containerd（CRI）配代理并重启 containerd：写 \
+                /etc/systemd/system/containerd.service.d/proxy.conf（EnvironmentFile=-/etc/environment）。\
+                无直连网络的节点建议在「配置 containerd」之前执行——kubelet/CRI 拉镜像走 daemon，\
+                drop-in 先就位最稳（pause 预拉由脚本从 /etc/environment 现读代理，需先跑「代理接入 apply」）；\
+                只连内网私服的机器可不跑。重启 containerd 会短暂中断本机容器".into(),
+            native: false,
+        },
+        StepDef {
+            id: "containerd-config".into(),
+            group: GROUP_K8S.into(),
+            title: "配置 containerd".into(),
+            order: 60,
+            families: both.clone(),
+            roles: vec![],
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} containerd-config".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只做 containerd 基础配置：启用 config_path=/etc/containerd/certs.d \
+                （旧式 registry.mirrors 先迁移到 certs.d 再移除，避免 2.x 互斥报错）、\
+                SystemdCgroup=true、对齐 kubeadm 要求的 pause 版本、校验 CRI 并预拉 pause。\
+                **常规不写任何 hosts.toml**（仅旧式 registry.mirrors 迁移时写缺失文件）：安装由「安装 containerd」负责；拉镜像代理由 K8s 组「容器代理配置」卡负责（按需）；\
+                docker.io mirror 与 registry.k8s.io 映射由「设置公共加速器」负责，私服直连由「设置私服接入」负责".into(),
+            native: false,
+        },
+        StepDef {
+            id: "k8s-registry-private".into(),
+            group: GROUP_K8S.into(),
+            title: "设置私服接入（只改 containerd）".into(),
+            order: 61,
+            families: both.clone(),
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
+            template: "bash {script} --target containerd {tls} {addr} {restart}".into(),
+            params: vec![
+                ParamDef::text("addr", "私服地址", "", None, true)
+                    .with_help("host:port，如 192.168.40.91:5000；多个用空格或逗号分隔"),
+                ParamDef::select(
+                    "tls",
+                    "私服协议",
+                    &[
+                        ("", "HTTP 私服（默认，hosts.toml 走 http://）"),
+                        ("--https", "可信 HTTPS 私服（hosts.toml 走 https://）"),
+                        ("--self-signed", "自签 HTTPS（hosts.toml 写 skip_verify）"),
+                    ],
+                    0,
+                ),
+                ParamDef::checkbox("restart", "写完自动重启 containerd", true, "--restart"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只改 containerd 的 /etc/containerd/certs.d/<私服地址>/hosts.toml，让 kubelet/crictl \
+                拉 192.168.40.91:5000/redis:7 这类带前缀镜像时按 HTTP/HTTPS 直连私服；\
+                **不碰 Docker 的 daemon.json、不碰 docker.io**。地址按累加合并，与 Docker 侧互不覆盖".into(),
+            native: false,
+        },
+        StepDef {
+            id: "k8s-registry-accelerator".into(),
+            group: GROUP_K8S.into(),
+            title: "设置公共加速器（只改 containerd）".into(),
+            order: 62,
+            families: both.clone(),
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
+            template: "bash {script} --target containerd --mirror {mirror} {restart}".into(),
+            params: vec![
+                ParamDef::text("mirror", "加速器地址(可留空)", "", None, false)
+                    .with_help("留空=用「设置 → 镜像加速器」里的列表（设置页为空时本步会报错，\
+可直接在此填地址）；可填多个（逗号/空格分隔，按序回退），也可填内网代理缓存地址，如 192.168.40.91:5000"),
+                ParamDef::checkbox("restart", "写完自动重启 containerd", true, "--restart"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "统管 containerd 侧镜像源：写 /etc/containerd/certs.d/docker.io/hosts.toml \
+                （让 kubelet/crictl 拉 flannel/nginx 等 docker.io 镜像透明走公共加速器或内网 pull-through 缓存）\
+                与 /etc/containerd/certs.d/registry.k8s.io/hosts.toml（kubeadm 改写 sandbox 时的阿里云兜底映射，\
+                已有文件不覆盖）。**不碰 Docker 的 daemon.json**。须在「配置 containerd」之后执行；\
+                地址留空用「设置 → 镜像加速器」；重复执行以最后一次的 mirror 列表整份替换".into(),
             native: false,
         },
         // ---- node-prep（K8s 管理页·节点准备：worker 侧 hostname/swap；控制面由 init 覆盖） ----
@@ -1007,6 +1198,28 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             suggest_skip_if_direct: false,
             description: "worker 加入前的前置：唯一主机名（k8s Node 名）+ 关闭 swap（含 zram）；\
                 控制面的同名事项在「初始化控制面」卡片里".into(),
+            native: false,
+        },
+        // ---- init-precheck（init 前只读预检：把镜像仓库/CRI/pause/代理问题提前暴露） ----
+        StepDef {
+            id: "init-precheck".into(),
+            group: GROUP_K8S.into(),
+            title: "环境预检 (init 前)".into(),
+            order: 65,
+            families: both.clone(),
+            roles: vec![Role::ControlPlane],
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} precheck".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "init 前只读环境预检：kubeadm/containerd CRI、swap、本地 pause 镜像、\
+                阿里云仓库与各控制面镜像 manifest 可达性、containerd 代理 drop-in、docker.io 加速器、\
+                磁盘/时间/内核开关；有 [fail] 先处理，不要把环境问题当成脚本故障".into(),
             native: false,
         },
         // ---- init ----
@@ -1763,18 +1976,55 @@ netplan 与 NetworkManager 两条路径都有".into();
         顺便看仓库存货与 5001 缓存实例，日志直接给出下一步的接入命令；无需 root".into();
 
     let mut reg_client = bk_base("bk-registry-client", "客户端: 接入私服配置", 48, ScriptSource::Embedded(ScriptName::BkSetupRegistryClient));
-    reg_client.template = "bash {script} {addrs} {mirror} {restart}".into();
+    reg_client.template = "bash {script} {target} {mode} {tls} {addrs} {mirror} {restart}".into();
     reg_client.needs_root = true;
     reg_client.params = vec![
-        ParamDef::text("addrs", "私服地址", "", None, true)
-            .with_help("host:port，如 192.168.40.9:5000；多个空格分隔"),
-        ParamDef::text("mirror", "缓存地址(可选)", "", Some("--mirror"), false)
-            .with_help("写入 registry-mirrors，只对 docker.io 生效；会重启场景看下一项"),
-        ParamDef::checkbox("restart", "写完自动重启 docker 和 containerd（打断运行中的容器）", false, "--restart"),
+        ParamDef::select(
+            "target",
+            "配置面",
+            &[
+                ("--target both", "Docker + containerd（默认）"),
+                ("--target docker", "只改 Docker（daemon.json）"),
+                ("--target containerd", "只改 containerd（certs.d）"),
+            ],
+            0,
+        )
+        .with_help("两边配置面独立：Docker 读 daemon.json，kubelet/crictl 读 containerd certs.d"),
+        ParamDef::select(
+            "mode",
+            "操作",
+            &[
+                ("", "配置/更新（默认）"),
+                ("show", "查看当前配置（show）"),
+                ("remove", "移除指定地址（remove）"),
+            ],
+            0,
+        )
+        .with_help("show 无需填地址；remove 时在下面填要移除的私服地址/缓存地址"),
+        ParamDef::select(
+            "tls",
+            "私服协议",
+            &[
+                ("", "HTTP 私服（默认）"),
+                ("--https", "可信 HTTPS 私服（不加 insecure-registries）"),
+                ("--self-signed", "自签 HTTPS（containerd 写 skip_verify）"),
+            ],
+            0,
+        ),
+        ParamDef::text("addrs", "私服地址", "", None, false)
+            .with_help("host:port，如 192.168.40.9:5000；多个用空格或逗号分隔（累加合并）；配置/移除时填，show 可留空"),
+        ParamDef::text("mirror", "缓存/加速器地址(可选)", "", Some("--mirror"), false)
+            .with_help("只对 docker.io 生效；可填多个（逗号/空格分隔，按序回退）；留空=不动已有 mirror 配置\
+（要用设置页加速器列表请到 Docker/K8s 组的「设置公共加速器」卡片留空地址）；\
+重复执行整份替换上次 mirror 列表；http:// 的 mirror 自动补 host:port 到 insecure-registries"),
+        ParamDef::checkbox("restart", "写完自动重启 target 涉及的服务（打断运行中的容器）", false, "--restart"),
     ];
-    reg_client.description = "docker 和 containerd 一起配：daemon.json 合并 insecure-registries；\
-        K8s 节点自动写 /etc/containerd/certs.d 的 hosts.toml（kubelet 拉私服/docker.io mirror 生效，\
-        daemon.json 对 kubelet 无效）；--mirror 对两个运行时同时生效；默认只提示重启，勾选才真重启".into();
+    reg_client.description = "高级全量入口（适合复杂布局）：先选配置面 Docker / containerd / 两边；\
+        私服地址（可多个，累加）按配置面写 daemon.json insecure-registries 与 \
+        certs.d/<地址>/hosts.toml；--mirror（可多个）配 registry-mirrors 与 certs.d/docker.io \
+        （docker.io 镜像透明走缓存/加速器，整份替换上次列表；不带 --mirror 不动 mirror）；\
+        可信 HTTPS 私服选 --https 则不加入 insecure-registries；操作可选配置/show/remove；\
+        默认只提示重启，勾选才真重启".into();
 
     let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
     pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {all} {images}".into();
@@ -1887,12 +2137,13 @@ mod tests {
     #[test]
     fn registry_client_optional_params_collapse() {
         let step = builtin_steps().into_iter().find(|s| s.id == "bk-registry-client").unwrap();
-        // 只填必填地址：可选的 --mirror / --restart 必须整体消失，不留悬空 flag
+        // 只填地址：可选的 --mirror / --restart / mode 必须整体消失，不留悬空 flag
         let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("target".into(), "--target docker".into());
         p.insert("addrs".into(), "192.168.40.9:5000".into());
         let cmd = command_for(&step, &p, None).unwrap();
         // remote_path 会对脚本路径整体加双引号
-        assert!(cmd.contains("setup-registry-client.sh\" 192.168.40.9:5000"), "{cmd}");
+        assert!(cmd.contains("setup-registry-client.sh\" --target docker 192.168.40.9:5000"), "{cmd}");
         assert!(!cmd.contains("--mirror"), "{cmd}");
         assert!(!cmd.contains("--restart"), "{cmd}");
         // 填缓存地址 + 勾选重启：flag 都在，且 --mirror 带值
@@ -1901,6 +2152,130 @@ mod tests {
         let cmd = command_for(&step, &p, None).unwrap();
         assert!(cmd.contains("--mirror 192.168.40.9:5001"), "{cmd}");
         assert!(cmd.ends_with("--restart"), "{cmd}");
+        // 操作模式：show 不带地址；remove 把私服地址/缓存地址交给脚本精确移除
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("target".into(), "--target both".into());
+        p.insert("mode".into(), "show".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.ends_with(" show"), "{cmd}");
+        p.insert("mode".into(), "remove".into());
+        p.insert("addrs".into(), "192.168.40.9:5000".into());
+        p.insert("mirror".into(), "192.168.40.9:5001".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.contains(" remove 192.168.40.9:5000 --mirror 192.168.40.9:5001"), "{cmd}");
+        // 可信 HTTPS 私服：--https 出现，且不写 mirror
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("target".into(), "--target containerd".into());
+        p.insert("tls".into(), "--https".into());
+        p.insert("addrs".into(), "registry.internal:5000".into());
+        let cmd = command_for(&step, &p, None).unwrap();
+        assert!(cmd.contains("--target containerd --https registry.internal:5000"), "{cmd}");
+    }
+
+    #[test]
+    fn registry_wizard_cards_params() {
+        let reg = builtin_steps();
+        let priv_step = reg.iter().find(|s| s.id == "registry-private").unwrap();
+        let accel_step = reg.iter().find(|s| s.id == "registry-accelerator").unwrap();
+        // 两张向导卡片的模板占位符都必须有参数定义
+        for s in [priv_step, accel_step] {
+            let keys: Vec<&str> = s.params.iter().map(|p| p.key.as_str()).collect();
+            let mut i = 0;
+            while let Some(off) = s.template[i..].find('{') {
+                let start = i + off;
+                let Some(end_rel) = s.template[start..].find('}') else { break };
+                let ph = &s.template[start + 1..start + end_rel];
+                assert!(
+                    ph == "script" || keys.contains(&ph),
+                    "步骤 {} 模板占位符 {{{}}} 无参数定义（模板: {}）",
+                    s.id, ph, s.template
+                );
+                i = start + end_rel + 1;
+            }
+        }
+        // 私服接入：地址必填；重启勾选真实生效（取消后不留 --restart）
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("addr".into(), "192.168.40.91:5000".into());
+        p.insert("restart".into(), "true".into());
+        let cmd = command_for(priv_step, &p, None).unwrap();
+        assert!(cmd.contains("--restart"), "{cmd}");
+        p.insert("restart".into(), "false".into());
+        let cmd = command_for(priv_step, &p, None).unwrap();
+        assert!(!cmd.contains("--restart"), "{cmd}");
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        assert!(command_for(priv_step, &empty, None).is_err(), "私服地址必填");
+        // 公共加速器：地址留空 = --mirror 不带值（走设置页 ACCELERATOR_DEFAULT）；
+        // 填地址 = 带值；重启勾选不再写死
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("restart".into(), "true".into());
+        let cmd = command_for(accel_step, &p, None).unwrap();
+        assert!(cmd.contains("--mirror --restart"), "{cmd}");
+        p.insert("mirror".into(), "192.168.40.91:5000,https://docker.1ms.run".into());
+        p.insert("restart".into(), "false".into());
+        let cmd = command_for(accel_step, &p, None).unwrap();
+        assert!(cmd.contains("--mirror 192.168.40.91:5000,https://docker.1ms.run"), "{cmd}");
+        assert!(!cmd.contains("--restart"), "{cmd}");
+        // 0.1 设计：Docker 卡片固定 --target docker，绝不碰 containerd
+        assert!(priv_step.template.contains("--target docker"));
+        assert!(accel_step.template.contains("--target docker"));
+    }
+
+    #[test]
+    fn proxy_daemon_cards_in_install_groups() {
+        let reg = builtin_steps();
+        // Docker 组：安装(40) → 容器代理配置(41)；K8s 组：安装 containerd(58) → 容器代理配置(59) → 配置(60)。
+        // 独立卡片是为了「不会忘记操作」；CRI 拉镜像走 daemon，drop-in 在配置前就位最稳
+        let d = reg.iter().find(|s| s.id == "proxy-docker").expect("proxy-docker 卡存在");
+        assert_eq!(d.group, GROUP_DOCKER);
+        assert_eq!(d.order, 41);
+        assert_eq!(d.title, "容器代理配置");
+        assert!(d.template.contains(" docker"), "{}", d.template);
+        assert!(
+            matches!(d.script, Some(ScriptSource::Embedded(ScriptName::SetupProxy))),
+            "代理卡应内嵌 setup-proxy.sh"
+        );
+        let c = reg.iter().find(|s| s.id == "proxy-containerd").expect("proxy-containerd 卡存在");
+        assert_eq!(c.group, GROUP_K8S);
+        assert_eq!(c.order, 59);
+        assert_eq!(c.title, "容器代理配置");
+        assert!(c.template.contains(" containerd"), "{}", c.template);
+        // 基础环境代理卡收窄：只剩 apply/test/show/remove，容器守护进程动作不在下拉里
+        let proxy = reg.iter().find(|s| s.id == "proxy").unwrap();
+        let action = proxy.params.iter().find(|p| p.key == "action").unwrap();
+        let ParamType::Select { options } = &action.ptype else {
+            panic!("action 应为下拉参数");
+        };
+        let vals: Vec<&str> = options.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(vals, vec!["apply", "test", "show", "remove"]);
+    }
+
+    #[test]
+    fn k8s_registry_cards_params() {
+        let reg = builtin_steps();
+        let install = reg.iter().find(|s| s.id == "containerd-install").unwrap();
+        let priv_step = reg.iter().find(|s| s.id == "k8s-registry-private").unwrap();
+        let accel_step = reg.iter().find(|s| s.id == "k8s-registry-accelerator").unwrap();
+        for s in [install, priv_step, accel_step] {
+            let keys: Vec<&str> = s.params.iter().map(|p| p.key.as_str()).collect();
+            let mut i = 0;
+            while let Some(off) = s.template[i..].find('{') {
+                let start = i + off;
+                let Some(end_rel) = s.template[start..].find('}') else { break };
+                let ph = &s.template[start + 1..start + end_rel];
+                assert!(ph == "script" || keys.contains(&ph), "步骤 {} 缺参数 {{{}}}", s.id, ph);
+                i = start + end_rel + 1;
+            }
+        }
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("addr".into(), "192.168.40.91:5000".into());
+        p.insert("tls".into(), "--self-signed".into());
+        p.insert("restart".into(), "true".into());
+        let cmd = command_for(priv_step, &p, None).unwrap();
+        assert!(cmd.contains("--target containerd --self-signed 192.168.40.91:5000 --restart"), "{cmd}");
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("restart".into(), "true".into());
+        let cmd = command_for(accel_step, &p, None).unwrap();
+        assert!(cmd.contains("--target containerd --mirror --restart"), "{cmd}");
     }
 
     #[test]
@@ -2085,6 +2460,26 @@ mod tests {
         assert!(h4.direct_ok && !h4.has_proxy_env);
         assert!(h4.detail.contains("机器代理配置: 无"));
         assert_eq!(h4.proxy_needed(), Some(false));
+
+        // daemon 代理 drop-in 探测：两个标记都要能识别；PROXYENV 窗口必须被
+        // ---PROXYDROP--- 截断（drop-in 标记行非空，混进来会误判 has_proxy_env）
+        let hdrop = parse_health(
+            "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.1 200 OK\n\
+             ---PROXYENV---\nhttp_proxy=http://p:1\n\
+             ---PROXYDROP---\nDOCKER_PROXY_DROPIN\nCONTAINERD_PROXY_DROPIN\n---END---",
+        );
+        assert!(hdrop.has_proxy_env);
+        assert!(hdrop.docker_proxy_dropin && hdrop.containerd_proxy_dropin);
+        assert!(hdrop.detail.contains("drop-in: docker 有/containerd 有"));
+
+        // 只跑了 apply（有代理环境）但 drop-in 没写：drop-in 标志必须为 false——
+        // 容器代理卡此时不能标「代理已配置·无需执行」
+        let hnodrop = parse_health(
+            "---DIRECT---\n\n---PROXYTCP---\nOPEN\n---PROXY---\nHTTP/1.1 200 OK\n\
+             ---PROXYENV---\nhttp_proxy=http://p:1\n---PROXYDROP---\n\n---END---",
+        );
+        assert!(hnodrop.has_proxy_env);
+        assert!(!hnodrop.docker_proxy_dropin && !hnodrop.containerd_proxy_dropin);
     }
 
     #[test]
@@ -2292,6 +2687,60 @@ mod tests {
         let out2 = "---CONTAINERD---\ncontainerd\n";
         let p2 = parse_probe(out2);
         assert_eq!(p2.container_summary(), "容器: containerd");
+    }
+
+    // docker 未装但 /etc/docker/daemon.json 残留（卸载 docker 留下配置的常见形态）：
+    // 首行 "{" 曾被当成版本行，状态栏渲染出 "docker {"
+    #[test]
+    fn parse_probe_daemon_json_residue_without_docker() {
+        let out = concat!(
+            "---DOCKER---\n",
+            "{\n",
+            "  \"registry-mirrors\": [\"https://docker.m.daocloud.io\"]\n",
+            "}\n",
+            "---CONTAINERD---\ncontainerd github.com/containerd/containerd v2.2.1 8add1b2b\n"
+        );
+        let p = parse_probe(out);
+        assert_eq!(p.docker_version, "", "daemon.json 首行不能当 docker 版本行");
+        assert_eq!(p.docker_mirrors.len(), 1, "残留配置的加速器仍应提取");
+        // 加速器后缀只在 docker 在装时有意义（daemon.json 对 kubelet 无效）
+        assert_eq!(p.container_summary(), "容器: containerd 2.2.1");
+    }
+
+    // containerd 未装的真实探测输出：---CONTAINERD--- 段为空、紧跟着 ---KVM---。
+    // 段窗口不截断时首个非空行是 "---KVM---"，曾让状态栏渲染出假的「容器: containerd」
+    #[test]
+    fn parse_probe_no_containerd_does_not_swallow_next_marker() {
+        let out = concat!(
+            "---ARCH---\nx86_64\n---ROUTE---\n",
+            "---DOCKER---\n",
+            "---CONTAINERD---\n",
+            "---KVM---\ninactive\n0\n",
+            "---CPU---\nIntel\n2\n",
+            "---HEALTH---\n---DIRECT---\nHTTP/2 200\n"
+        );
+        let p = parse_probe(out);
+        assert_eq!(p.containerd_version, "", "空段不能抓到下一个段标记当版本行");
+        assert_eq!(p.container_summary(), "", "containerd 未装时容器摘要应为空（整项隐藏）");
+        assert_eq!(p.libvirtd, "inactive", "后续段落解析不受影响");
+        assert_eq!(p.vm_count, Some(0));
+    }
+
+    // containerd 版本门槛判定：kubeadm 要 CRI v1（≥1.7），低于门槛不得标「已安装」
+    #[test]
+    fn containerd_version_at_least_gate() {
+        let mut p = crate::model::ProbeReport::default();
+        p.containerd_version = "containerd github.com/containerd/containerd v2.2.1 8add1b2b".into();
+        assert!(p.containerd_version_at_least(1, 7));
+        assert!(p.containerd_version_at_least(2, 0), "2.2 ≥ 2.0");
+        p.containerd_version = "containerd github.com/containerd/containerd v1.7.29 h".into();
+        assert!(p.containerd_version_at_least(1, 7));
+        p.containerd_version = "containerd github.com/containerd/containerd v1.5.12 h".into();
+        assert!(!p.containerd_version_at_least(1, 7), "1.5 低于 1.7 门槛");
+        p.containerd_version = "containerd".into();
+        assert!(!p.containerd_version_at_least(1, 7), "格式不符兜底 false");
+        p.containerd_version = "".into();
+        assert!(!p.containerd_version_at_least(1, 7), "未装兜底 false");
     }
 
     #[test]

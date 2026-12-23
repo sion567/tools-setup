@@ -225,16 +225,17 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 73, "内置步骤数变化，请同步更新分组快照"); // 71 + 向导镜像源接入2步(registry-private / registry-accelerator，GROUP_DOCKER)
+        assert_eq!(reg.len(), 79, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
                 "mirror" | "index-update" | "sys-update" | "kernel-update" => builtin::GROUP_MIRROR,
-                "docker" | "docker-update" | "registry-private" | "registry-accelerator" => {
-                    builtin::GROUP_DOCKER
-                }
-                "k8s" | "runtime" | "k8s-node-prep" | "init" | "cni" | "join-cp" | "join-worker"
-                | "reset" | "k8s-update" => builtin::GROUP_K8S,
+                "docker" | "docker-update" | "proxy-docker" | "registry-private"
+                | "registry-accelerator" => builtin::GROUP_DOCKER,
+                "k8s" | "containerd-install" | "proxy-containerd" | "containerd-config"
+                | "k8s-registry-private" | "k8s-registry-accelerator" | "k8s-node-prep"
+                | "init-precheck" | "init" | "cni" | "join-cp" | "join-worker" | "reset"
+                | "k8s-update" => builtin::GROUP_K8S,
                 "kops-status" | "kops-etcd-backup" | "kops-etcd-restore"
                 | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"
                 | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"

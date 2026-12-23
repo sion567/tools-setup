@@ -2,6 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> 后续变更注记（2026-12）：本文各处引用的步骤 id `runtime` 后来全量改名为 `containerd-config`，
+> 并拆出 `containerd-install`；现行口径见 `docs/私服与加速器配置设计.md`（版本:0.1）。以下保留 2026-12-22 成稿时的原文。
+>
+
 **Goal:** 拍平 `scripts/` 目录、补齐离线 README 与 LF 配置，并引入生成期源片段把 `setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh` 改为可校验的生成物。
 
 **Architecture:** 生成期源片段放在 `tools/script-src/`，`tools/gen-setup.sh` 用 Bash + `sed` 的 `r` 命令按模板占位符拼装，产出仍被 GUI `include_str!` 内嵌的自包含单文件；测试继续测生成后的脚本，另加 `gen-parity.bash` 做逐字节一致性与防呆校验。

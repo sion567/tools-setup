@@ -129,8 +129,9 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         ui.heading("镜像加速器（注入 setup-registry-client.sh 头部常量）");
         ui.label(
             egui::RichText::new(
-                "「设置公共加速器」步骤用它配 docker/containerd 的 docker.io mirror。\
-                 逗号或空格分隔可配多个，按列出顺序回退；GUI 在上传脚本前注入。哪个项目组用哪个，点对应步骤即可。",
+                "Docker / K8s 两处「设置公共加速器」步骤地址留空时用它配各自的 docker.io mirror；\
+                 卡片里填了地址则以卡片为准。逗号或空格分隔可配多个，按列出顺序回退（重复执行整份替换）。\
+                 GUI 在上传脚本前注入。哪个项目组用哪个，点对应步骤即可。",
             )
             .weak(),
         );

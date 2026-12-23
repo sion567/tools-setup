@@ -369,9 +369,22 @@ fn probe_satisfied(step_id: &str, m: &crate::model::Machine) -> Option<&'static 
         "mirror" if p.mirror_is_domestic() => Some("已设置"),
         // Docker 已安装
         "docker" if !p.docker_version.is_empty() => Some("已安装"),
+        // containerd 已装且 ≥1.7（kubeadm 要 CRI v1；<1.7 仍需执行 containerd-install 升级）
+        "containerd-install" if p.containerd_version_at_least(1, 7) => Some("已安装"),
         // qemu 已装（libvirtd 是否在跑由 KVM 页下拉判定）
         "kvm-install" if p.kvm_installed => Some("已安装"),
         _ => None,
+    }
+}
+
+/// 「代理已配置·无需执行」徽章的守卫：容器代理卡的目标是写 daemon drop-in，
+/// 而体检的 has_proxy_env 只覆盖 apply 的产物（环境变量/apt//etc/environment）——
+/// apply 跑过但 drop-in 没写时不能说"无需执行"，否则恰好漏掉最该跑的一步
+fn daemon_proxy_dropin_ok(step_id: &str, h: &crate::model::HealthReport) -> bool {
+    match step_id {
+        "proxy-docker" => h.docker_proxy_dropin,
+        "proxy-containerd" => h.containerd_proxy_dropin,
+        _ => true,
     }
 }
 
@@ -478,7 +491,7 @@ pub(crate) fn step_card_batched(
                                     .color(egui::Color32::WHITE)
                                     .background_color(egui::Color32::from_rgb(60, 160, 90)),
                             );
-                        } else if h.proxy_ok && h.has_proxy_env {
+                        } else if h.proxy_ok && h.has_proxy_env && daemon_proxy_dropin_ok(&step.id, h) {
                             ui.label(
                                 egui::RichText::new(" 代理已配置·无需执行 ")
                                     .size(14.0)
@@ -486,7 +499,8 @@ pub(crate) fn step_card_batched(
                                     .background_color(egui::Color32::from_rgb(60, 180, 190)),
                             )
                             .on_hover_text(
-                                "机器上已有代理配置（环境变量/apt），且经代理验证出网可用；\
+                                "机器上已有代理配置（环境变量/apt//etc/environment；容器代理卡还会核对 \
+                                docker/containerd 的代理 drop-in 已写入），且经代理验证出网可用；\
                                 重复执行只会重写相同配置，无必要",
                             );
                         } else if h.proxy_ok {
@@ -957,6 +971,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn daemon_proxy_badge_requires_dropin() {
+        // apply 跑过（has_proxy_env）但 daemon drop-in 没写：容器代理卡不得标「无需执行」
+        let h = crate::model::HealthReport {
+            proxy_ok: true,
+            has_proxy_env: true,
+            ..Default::default()
+        };
+        assert!(!daemon_proxy_dropin_ok("proxy-docker", &h));
+        assert!(!daemon_proxy_dropin_ok("proxy-containerd", &h));
+        assert!(daemon_proxy_dropin_ok("proxy", &h), "基础环境 apply 卡不受 drop-in 门槛约束");
+        // drop-in 已写入：容器代理卡可以标「无需执行」
+        let h2 = crate::model::HealthReport {
+            proxy_ok: true,
+            has_proxy_env: true,
+            docker_proxy_dropin: true,
+            containerd_proxy_dropin: true,
+            ..Default::default()
+        };
+        assert!(daemon_proxy_dropin_ok("proxy-docker", &h2));
+        assert!(daemon_proxy_dropin_ok("proxy-containerd", &h2));
+    }
+
+    #[test]
     fn probe_satisfied_badges() {
         let mut m = crate::model::Machine::new("t", "127.0.0.1");
         // 未探测：所有步骤都是灰「未执行」
@@ -976,6 +1013,17 @@ mod tests {
         assert_eq!(probe_satisfied("mirror", &m), Some("已设置"));
         assert_eq!(probe_satisfied("docker", &m), Some("已安装"));
         assert_eq!(probe_satisfied("kvm-install", &m), Some("已安装"));
+        // containerd ≥1.7：安装 containerd 卡标「已安装」；<1.7（kubeadm 要 CRI v1）不标
+        m.probe = Some(crate::model::ProbeReport {
+            containerd_version: "containerd github.com/containerd/containerd v2.2.1 h".into(),
+            ..Default::default()
+        });
+        assert_eq!(probe_satisfied("containerd-install", &m), Some("已安装"));
+        m.probe = Some(crate::model::ProbeReport {
+            containerd_version: "containerd github.com/containerd/containerd v1.5.12 h".into(),
+            ..Default::default()
+        });
+        assert_eq!(probe_satisfied("containerd-install", &m), None);
         // 官方源 / 未装 Docker：目标未达成，保持灰「未执行」
         m.probe = Some(crate::model::ProbeReport {
             mirror_kind: "official".into(),
@@ -1074,6 +1122,6 @@ mod tests {
         assert!(!ids.iter().any(|id| id == "kops-upgrade-node"), "升级节点在 K8s 管理页");
         // 单机安装步骤仍在向导
         assert!(ids.iter().any(|id| id == "k8s"), "装包仍在向导");
-        assert!(ids.iter().any(|id| id == "runtime"), "containerd 仍在向导");
+        assert!(ids.iter().any(|id| id == "containerd-config"), "containerd 配置仍在向导");
     }
 }

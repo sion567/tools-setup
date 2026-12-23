@@ -334,11 +334,15 @@ fn machine_row(
                 &app.state.clusters,
             ));
         }
-        if ui.small_button("删除").clicked() {
+        if ui
+            .small_button("从列表删除")
+            .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身；销毁虚拟机本体请到 KVM 管理页")
+            .clicked()
+        {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: format!("删除机器 {}", m.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", m.display()),
-                yes_label: "删除".into(),
+                yes_label: "从列表删除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(m.id.clone()),
             });
         }
@@ -447,14 +451,14 @@ fn render_machine_child(
             crate::ui::kvm::sync_host_from_selected(app);
         }
         if ui
-            .small_button("删除")
-            .on_hover_text("从本工具机器列表移除（不影响远程机器本身）")
+            .small_button("从列表删除")
+            .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身（销毁虚拟机本体请到 KVM 管理页该 VM 行）")
             .clicked()
         {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: format!("删除机器 {}", c.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", c.display()),
-                yes_label: "删除".into(),
+                yes_label: "从列表删除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(c.id.clone()),
             });
         }
@@ -466,7 +470,7 @@ fn render_machine_child(
     }
 }
 
-/// 把宿主机上的 VM 注册为装机目标（SSH 机器）：IP = domifaddr，凭据 = 创建时的随机密码
+/// 把宿主机上的 VM 注册为装机目标（SSH 机器）：IP = domifaddr，凭据 = 创建时记录的账号密码
 fn add_machine_for_vm(
     app: &mut App,
     host: &crate::model::Machine,
@@ -483,14 +487,44 @@ fn add_machine_for_vm(
     {
         return Ok(existing);
     }
-    // 凭据：宿主机备注里的 [VM 随机密码] 行
-    // 新格式: "[VM 随机密码] vm=vm1 pass=xxx（时间）"；旧格式: "[VM 随机密码] xxx（时间）"
+    let Some((username, password)) = resolve_vm_install_cred(&app.state, host, &vm.name) else {
+        return Err(format!(
+            "没有 {} 的登录密码记录：请到 KVM 管理页该 VM 行点「记录凭据」填账号密码，或在侧栏「＋ 添加」手动加入（主机={}）",
+            vm.name, ip0
+        ));
+    };
+    // 复用统一的建/复用逻辑：host 存纯 IP，与去重口径一致
+    Ok(crate::ui::kvm::upsert_vm_machine(
+        app,
+        &host.id,
+        &vm.name,
+        ip0,
+        &username,
+        &password,
+        username.trim() == "root",
+    ))
+}
+
+/// 「＋装机」的凭据解析：kvm-create 记录的凭据（vm_created_creds，脚本实际注入值，
+/// 带真实用户名）优先；宿主机备注里的 [VM 随机密码] 行兜底（旧版写备注，新版只进
+/// vm_created_creds 不写备注——见 app.rs apply_vm_pass）。备注来源没有用户名记录，
+/// 沿用创建时默认的 ubuntu。
+fn resolve_vm_install_cred(
+    state: &crate::model::AppState,
+    host: &crate::model::Machine,
+    vm_name: &str,
+) -> Option<(String, String)> {
+    if let Some((u, p)) = crate::ui::kvm::find_created_cred(state, &host.id, vm_name) {
+        return Some((u, p));
+    }
+    // 旧版凭据：备注行格式 "[VM 随机密码] vm=vm1 pass=xxx（时间）"；
+    // 更旧的格式没有 vm= 段："[VM 随机密码] xxx（时间）"
     let mut password = String::new();
     for line in host.notes.lines() {
         if !line.contains("[VM 随机密码]") {
             continue;
         }
-        let vm_match = line.contains(&format!("vm={}", vm.name));
+        let vm_match = line.contains(&format!("vm={}", vm_name));
         let old_format = !line.contains("vm=");
         if !(vm_match || old_format) {
             continue;
@@ -523,22 +557,7 @@ fn add_machine_for_vm(
             break; // 精确匹配优先，取最后一次
         }
     }
-    if password.is_empty() {
-        return Err(format!(
-            "没有 {} 的登录密码记录：请到 KVM 管理页该 VM 行点「记录凭据」填账号密码，或在侧栏「＋ 添加」手动加入（主机={}）",
-            vm.name, ip0
-        ));
-    }
-    // 复用统一的建/复用逻辑：host 存纯 IP，与去重口径一致
-    Ok(crate::ui::kvm::upsert_vm_machine(
-        app,
-        &host.id,
-        &vm.name,
-        ip0,
-        "ubuntu",
-        &password,
-        false,
-    ))
+    (!password.is_empty()).then(|| ("ubuntu".to_string(), password))
 }
 
 /// 侧栏树里的虚拟机子节点：状态点 + 名称（点击跳 KVM 页）+ 快捷操作
@@ -574,8 +593,8 @@ fn vm_child_row(
         if !vm.ip.is_empty() {
             ui.label(egui::RichText::new(vm.ip.as_str()).weak().small());
         }
-        // VM 有 IP 即可作为 SSH 目标接入装机向导（凭据取创建时捕获的随机密码）
-        if !vm.ip.is_empty() && ui.small_button("＋ 装机").on_hover_text("把此 VM 加入机器列表：之后在向导里对它探测/换源/装 Docker/K8s（登录用户 ubuntu，密码取创建时记录）").clicked() {
+        // VM 有 IP 即可作为 SSH 目标接入装机向导（凭据取创建时记录的账号密码）
+        if !vm.ip.is_empty() && ui.small_button("＋ 装机").on_hover_text("把此 VM 加入机器列表：之后在向导里对它探测/换源/装 Docker/K8s（凭据取创建时记录的账号密码，无需先去「记录凭据」保存）").clicked() {
             match add_machine_for_vm(app, host, vm) {
                 Ok(id) => {
                     app.selected = Some(id.clone());
@@ -625,6 +644,54 @@ mod tests {
         m.jump_via = jump.map(|j| j.to_string());
         m.auth = AuthMethod::Password { password: "x".into() };
         m
+    }
+
+    #[test]
+    fn vm_install_cred_prefers_created_cred_then_notes() {
+        // 「＋装机」曾被砍成只读宿主机备注：kvm-create 新版把密码只记进 vm_created_creds
+        // （不写备注，见 app.rs apply_vm_pass），导致创建完直接点「＋装机」报"没有登录密码记录"，
+        // 必须先去「记录凭据」点一次保存。这里锁定新优先级：创建记录 > 备注旧行 > None。
+        use crate::model::{AppState, VmCreatedCred};
+        let mut st = AppState::default();
+        let mut host = Machine::new("host", "192.168.40.241");
+        host.id = "h".into();
+        // 新版：kvm-create 只把凭据记进 vm_created_creds，用户名是脚本实际注入的（未必 ubuntu）
+        st.vm_created_creds.push(VmCreatedCred {
+            host_machine_id: "h".into(),
+            vm_name: "vm1".into(),
+            username: "admin".into(),
+            password: "p1".into(),
+            password_in_keychain: false,
+        });
+        assert_eq!(
+            resolve_vm_install_cred(&st, &host, "vm1"),
+            Some(("admin".into(), "p1".into()))
+        );
+        // 创建记录优先于备注（备注里留着旧值也不能盖掉真实注入的凭据）
+        host.notes = "[VM 随机密码] vm=vm1 pass=old（2025-01-01）\n".into();
+        assert_eq!(
+            resolve_vm_install_cred(&st, &host, "vm1"),
+            Some(("admin".into(), "p1".into()))
+        );
+        // 旧版兜底：只写宿主机备注（新格式带 vm= 段；更旧格式无 vm= 段）
+        let mut host2 = Machine::new("host2", "192.168.40.242");
+        host2.id = "h2".into();
+        host2.notes = "[VM 随机密码] vm=vm1 pass=old（2025-01-01）\n".into();
+        assert_eq!(
+            resolve_vm_install_cred(&st, &host2, "vm1"),
+            Some(("ubuntu".into(), "old".into()))
+        );
+        host2.notes = "[VM 随机密码] legacy（2024-01-01）\n".into();
+        assert_eq!(
+            resolve_vm_install_cred(&st, &host2, "vm1"),
+            Some(("ubuntu".into(), "legacy".into()))
+        );
+        // 同宿主机别的 VM：创建记录不串用，备注行带 vm= 段也不串用 → None
+        assert_eq!(resolve_vm_install_cred(&st, &host, "vm9"), None);
+        // 完全无凭据的宿主机 → None（「＋装机」提示去「记录凭据」）
+        let mut host3 = Machine::new("host3", "192.168.40.243");
+        host3.id = "h3".into();
+        assert_eq!(resolve_vm_install_cred(&st, &host3, "vm1"), None);
     }
 
     #[test]

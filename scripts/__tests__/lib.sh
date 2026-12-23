@@ -25,6 +25,16 @@ STUB_DIR="$TMP_DIR/stubs"
 mkdir -p "$STUB_DIR"
 export PATH="$STUB_DIR:$PATH"
 
+# 全局 no-op sleep：被测脚本里的 sleep（verify_containerd_cri 失败重试 ×10、
+# restart_services 的 sleep 2 等）在测试里没有等待价值——真 sleep 会让失败路径
+# 的用例每条白烧 10~20 秒，是全量套件在 Git Bash 上要跑几分钟的大头之一。
+# 个别测试需要定制 sleep 行为时，再用自己的 stub 覆盖（同目录，后写的生效）。
+cat > "$STUB_DIR/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$STUB_DIR/sleep"
+
 PASS=0
 FAIL=0
 CURRENT=""

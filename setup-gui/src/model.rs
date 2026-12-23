@@ -66,6 +66,12 @@ pub struct HealthReport {
     pub proxy_ok: bool,
     /// 机器自身配置了代理（环境变量 / apt 配置 / /etc/environment）
     pub has_proxy_env: bool,
+    /// dockerd 的代理 drop-in 已写入（/etc/systemd/system/docker.service.d/proxy.conf）；
+    /// Docker 组「容器代理配置」卡「无需执行」徽章的判定依据
+    pub docker_proxy_dropin: bool,
+    /// containerd 的代理 drop-in 已写入（/etc/systemd/system/containerd.service.d/proxy.conf）；
+    /// K8s 组「容器代理配置」卡「无需执行」徽章的判定依据
+    pub containerd_proxy_dropin: bool,
     pub detail: String,
     pub checked_at: String,
 }
@@ -146,6 +152,26 @@ pub struct ProbeReport {
 impl ProbeReport {
     pub fn mirror_is_domestic(&self) -> bool {
         self.mirror_kind == "domestic"
+    }
+
+    /// containerd 版本是否 ≥ min_major.min_minor（kubeadm 需要 CRI v1，门槛 1.7）。
+    /// 版本串形如 "containerd github.com/containerd/containerd v2.2.1 <hash>"，取第 3 段；
+    /// 未装/格式不符返回 false（此时「安装 containerd」卡不应标「已安装」）
+    pub fn containerd_version_at_least(&self, min_major: u32, min_minor: u32) -> bool {
+        let ver = self
+            .containerd_version
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or("")
+            .trim_start_matches('v');
+        let mut seg = ver.split('.');
+        let (Some(major), Some(minor)) = (seg.next(), seg.next()) else {
+            return false;
+        };
+        match (major.parse::<u32>(), minor.parse::<u32>()) {
+            (Ok(ma), Ok(mi)) => ma > min_major || (ma == min_major && mi >= min_minor),
+            _ => false,
+        }
     }
 
     /// 摘要："源: 官方(未换)" / "源: 已国内(阿里云)" / "源: <域名>"

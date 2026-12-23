@@ -100,10 +100,10 @@ t_functions() {
         assert_eq 0 "$?" "$prod function set == fragment function set"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 40 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 40 functions"
-    assert_eq 43 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 43 functions"
+    assert_eq 45 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 45 functions"
+    assert_eq 48 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 48 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
-        assert_eq 82 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 82 functions"
+        assert_eq 84 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 84 functions"
     fi
 }
 
@@ -112,11 +112,11 @@ t_top_level() {
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         if [ "$t" = deb ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO CNI_URL CALICO_URL HEARTBEAT_INTERVAL DOCKER_APT_KEYRING DOCKER_APT_SOURCES"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL HEARTBEAT_INTERVAL DOCKER_APT_KEYRING DOCKER_APT_SOURCES"
         elif [ "$t" = rhel ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO CNI_URL CALICO_URL"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL"
         else
-            vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE"
+            vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN KVM_ENV_PROXY_FILE VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE"
         fi
         # 每个产物只 source 一次，由子 bash 汇总输出；逐变量起 bash -c 在 Git Bash 下很贵
         # shellcheck disable=SC2086  -- vars 为空格分隔名单
@@ -193,7 +193,7 @@ t_static_fragments() {
         assert_eq 0 "$count" "VERSION not defined in fragment $(basename "$f")"
     done
     local v
-    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO CNI_URL CALICO_URL; do
+    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL; do
         count="$(grep -rc "^$v=" "$SRC"/template-*.tpl "$SRC"/*.sh | awk -F: '{s+=$2} END{print s+0}')"
         assert_eq 1 "$count" "$v defined exactly once across templates and fragments"
     done

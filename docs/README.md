@@ -96,7 +96,7 @@ GUI 解析后覆盖退出码推导的结果；未打标按退出码兜底（0=ok
 
 ## k8s-ops.sh 子命令（v1.1，GUI 已封装为步骤，order 240+）
 
-装机/进集群在 setup-deb/rhel（k8s → runtime → init → cni → join），集群跑起来之后的
+装机/进集群在 setup-deb/rhel（k8s → containerd-install → containerd-config → init → cni → join），集群跑起来之后的
 day-2 运维在本脚本——与发行版无关，单文件，deb/rhel 通用：
 
 ```

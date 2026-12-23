@@ -45,7 +45,8 @@ sudo bash setup-proxy.sh apply
 sudo bash setup-deb.sh mirror 1          # 或 setup-rhel.sh mirror 1
 sudo bash setup-deb.sh docker 1
 sudo bash setup-deb.sh k8s -k 1.37
-sudo bash setup-deb.sh runtime           # containerd 配置，必做
+sudo bash setup-deb.sh containerd-install && sudo bash setup-deb.sh containerd-config   # containerd 安装 + 配置，必做
+sudo bash setup-deb.sh precheck          # init 前只读环境预检（仓库/CRI/pause/代理）
 
 # 5. 初始化控制面 / 装 CNI / 加入节点
 sudo bash setup-deb.sh init -a <本机IP> -c 10.244.0.0/16
@@ -76,8 +77,8 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 | 组件 | 当前基线 | 说明 |
 |---|---|---|
 | Kubernetes | 默认 `1.37`，窗口 `[1.36, 1.37, 1.38]` | pkgs.k8s.io 只保留最近 3 个 minor；窗口滑动需抬 `K8S_SERIES_DEFAULT` |
-| containerd | ≥ `1.7`，K8s 1.36+ 要求 ≥ `2.0` | 支持 config v2（1.x）与 v3（2.x），v3 需先清 `config_path` 再配 mirrors |
-| pause | `3.10` | 与 kubeadm 要求一致，runtime 会预拉并双注册 |
+| containerd | ≥ `1.7`，K8s 1.36+ 要求 ≥ `2.0` | 支持 config v2（1.x）与 v3（2.x），统一启用 `config_path = /etc/containerd/certs.d`；旧式 `registry.mirrors` 由 `containerd-config` 自动迁移到 `certs.d` 后移除（2.x 中两者不共存） |
+| pause | `3.10` | 与 kubeadm 要求一致，`containerd-config` 会预拉并双注册 |
 | calico | `v3.33.0` | CIDR 解注释兼容已内置 |
 | flannel | master 清单 + 三源回退 | 镜像两代域名已做 sed 兼容；`/opt/cni/bin` 由 `cni_binaries()` 兜底 |
 | registry | `registry:3.1.4` | 2.8 已 EOL；`REGISTRY_IMAGE` 可覆盖 |
@@ -111,7 +112,7 @@ bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh 
 | `export.sh` | 按清单导出镜像 tar → 生成校验文件 → 打成完整包 | 源机 |
 | `import.sh` | 校验各组交来的包 → `docker load` →（可选）push 到 registry/Harbor | 汇总机 |
 | `setup-registry.sh` | **部署内网私服**（registry:3 托管 / registry:3 缓存 / Harbor 三选一或并存） | 汇总机/服务器 |
-| `setup-registry-client.sh` | 各机器自动配 daemon.json 接入私服（insecure-registries，可选 registry-mirrors） | 所有要用私服的机器 |
+| `setup-registry-client.sh` | 各机器配置 daemon.json 与 containerd hosts.toml 接入私服/加速器（insecure-registries + 可选 registry-mirrors），含 `probe` 探测 | 所有要用私服的机器 |
 | `push-images.sh` | 本机已有镜像直接打 tag + push 到私服（不走备份包） | 有镜像的任意内网机器 |
 | `sync-images.sh` | **一步入私服**（skopeo）：本机镜像直推 / 缺失从公网仓到仓补拉 / 反向 ssh 收集源机镜像，支持 `--namespace` 仓库前缀 | 源机（push）/ 汇总机（pull） |
 
@@ -214,13 +215,67 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 
 #### 7.5.2 客户端接入（各组机器，各跑一次）
 
+**两个配置面完全独立，先分清**（`--target` 参数）：
+
+| 配置面 | 参数 | 写到哪 | 谁在读 |
+|--------|------|--------|--------|
+| Docker | `--target docker` | `/etc/docker/daemon.json` 的 `insecure-registries` / `registry-mirrors` | `docker pull` / compose |
+| containerd | `--target containerd` | `/etc/containerd/certs.d/<host>/hosts.toml` | kubelet / `crictl` / Pod 镜像 |
+| 两边 | `--target both`（默认） | 上述两处都写 | 两者各读各的，不互通 |
+
+**两件独立的事，也别混**：
+
+| 配置 | 命令参数 | 什么时候生效 |
+|------|----------|--------------|
+| 私服地址（直连） | 位置参数 `<地址>`（可加 `--https` / `--self-signed`） | 只有镜像名**带该私服前缀**时才走它（如 `192.168.40.9:5000/redis:7`）。HTTP 私服写 `insecure-registries` + `certs.d/<地址>/hosts.toml`；**受系统 CA 信任的 HTTPS 私服用 `--https`，不加入 `insecure-registries`**；自签 HTTPS 用 `--self-signed`（containerd 写 `skip_verify = true`） |
+| docker.io mirror | `--mirror <地址>` | 只有 `docker.io` 镜像（`nginx`、`docker.io/flannel/flannel`）透明走缓存/加速器；`quay.io` 等其它源不受影响。写 `registry-mirrors` + `certs.d/docker.io/hosts.toml`；**`http://` 的 mirror 会自动把 `host:port` 补进 `insecure-registries`**（否则 Docker 报 `server gave HTTP response to HTTPS client`） |
+
+常用示例（三种场景选一种）：
+
 ```bash
-sudo bash setup-registry-client.sh 192.168.40.9:5000                        # 只接托管私服
+# 场景 A（推荐标准布局）：5000 存储私服（可 push）+ 5001 docker.io 缓存
 sudo bash setup-registry-client.sh 192.168.40.9:5000 --mirror 192.168.40.9:5001 --restart
-sudo bash setup-registry-client.sh --mirror --restart                       # 只配公共加速器（不给私服地址）
+
+# 场景 B：只有一个 5000 容器、且它本身就是 docker.io 代理缓存
+#           （REGISTRY_PROXY_REMOTEURL=https://docker.1ms.run，类似 setup-registry.sh cache）
+#           同一地址既当前缀私服又当 docker.io mirror；只想要透明缓存可省掉前面的地址
+sudo bash setup-registry-client.sh --target docker --mirror 192.168.40.91:5000 --restart
+sudo bash setup-registry-client.sh --target containerd --mirror 192.168.40.91:5000 --restart
+
+# 场景 C：不搭内网私服，只配公共加速器
+#          --mirror 不带值 -> 脚本常量 ACCELERATOR_DEFAULT（GUI「设置 → 镜像加速器」在上传时注入）
+sudo bash setup-registry-client.sh --mirror --restart
+sudo bash setup-registry-client.sh --mirror https://docker.1ms.run --restart   # 临时指定/覆盖
+
+# 场景 D：可信 HTTPS 私服（证书由系统 CA 签发，不需要 insecure-registries）
+sudo bash setup-registry-client.sh --https registry.internal:5000 --restart
 ```
 
-自动把私服地址合并进 `/etc/docker/daemon.json`（`insecure-registries`，已有配置不覆盖，改前备份到 `/var/backups/docker-registry-client/`）；**containerd（K8s 节点）同步写 `/etc/containerd/certs.d/` 的 hosts.toml**——daemon.json 对 kubelet 无效，K8s 节点必须靠它。`--mirror` 不带值时用脚本常量 `ACCELERATOR_DEFAULT`（公共加速器，可逗号/空格分隔多个按序回退；GUI「设置 → 镜像加速器」在上传脚本时注入该常量）。`insecure-registries`/`registry-mirrors`/hosts.toml 要重启 docker（和 containerd）才生效——脚本默认只提示、加 `--restart` 才自动重启（会打断运行中的容器）。Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
+- 地址和 `--mirror` 都支持多个（空格或逗号分隔）；多个 mirror 按顺序回退（前一个失败才试后一个）。
+- 改前都会备份（`/var/backups/docker-registry-client/<时间>/`、`hosts.toml.bak.<时间>`）；`--restart` 只重启本次 `--target` 涉及的服务，默认只提示（会打断运行中的容器）。
+- `certs.d/*/hosts.toml` 只有在 containerd 的 `config_path` 非空时才生效。本工具集「配置 containerd」（`containerd-config`）已统一启用 `config_path = /etc/containerd/certs.d`（1.x/2.x 同机制），并把旧式 `registry.mirrors` 迁移到 `certs.d`（2.x 中两者互斥）；脚本检测到空值会打印警告。
+- `--target containerd` 且带 `--mirror` 时还会写 `certs.d/registry.k8s.io/hosts.toml` 阿里云兜底映射（已有文件不覆盖），与 `docker.io` 镜像源同属「设置公共加速器」职责。
+
+**先后/重复执行怎么算（覆盖还是合并）**：
+
+- **私服地址：累加合并**。`insecure-registries` 与 `certs.d/<地址>/hosts.toml` 按地址分别保存；多次执行、不同入口执行互不覆盖；同一地址重跑只重写它自己那份（旧文件有 `.bak` 备份）。
+- **docker.io mirror：整份替换**。每次带 `--mirror` 的执行，会把 `registry-mirrors` 和 `certs.d/docker.io/hosts.toml` 一起替换为这一次的 mirror 列表（**最后一次为准**，旧值有备份）；**不带 `--mirror` 的执行完全不动 mirror 配置**。所以「设置私服接入」和「设置公共加速器」先后执行，结果 = 私服地址都保留 + mirror 以最后一次带 `--mirror` 的入口为准，互不冲掉。
+- **`remove` 精确移除**：`remove <私服地址> --mirror <mirror 地址>` 只删指定项（含 HTTP mirror 自动补的 `insecure` 条目），其他私服/mirror 保留；最后一个 mirror 删掉后 `certs.d/docker.io/hosts.toml` 清理、`registry-mirrors` 键删除。
+
+GUI 对应入口（0.1 版四张简单卡片 + 一张高级卡片）：
+
+- **装机向导 → Docker**（固定 `--target docker`，绝不碰 containerd）：
+  - 「设置私服接入（只改 Docker）」= 只写 `daemon.json` 的 `insecure-registries`（可选 HTTP / 可信 HTTPS / 自签 HTTPS），**不改 `docker.io`、不碰 containerd**。
+  - 「设置公共加速器（只改 Docker）」= 只写 `daemon.json` 的 `registry-mirrors`；`http://` 地址自动补 `insecure-registries`。地址留空用「设置 → 镜像加速器」列表。
+- **装机向导 → K8s 集群**（containerd 四步，职责互不重叠）：
+  1. 「安装 containerd」：只装/升级到 >= 1.7（< 1.7 标红 `[ERROR]` 提示并升级 `containerd.io`）。
+  2. 「配置 containerd」（动作 `containerd-config`）：启用 `config_path`、迁移旧式 `registry.mirrors` 到 `certs.d`、`SystemdCgroup=true`、pause 对齐与预拉、CRI 校验。**常规不写任何 `hosts.toml`（仅旧式迁移时写缺失文件）、不写代理 drop-in**。pause 预拉由 ctr 客户端出网（脚本自 `/etc/environment` 现读代理注入，需先跑「代理接入 apply」）；CRI/kubelet 拉镜像走 daemon，无直连网络时 drop-in（「容器代理配置」卡）要在拉镜像前就位。
+  3. 「设置私服接入（只改 containerd）」= 只写 `certs.d/<地址>/hosts.toml`。
+  4. 「设置公共加速器（只改 containerd）」= 写 `certs.d/docker.io/hosts.toml` 与 `certs.d/registry.k8s.io/hosts.toml`（阿里云兜底映射，已有不覆盖）；须在「配置 containerd」之后执行，缺 docker.io mirror 时 `init-precheck` 报 `[fail]`。
+  - 代理：**基础环境 → 代理接入 apply** 只配 apt/dnf 拿包与 `/etc/environment`；容器要出网时跑 **Docker 组 / K8s 集群组的「容器代理配置」卡**（order 41/59，紧跟安装步骤，分别执行 `setup-proxy.sh docker` / `containerd`）。只连内网私服的机器无需跑容器代理动作。
+- **镜像备份 → 客户端: 接入私服配置** = 高级全量入口：可选 `--target` 配置面、配置/show/remove、私服协议、多私服地址、多 mirror、重启；与向导卡片共用同一套写入函数，增量不冲突。
+
+> Harbor 若用非真实域名，每台机器还需在 `/etc/hosts` 加解析。
 
 #### 7.5.3 推镜像进私服（三种方式）
 
@@ -270,7 +325,7 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 ./import.sh registry [目录] [URL]  # load + push 到 registry 私服
 ./import.sh harbor [目录] [URL]    # load + push 到 Harbor
 ./setup-registry.sh host|cache|harbor  # 部署私服（show/test/remove 管理）
-./setup-registry-client.sh <地址> [--mirror <缓存地址>] [--restart]  # 客户端接入私服
+./setup-registry-client.sh [<私服地址...>] [--mirror <地址...>] [--target docker|containerd|both] [--https|--self-signed] [--restart]
 ./push-images.sh <私服地址> [镜像...]  # 本机镜像直推私服（缺省按 images.txt）
 ./sync-images.sh push <私服地址> [镜像...|--all] [--pull-missing] [--namespace <ns>]  # skopeo 一步直推
 ./sync-images.sh pull [user@]源机 [镜像...] [--namespace <ns>]  # 私服机反向收集源机镜像（ssh 免密）

@@ -15,7 +15,9 @@
 #   sudo bash setup-rhel.sh mirror [1|2|3|域名]    # 基础仓库换国内镜像
 #   sudo bash setup-rhel.sh docker [1|2|3|域名] [--test]   # 装 Docker CE
 #   sudo bash setup-rhel.sh k8s [-k 1.34]          # 装 kubelet/kubeadm/kubectl
-#   sudo bash setup-rhel.sh runtime                # containerd 配置(必做!)
+#   sudo bash setup-rhel.sh containerd-install     # 安装/升级 containerd >= 1.7
+#   sudo bash setup-rhel.sh containerd-config      # containerd 配置(certs.d 开关, 必做!)
+#   sudo bash setup-rhel.sh precheck               # init 前只读环境预检(仓库/CRI/pause/代理)
 #   sudo bash setup-rhel.sh init [-a IP] [-c CIDR] [--hostname NAME]
 #                                  [--disable-swap] [--disable-firewall] [--selinux-permissive]
 #   sudo bash setup-rhel.sh cni [flannel|calico] [-c CIDR]   # flannel 默认; 网段自动读集群
@@ -25,7 +27,7 @@
 # RHEL 系和 apt 系的三条通道对照:
 #   apt 源          -> /etc/yum.repos.d/*.repo (dnf)
 #   容器镜像仓库     -> containerd sandbox + --image-repository (同 apt 系)
-#   出网代理         -> /etc/environment 的 http(s)_proxy (setup-proxy.sh 同款)
+#   出网代理         -> setup-proxy.sh apply（/etc/environment）；容器守护进程按需跑 docker/containerd 动作
 #
 # 注意:
 #   * firewalld/SELinux 是 RHEL 系默认开启的，init 时需要显式放行或关闭

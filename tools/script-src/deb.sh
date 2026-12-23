@@ -56,6 +56,11 @@ use_apt_proxy() {
     fi
 }
 
+# precheck 的下载代理来源：apt 配置里的代理（与 use_apt_proxy 同源）
+precheck_load_proxy() {
+    PRECHECK_PROXY=$(apt_proxy_url || true)
+}
+
 # 可能耗时的命令（apt 下载/安装）：后台执行 + 增量回显输出 + 周期性心跳。
 # GUI 看门狗在长时间无输出时会误判卡死并杀任务，静默的 apt 安装必须持续产出日志。
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
@@ -380,7 +385,7 @@ do_k8s() {
 
     echo ""
     echo "[ok] kubelet/kubeadm/kubectl + cri-tools installed (versions held)"
-    echo "Next: sudo bash $0 runtime"
+    echo "Next: sudo bash $0 containerd-install && sudo bash $0 containerd-config"
 }
 
 # ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
@@ -528,7 +533,7 @@ ensure_containerd() {
         echo "distro containerd unavailable; trying containerd.io from docker-ce repo ..."
     fi
 
-    # 回退/升级 docker-ce 源：do_runtime 不负责探测发行版，缺 DIST/CODENAME 时这里补一次
+    # 回退/升级 docker-ce 源：do_containerd_install 不负责探测发行版，缺 DIST/CODENAME 时这里补一次
     if [ -z "${DIST:-}" ] || [ -z "${CODENAME:-}" ]; then
         detect_distro
     fi
@@ -550,14 +555,29 @@ ensure_containerd() {
     echo "[ok] installed containerd.io from docker-ce repo ($(containerd_version))"
 }
 
-# ---------- runtime: containerd 配置 ----------
-do_runtime() {
+# ---------- containerd-install: 只负责安装/升级 containerd >= 1.7 ----------
+do_containerd_install() {
     need_root "$@"
+    if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
+        echo "[ERROR] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+    fi
     ensure_containerd
+    echo "[ok] containerd $(containerd_version) ready (>= 1.7)"
+}
 
+# ---------- containerd-config: containerd 配置（certs.d 机制；不负责安装、代理 drop-in、镜像源） ----------
+do_containerd_config() {
+    need_root "$@"
+    command -v containerd >/dev/null 2>&1 \
+        || die "containerd not found - run 'containerd-install' first"
+    containerd_version_ok \
+        || die "containerd $(containerd_version) is too old for CRI v1 (need >= 1.7) - run 'containerd-install' first"
+
+    local cfg="/etc/containerd/config.toml"
+    local certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
     local backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p /etc/containerd "$backup_dir"
-    [ -f /etc/containerd/config.toml ] && cp -a /etc/containerd/config.toml "$backup_dir/" || true
+    mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
+    [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
 
     # 确定 kubeadm 该版本要求的 pause 镜像（如 registry.k8s.io/pause:3.10.2）：
     # containerd 2.x 用 pinned_images.sandbox、1.x 用 sandbox_image；若配置里还是
@@ -571,76 +591,44 @@ do_runtime() {
     fi
     pause_src=$(printf '%s' "$pause_ref" | sed 's#^registry.k8s.io#registry.aliyuncs.com/google_containers#')
 
-    # 从 containerd 默认模板生成，再改几处:
-    #   SystemdCgroup=true -> 与 kubelet 的 cgroup 驱动一致(kubeadm 硬要求)
-    #   sandbox/pinned sandbox -> 与 kubeadm 需要的 pause 版本对齐（1.x/2.x 字段名不同）
-    containerd config default > /etc/containerd/config.toml
-    # 某些发行版/旧模板会显式禁用 CRI 插件（disabled_plugins = ["cri"]），
-    # 会让 kubeadm 报 unknown service runtime.v1.RuntimeService；强制清空禁用列表
-    sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' /etc/containerd/config.toml
-    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' /etc/containerd/config.toml
-    sed -i -E "s#^([[:space:]]*sandbox_image[[:space:]]*=[[:space:]]*).*#\1\"$pause_ref\"#" /etc/containerd/config.toml
-    sed -i -E "s#^([[:space:]]*sandbox[[:space:]]*=[[:space:]]*).*#\1'$pause_ref'#" /etc/containerd/config.toml
-
-    # kubeadm init/join 会把 sandbox/pinned sandbox 改写成 registry.k8s.io/<pause>（Google 制品库，
-    # 内网代理到不了）——给 registry.k8s.io 配 aliyun 映射，改写后的拉取也落到可达仓库
-    plugin_key='io.containerd.grpc.v1.cri'
-    grep -q 'io.containerd.cri.v1.images' /etc/containerd/config.toml && plugin_key='io.containerd.cri.v1.images'
-    fix_containerd_v3_mirror_conflict /etc/containerd/config.toml
-    grep -q 'registry.mirrors."registry.k8s.io"' /etc/containerd/config.toml || cat >> /etc/containerd/config.toml <<EOF
-
-[plugins."$plugin_key".registry.mirrors."registry.k8s.io"]
-  endpoint = ["https://registry.aliyuncs.com/google_containers"]
-EOF
-    configure_docker_hub_mirror /etc/containerd/config.toml "$plugin_key"
-
-    # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
-    # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
-    # ctr 的拉取需要代理环境变量（containerd 进程有 drop-in，但 ctr 是独立进程）
-    if command -v ctr >/dev/null 2>&1 && [ -n "$pause_src" ]; then
-        local pp
-        pp=$(apt_proxy_url)
-        [ -n "$pp" ] && export http_proxy="$pp" https_proxy="$pp"
-        ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1 || \
-            ctr -n k8s.io images pull "$pause_src" >/dev/null 2>&1 || true
-        if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
-            [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
-                ctr -n k8s.io images tag "$pause_src" "$PAUSE_IMAGE" >/dev/null 2>&1 || true
-            echo "[ok] pause pre-pulled and tagged: $pause_ref"
-        else
-            echo "[warn] pause pre-pull failed (tag $pause_ref); kubelet may fail to start control-plane pods" >&2
-        fi
+    # 增量配置：已有 config.toml 只修必要字段，不整份覆盖（保护用户自定义项）。
+    # 没有则先生成默认模板；旧式 registry.mirrors 先迁移到 certs.d 再移除，
+    # 并启用 config_path（2.x 中两者互斥，否则 CRI 插件报错）。
+    if [ ! -f "$cfg" ]; then
+        containerd config default > "$cfg"
     fi
+    sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' "$cfg"
+    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' "$cfg"
+    sed -i -E "s#^([[:space:]]*sandbox_image[[:space:]]*=[[:space:]]*).*#\1\"$pause_ref\"#" "$cfg"
+    sed -i -E "s#^([[:space:]]*sandbox[[:space:]]*=[[:space:]]*).*#\1'$pause_ref'#" "$cfg"
+    migrate_containerd_mirrors "$cfg" "$certs_dir"
+    enable_containerd_certs_d "$cfg" "$certs_dir"
 
-    # 容器镜像拉取走 containerd(CRI)，不认 apt 的代理——有代理时注入 systemd
-    # drop-in（EnvironmentFile 引用 /etc/environment，见 setup-rhel.sh 同款注释），
-    # 否则 kubeadm init 拉控制面镜像会 i/o timeout。
-    # deb 的代理源是 apt 配置：先把代理写进 /etc/environment 供 EnvironmentFile 用
-    local p
-    p=$(apt_proxy_url)
-    if [ -n "$p" ]; then
-        mkdir -p /etc/systemd/system/containerd.service.d
-        touch /etc/environment
-        grep -Eq '^https_proxy=' /etc/environment || \
-            printf 'http_proxy="%s"\nhttps_proxy="%s"\n' "$p" "$p" >> /etc/environment
-        cat > /etc/systemd/system/containerd.service.d/proxy.conf <<EOF
-[Service]
-EnvironmentFile=-/etc/environment
-EOF
-        systemctl daemon-reload
-        echo "[ok] containerd proxy -> /etc/systemd/system/containerd.service.d/proxy.conf (from /etc/environment)"
-    fi
+    # 镜像源（certs.d/docker.io、certs.d/registry.k8s.io）全部由「设置公共加速器」写，
+    # 这里只负责把 config_path 开关和基础参数配好；仅旧式 registry.mirrors 迁移时会写缺失的
+    # hosts.toml。CRI 拉镜像（kubelet）走 containerd daemon——daemon 不读当前 shell 的
+    # export，代理 drop-in 由 K8s 组「容器代理配置」卡（setup-proxy.sh containerd）显式写入；
+    # 而 pause 预拉走 ctr 客户端（prepull_pause_image 自己从 /etc/environment 注入代理），
+    # 两条出网通道不同、依赖也不同。
 
+    # 先让新配置重启生效，再预拉 pause：预拉由 ctr 客户端出网（见 prepull_pause_image），
+    # 不依赖 daemon 的 drop-in；drop-in 是给 CRI（kubelet）后续拉镜像用的
     systemctl daemon-reload || true
     systemctl enable containerd >/dev/null 2>&1 || true
     systemctl restart containerd
+    verify_containerd_cri || exit 1
+
+    # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
+    # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
+    prepull_pause_image "$pause_ref" "$pause_src"
+
     if systemctl is-active --quiet docker; then
         systemctl restart docker
         echo "(docker restarted to re-attach to containerd)"
     fi
-    verify_containerd_cri || exit 1
-    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$pause_ref"
-    echo "Next: sudo bash $0 init"
+    echo "[ok] containerd configured: SystemdCgroup=true, sandbox=$pause_ref, certs.d=$certs_dir"
+    echo "Next: '设置公共加速器' (必做, 配 docker.io mirror) / '设置私服接入' (按需),"
+    echo "      proxy apply + 'bash setup-proxy.sh containerd' (only if containers need outbound net), then: sudo bash $0 init"
 }
 
 # 关 swap：本次 swapoff + fstab 注释；桌面版 Ubuntu/Fedora 系会用 zram-generator 造
@@ -686,7 +674,7 @@ do_init() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
-    verify_containerd_cri || die "containerd CRI is not ready - run: sudo bash $0 runtime first"
+    verify_containerd_cri || die "containerd CRI is not ready - run: sudo bash $0 containerd-config first"
     local advertise="" cidr="10.244.0.0/16" disable_swap=0 hostname=""
     while [ $# -gt 0 ]; do
         case $1 in
@@ -743,7 +731,7 @@ do_init() {
     echo "[ok] control plane initialized. Next:"
     echo "  1) sudo bash $0 cni        (install CNI: flannel | calico)"
     echo "  2) kubectl get nodes       (Ready after CNI is up)"
-    echo "  3) workers: run k8s + runtime on them (docker optional), then: sudo bash $0 join"
+    echo "  3) workers: run k8s + containerd-install + containerd-config on them (docker optional), then: sudo bash $0 join"
 }
 
 do_cni() {
@@ -852,7 +840,7 @@ do_join() {
     need_root "$@"
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
-    echo "Run this ON EACH WORKER node (workers need: k8s + runtime first; docker optional):"
+    echo "Run this ON EACH WORKER node (workers need: k8s + containerd-install + containerd-config first; docker optional):"
     kubeadm token create --print-join-command
 }
 
@@ -906,8 +894,10 @@ Usage: sudo bash setup-deb.sh <action> [options]
   kernel-update          upgrade the kernel meta packages (REBOOT required)
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
   k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
-  runtime                install containerd if missing + configure it (SystemdCgroup + China pause image)
+  containerd-install     install/upgrade containerd >= 1.7 (CRI v1; no config change)
+  containerd-config      configure containerd (config_path + SystemdCgroup + China pause; hosts.toml only on legacy migration)
   node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
+  precheck               read-only environment check before init (CRI/pause/registry/proxy/swap)
   init [-a IP] [-c CIDR] [--hostname N] [--disable-swap]   initialize the control plane
   cni [flannel|calico]   apply CNI (default flannel; calico = NetworkPolicy)
   join                   print worker join command
@@ -917,7 +907,7 @@ Usage: sudo bash setup-deb.sh <action> [options]
 
 Supported: Ubuntu 18.04+ / Debian 11+ (apt family)
 Typical single-node flow:
-  mirror -> k8s -> runtime -> init -> cni -> status   (add docker only if you need Docker)
+  mirror -> k8s -> containerd-install -> containerd-config -> (mirrors/proxy) -> init -> cni -> status
 EOF
 }
 
@@ -933,8 +923,10 @@ main() {
         kernel-update) do_kernel_update "$@" ;;
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
-        runtime) do_runtime "$@" ;;
+        containerd-install) do_containerd_install "$@" ;;
+        containerd-config) do_containerd_config "$@" ;;
         node-prep) do_node_prep "$@" ;;
+        precheck) do_precheck ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;
         join)    do_join ;;

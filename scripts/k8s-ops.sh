@@ -2,8 +2,8 @@
 # ============================================================
 # k8s-ops.sh —— Kubernetes 集群 day-2 运维工具
 #
-# 装机/进集群那半条链在 setup-deb.sh / setup-rhel.sh（k8s/runtime/
-# init/cni/join/reset）；本脚本管集群跑起来之后的日常运维。
+# 装机/进集群那半条链在 setup-deb.sh / setup-rhel.sh（k8s/containerd-install/
+# containerd-config/init/cni/join/reset）；本脚本管集群跑起来之后的日常运维。
 # 与发行版无关（只在 kubectl/kubeadm/etcdctl 层面操作），deb/rhel 通用，
 # 所以独立成文件而不是塞进两个家族脚本。
 #
@@ -29,7 +29,7 @@
 #   sudo bash k8s-ops.sh help
 #
 # 新集群的典型节奏:
-#   装机: setup-deb/rhel 的 k8s -> runtime -> init -> cni -> join
+#   装机: setup-deb/rhel 的 k8s -> containerd-install -> containerd-config -> init -> cni -> join
 #   日常: status 巡检 -> 定期 etcd-backup -> certs-check 临期前 certs-renew
 #   升级: upgrade-plan -> upgrade-control -> 逐台 worker upgrade-node
 #

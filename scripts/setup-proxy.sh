@@ -18,10 +18,11 @@
 #   等环境变量类工具       | /etc/environment（PAM 级），sudo 也生效——
 #                         | 普通 export 在 sudo 下会被丢弃
 #   docker 守护进程        | /etc/systemd/system/docker.service.d/proxy.conf
-#                         | （覆盖 docker pull/push；不含 docker CLI）
+#                         | （由本脚本 docker 动作引用 /etc/environment 并重启 docker，
+#                         |   覆盖 docker pull/push；不含 docker CLI；按需显式执行）
 #   containerd（CRI 拉镜像）| /etc/systemd/system/containerd.service.d/proxy.conf
-#                         | （由 setup-rhel/deb.sh 的 runtime 子命令按本脚本
-#                         |   写入的 apt/dnf 代理生成，kubeadm init 拉镜像走它）
+#                         | （由本脚本 containerd 动作按 /etc/environment 显式写入，
+#                         |   只连内网私服的机器可不配；kubeadm init 拉镜像走它）
 #
 # 本脚本固化了踩过的坑:
 #   * `sudo 命令` 会丢弃 export 的环境变量（env_reset）——必须用
@@ -31,19 +32,23 @@
 #     直连出去的包没有 RST，会卡好几分钟
 #
 # 用法:
-#   sudo bash setup-proxy.sh [apply|docker|show|test|remove|help]
+#   sudo bash setup-proxy.sh [apply|docker|containerd|show|test|remove|help]
 #
-#   apply   (默认) 配置 apt 代理 + 全局环境变量
-#   docker            额外配置 docker 守护进程代理并重启 docker
+#   apply   (默认) 只配置 apt/dnf 代理 + 全局环境变量（拿包/脚本下载，不碰容器）
+#   docker            配置 docker 守护进程代理并重启 docker（按需显式执行）
+#   containerd        配置 containerd 守护进程代理并重启 containerd（按需显式执行）
 #   show              打印当前代理配置（密码自动打码）
 #   test              走代理的端到端连通性测试
 #   remove            撤销本脚本写过的所有配置
+#
+# 修订: 1.4.1 —— containerd 动作与 docker 对称：未先跑 apply（/etc/environment
+#   没有代理）时同样打印 [warn]，避免 drop-in 静默不生效
 #
 # 注意: /etc/environment 重新登录后生效；apt 立即生效。
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.2"
+VERSION="1.4.1"
 
 # 调试模式: sudo DEBUG=1 bash setup-proxy.sh <action> 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -68,6 +73,7 @@ APT_CONF="/etc/apt/apt.conf.d/95proxy"
 DNF_CONF="/etc/dnf/dnf.conf"
 ENV_FILE="/etc/environment"
 DOCKER_CONF="/etc/systemd/system/docker.service.d/proxy.conf"
+CONTAINERD_CONF="/etc/systemd/system/containerd.service.d/proxy.conf"
 TS=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/var/backups/proxy-config/$TS"
 
@@ -95,11 +101,12 @@ need_root() {
 usage() {
     echo "setup-proxy.sh v$VERSION"
     cat <<'EOF'
-Usage: sudo bash setup-proxy.sh [apply|docker|show|test|remove|help]
+Usage: sudo bash setup-proxy.sh [apply|docker|containerd|show|test|remove|help]
 
   apply   (default) configure package-manager proxy (apt on deb / dnf on rhel)
-                    + global env (/etc/environment)
-  docker            also configure docker daemon proxy and restart docker
+                    + global env (/etc/environment) ONLY; no daemon drop-ins
+  docker            configure docker daemon proxy and restart docker (explicit opt-in)
+  containerd        configure containerd daemon proxy and restart containerd (explicit opt-in)
   show              print current proxy configuration (passwords masked)
   test              end-to-end connectivity test through the proxy
   remove            undo everything this script wrote
@@ -109,10 +116,12 @@ EOF
 }
 
 # ---------- apply: 包管理器代理（apt/dnf 按家族自适应）+ 全局环境变量 ----------
+# 只负责「能上网拿包」：不预埋任何容器守护进程 drop-in——只连内网私服、不需要容器出网的
+# 机器不该被隐式开代理；需要 docker/containerd 出网时显式跑对应动作。
 do_apply() {
     need_root "$@"
     mkdir -p "$BACKUP_DIR"
-    for f in "$APT_CONF" "$DNF_CONF" "$ENV_FILE" "$DOCKER_CONF"; do
+    for f in "$APT_CONF" "$DNF_CONF" "$ENV_FILE"; do
         [ -e "$f" ] && cp -a "$f" "$BACKUP_DIR/" || true
     done
     echo "Backed up existing config -> $BACKUP_DIR"
@@ -158,24 +167,28 @@ EOF
 
     echo ""
     echo "Verify now:      bash setup-proxy.sh test"
-    echo "Docker daemon:   sudo bash setup-proxy.sh docker  (separate step!)"
+    echo "Docker daemon:   sudo bash setup-proxy.sh docker      (only if dockerd needs outbound net)"
+    echo "containerd:      sudo bash setup-proxy.sh containerd  (only if CRI needs outbound net)"
     echo "NOTE: these files contain proxy credentials in plain text;"
     echo "      tighten permissions if this machine is multi-user."
 }
 
-# ---------- docker: 守护进程级代理 ----------
+# ---------- docker: 守护进程级代理（与 containerd 对称，按需显式执行） ----------
 do_docker() {
     need_root "$@"
     if ! command -v docker >/dev/null 2>&1; then
         echo "docker is not installed yet; run this again after installing it"
         exit 0
     fi
+    if [ ! -f "$ENV_FILE" ] || ! grep -Eq '^(http_proxy|https_proxy)=' "$ENV_FILE"; then
+        echo "[warn] $ENV_FILE has no proxy config yet; run 'sudo bash $0 apply' first (otherwise dockerd will not pick up the proxy)"
+    fi
     mkdir -p "$(dirname "$DOCKER_CONF")"
+    # 与 containerd 一样用 EnvironmentFile 引用 /etc/environment：
+    # 避免 systemd 对代理密码里 %21 的 specifier 展开（Environment= 会展开 %）
     cat > "$DOCKER_CONF" <<EOF
 [Service]
-Environment="HTTP_PROXY=${PROXY_URL}"
-Environment="HTTPS_PROXY=${PROXY_URL}"
-Environment="NO_PROXY=${NO_PROXY_LIST}"
+EnvironmentFile=-/etc/environment
 EOF
     chmod 644 "$DOCKER_CONF"
     systemctl daemon-reload
@@ -184,7 +197,34 @@ EOF
     echo "[ok] docker daemon proxy -> $DOCKER_CONF"
     echo ""
     echo "Verify (should list the proxy):"
-    docker info 2>/dev/null | grep -i proxy || echo "(proxy not visible in docker info - check: systemctl status docker)"
+    docker info 2>/dev/null | grep -i proxy || echo "(proxy not visible in docker info - check: systemctl status docker / $ENV_FILE)"
+}
+
+# ---------- containerd: CRI 守护进程代理（与 docker 动作对称，显式按需执行） ----------
+do_containerd() {
+    need_root "$@"
+    if ! command -v containerd >/dev/null 2>&1; then
+        echo "containerd is not installed yet; run this again after installing it"
+        exit 0
+    fi
+    # 与 do_docker 对称：drop-in 是 EnvironmentFile 引用 /etc/environment，
+    # 没先跑 apply 时 containerd 拿不到代理，只会静默失效，必须提前点破
+    if [ ! -f "$ENV_FILE" ] || ! grep -Eq '^(http_proxy|https_proxy)=' "$ENV_FILE"; then
+        echo "[warn] $ENV_FILE has no proxy config yet; run 'sudo bash $0 apply' first (otherwise containerd will not pick up the proxy)"
+    fi
+    mkdir -p "$(dirname "$CONTAINERD_CONF")"
+    # EnvironmentFile 直接引用 /etc/environment（KEY=VALUE 格式天然兼容）：
+    # http(s)_proxy/no_proxy 大小写 Go 系都认；且避开 systemd Environment=
+    # 对 % 的 specifier 展开（代理密码 URL 编码里的 %21 会被吞）
+    cat > "$CONTAINERD_CONF" <<EOF
+[Service]
+EnvironmentFile=-/etc/environment
+EOF
+    chmod 644 "$CONTAINERD_CONF"
+    systemctl daemon-reload
+    systemctl restart containerd
+    sleep 2
+    echo "[ok] containerd daemon proxy -> $CONTAINERD_CONF"
 }
 
 # ---------- show: 当前配置状态（密码统一打码） ----------
@@ -216,7 +256,10 @@ do_show() {
     fi
     echo ""
     echo "=== $DOCKER_CONF ==="
-    if [ -f "$DOCKER_CONF" ]; then cat "$DOCKER_CONF"; else echo "  (not configured)"; fi
+    if [ -f "$DOCKER_CONF" ]; then mask_pw < "$DOCKER_CONF"; else echo "  (not configured)"; fi
+    echo ""
+    echo "=== $CONTAINERD_CONF ==="
+    if [ -f "$CONTAINERD_CONF" ]; then mask_pw < "$CONTAINERD_CONF"; else echo "  (not configured)"; fi
     echo ""
     echo "=== live check: sudo env | grep -i proxy ==="
     sudo -n env 2>/dev/null | grep -i proxy || echo "  (empty in sudo session -> /etc/environment not applied yet? re-login)"
@@ -264,6 +307,12 @@ do_remove() {
         if command -v docker >/dev/null 2>&1; then systemctl restart docker; fi
         echo "[ok] removed $DOCKER_CONF (docker restarted)"
     fi
+    if [ -f "$CONTAINERD_CONF" ]; then
+        rm -f "$CONTAINERD_CONF"
+        systemctl daemon-reload
+        if command -v containerd >/dev/null 2>&1; then systemctl restart containerd; fi
+        echo "[ok] removed $CONTAINERD_CONF (containerd restarted)"
+    fi
     echo ""
     echo "Re-login to clear proxy vars from your current session."
 }
@@ -274,6 +323,7 @@ main() {
     case "$action" in
         apply)  do_apply "$@" ;;
         docker) do_docker "$@" ;;
+        containerd) do_containerd "$@" ;;
         show)   do_show ;;
         test)   do_test ;;
         remove) do_remove "$@" ;;

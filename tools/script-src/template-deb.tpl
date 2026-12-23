@@ -12,7 +12,9 @@
 #   sudo bash setup-deb.sh docker [1|2|3|4|域名] [--test]   # 装 Docker CE
 #        1)阿里 2)清华 3)中科大 4)download.docker.com(官方)
 #   sudo bash setup-deb.sh k8s [-k 1.34]            # 装 kubelet/kubeadm/kubectl
-#   sudo bash setup-deb.sh runtime                  # containerd 配置(必做! 缺失时自动补装)
+#   sudo bash setup-deb.sh containerd-install       # 安装/升级 containerd >= 1.7
+#   sudo bash setup-deb.sh containerd-config        # containerd 配置(certs.d 开关, 必做!)
+#   sudo bash setup-deb.sh precheck                 # init 前只读环境预检(仓库/CRI/pause/代理)
 #   sudo bash setup-deb.sh init [-a IP] [-c CIDR] [--hostname NAME] [--disable-swap]
 #   sudo bash setup-deb.sh cni [flannel|calico] [-c CIDR] | join | status | reset [-y] | version | help
 #
@@ -22,7 +24,7 @@
 # 三条通道自动打通:
 #   apt 源           -> deb822 文件（国内镜像可选）
 #   GPG/文件下载      -> 自动复用 apt 已配置的代理（95proxy）
-#   docker/k8s 镜像   -> daemon 代理 + registry.aliyuncs.com/google_containers
+#   docker/k8s 镜像   -> 设置公共加速器/私服（certs.d + daemon.json）+ registry.aliyuncs.com/google_containers
 #
 # 注意: 本文件注释为中文；运行时输出保持英文，避免终端乱码
 # ============================================================

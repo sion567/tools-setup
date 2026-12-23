@@ -14,7 +14,12 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），13 套（12 套基线 654 条断言 + `gen-parity`）；
+- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），13 套（12 套基线 863 条断言 + `gen-parity`）。
+  lib.sh 装了**全局 no-op sleep 桩**（verify_containerd_cri 失败重试 ×10、restart_services 等
+  在测试里没有等待价值；个别用例要真 sleep 时在套件内覆盖，注意 `exec sleep` 必须写绝对
+  路径——桩目录在 PATH 首位，裸 `sleep` 会递归回桩自己）。run.sh 无参数时**并行**跑全部
+  套件、按文件名顺序汇总（Git Bash 进程创建很贵，串行全量要 5 分钟、并行约 2 分钟），
+  带过滤参数时串行执行。
   其中 `net-guard.bash` 保证 `setup-ip.sh` 与 `kvm-setup.sh` 的 11 个『确认/回滚』兜底原语逐字一致，
   改了一边忘另一边当场红（与 deb/rhel 两份装机脚本无关）。
 - `docs/脚本升级日程与版本兼容台账.md`：上游版本兼容面、踩坑记录、升级清单。
@@ -71,6 +76,13 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 - GUI 命令台/运维命令统一前置 `OPS_NO_PROXY` 豁免（同脚本侧 `export_kube_noproxy`）：
   SSH 会话的 no_proxy 是连接建立时的旧值，改了 /etc/environment 也不会刷新到已存会话，
   长连接跑新配置的命令必须自带豁免。
+- GUI 远端执行是 `sudo -E`（保留会话环境，见 setup-gui/src/steps/schema.rs 的 wrap_final）——
+  长连接会话的环境变量是**连接建立那一刻的快照**，「代理接入 apply」之后不会刷新，旧值会
+  原样带进脚本。因此脚本里所有出网命令一律**从 /etc/environment 现读代理**，不依赖会话
+  变量：`use_apt_proxy`（deb，读 95proxy）/ `use_env_proxy`（rhel）/ `prepull_pause_image`
+  （ctr 预拉；ctr 是客户端出网，不吃 daemon 的 drop-in）/ kvm 镜像下载路线探测
+  （`proxy_route_wget`）/ `sync-images.sh` 补拉（skopeo 同为客户端出网）。新写出网命令照此
+  办理；`ENV_PROXY_FILE`（deb/rhel/common）与 `KVM_ENV_PROXY_FILE`（kvm）可覆盖路径。
 
 ## K8s / containerd / CNI 高频坑（这个项目已经踩过）
 
@@ -104,7 +116,11 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
   若再追加 `registry.mirrors` 会校验失败（`mirrors cannot be set when config_path is provided`），
   `images` 插件 error → `io.containerd.grpc.v1.cri` 也 error → CRI 报
   `unknown service runtime.v1.RuntimeService`，而 `runtime` 插件却显示 ok。
-  必须先用 `fix_containerd_v3_mirror_conflict()` 把该段 `config_path` 清空。
+  0.1 版起统一启用 `config_path = /etc/containerd/certs.d`：`migrate_containerd_mirrors()`
+  先把旧式 `registry.mirrors` 迁移到 `certs.d/<host>/hosts.toml`（已有不覆盖），
+  `enable_containerd_certs_d()` 再移除旧 mirror 段并在现有 registry 段内写入 `config_path`
+  （`containerd-config` 动作调用，见 `tools/script-src/common.sh`）。不要再清空 `config_path` 写旧式 mirrors。
+- 自签 HTTPS 私服在 containerd `hosts.toml` 里的字段是 `skip_verify = true`（下划线，不是 `skip-verify`）。
 - **不要用 `ctr plugins ls | grep -i cri | grep -qw ok` 判 CRI 可用**：
   `images` 插件的 ok 不代表 runtime 服务已注册。优先 `crictl --runtime-endpoint ... info` 实测；
   退回 `ctr plugins ls` 时只认 `io.containerd.cri.v1 runtime ok` 或 `io.containerd.grpc.v1 cri ok`。
@@ -127,6 +143,9 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 
 - CRI 拉镜像不读 apt 代理：需要给 containerd 注入 systemd drop-in
   （`EnvironmentFile=/etc/environment`）；`ctr` 是独立进程，脚本里拉取前要 export 代理。
+  drop-in 只是**引用** `/etc/environment`，daemon 重启时才读它——`proxy apply` 没先跑
+  （文件里没有代理行）时 daemon 照样无代理；pause 预拉失败的报错由
+  `prepull_pause_image()` 带出（`[warn]`，不再静默吞掉）。
 - `kubeadm`/`kubectl` 是 Go 工具，必须设置 `NO_PROXY` 覆盖集群网段/内网 IP（`export_kube_noproxy`），
   否则访问 apiserver 会走外网代理超时。
 - 改 `/etc/environment` 后 systemd 服务要 `daemon-reload` + 重启 containerd 才生效。
