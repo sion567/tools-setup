@@ -98,10 +98,11 @@ confirm_word() {
 
 # ---------- 集群身份 ----------
 setup_kube() {
+    local admin_conf="${K8S_ADMIN_CONF:-/etc/kubernetes/admin.conf}"
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found"
     [ -n "${KUBECONFIG:-}" ] && return 0
-    [ -f /etc/kubernetes/admin.conf ] || die "kubectl credentials not found (no /etc/kubernetes/admin.conf, KUBECONFIG unset)"
-    export KUBECONFIG=/etc/kubernetes/admin.conf
+    [ -f "$admin_conf" ] || die "kubectl credentials not found (no $admin_conf, KUBECONFIG unset)"
+    export KUBECONFIG="$admin_conf"
     # 集群内地址豁免代理：kubectl/kubeadm 是 Go 工具会读 http(s)_proxy，
     # SSH 会话的环境是连接建立时注入的（之后改 /etc/environment 不刷新），
     # 这里直接 export，不依赖会话状态。CIDR 写法 Go 系原生支持。
@@ -110,17 +111,19 @@ setup_kube() {
 }
 
 is_control_plane() {
-    [ -f /etc/kubernetes/admin.conf ] && [ -f /etc/kubernetes/manifests/etcd.yaml ]
+    local admin_conf="${K8S_ADMIN_CONF:-/etc/kubernetes/admin.conf}"
+    [ -f "$admin_conf" ] && [ -f /etc/kubernetes/manifests/etcd.yaml ]
 }
 
 need_control_plane() {
-    is_control_plane || die "This action requires a control-plane node (missing /etc/kubernetes/admin.conf or etcd manifest)"
+    is_control_plane || die "This action requires a control-plane node (missing admin.conf or etcd manifest)"
     setup_kube
 }
 
 # 仅判断凭据是否存在（不 exit），给 worker 节点 --drain 的降级逻辑用
 has_cluster_access() {
-    [ -n "${KUBECONFIG:-}" ] || [ -f /etc/kubernetes/admin.conf ]
+    local admin_conf="${K8S_ADMIN_CONF:-/etc/kubernetes/admin.conf}"
+    [ -n "${KUBECONFIG:-}" ] || [ -f "$admin_conf" ]
 }
 
 # ---------- etcd 访问（借道运行中的静态 Pod） ----------

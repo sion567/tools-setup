@@ -1,8 +1,10 @@
-#!/usr/bin/env bash
-# k8s-ops.sh 的单元测试：dnf/yum 代际识别与 exclude 绕过旗标。
-# 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh k8s-ops
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script k8s-ops.sh
+#!/usr/bin/env bats
+# k8s-ops.sh 的单元测试（Bats 试点）：dnf/yum 代际识别、exclude 绕过旗标、
+# workload-on/off 与无集群凭据的 smoke-test 失败路径。
+# 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh k8s-ops（WSL 下需已装 bats）
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script k8s-ops.sh
 
 export FAKE_DNF_VERSION
 FAKE_CMDS="dnf"
@@ -18,21 +20,21 @@ stub yum <<'EOF'
 printf '%s\n' "${FAKE_DNF_VERSION:-4.20.0}"
 EOF
 
-t_dnf_excl_dnf4() {
+@test "t_dnf_excl_dnf4" {
     PKG=dnf
     FAKE_DNF_VERSION="4.20.0"
     run_fn dnf_excl
     assert_eq "--disableexcludes=kubernetes" "$OUT" "dnf4 uses disableexcludes"
 }
 
-t_dnf_excl_dnf5() {
+@test "t_dnf_excl_dnf5" {
     PKG=dnf
     FAKE_DNF_VERSION="dnf5 version 5.4.3.0"
     run_fn dnf_excl
     assert_eq "--setopt=disable_excludes=kubernetes" "$OUT" "dnf5 uses setopt"
 }
 
-t_dnf_excl_yum_on_dnf5() {
+@test "t_dnf_excl_yum_on_dnf5" {
     PKG=yum
     FAKE_DNF_VERSION="dnf5 version 5.4.3.0"
     run_fn dnf_excl
@@ -40,7 +42,7 @@ t_dnf_excl_yum_on_dnf5() {
     PKG=dnf
 }
 
-t_dnf_excl_yum_on_dnf4() {
+@test "t_dnf_excl_yum_on_dnf4" {
     PKG=yum
     FAKE_DNF_VERSION="4.20.0"
     run_fn dnf_excl
@@ -75,7 +77,7 @@ EOF
     export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
 }
 
-t_workload_on_tainted_removes_and_changed() {
+@test "t_workload_on_tainted_removes_and_changed" {
     stub_workload_env
     rm -f "$TMP_DIR/taint.log"
     FAKE_TAINTS="node-role.kubernetes.io/control-plane:NoSchedule" run_fn do_workload_on
@@ -84,7 +86,7 @@ t_workload_on_tainted_removes_and_changed() {
     assert_contains "control-plane:NoSchedule-" "$(cat "$TMP_DIR/taint.log")" "去掉 control-plane 污点"
 }
 
-t_workload_on_untainted_skips() {
+@test "t_workload_on_untainted_skips" {
     stub_workload_env
     rm -f "$TMP_DIR/taint.log"
     run_fn do_workload_on
@@ -93,7 +95,7 @@ t_workload_on_untainted_skips() {
     assert_eq "" "$(cat "$TMP_DIR/taint.log" 2>/dev/null || echo)" "无污点时不应调用 taint"
 }
 
-t_workload_off_untainted_adds_and_changed() {
+@test "t_workload_off_untainted_adds_and_changed" {
     stub_workload_env
     rm -f "$TMP_DIR/taint.log"
     run_fn do_workload_off
@@ -102,7 +104,7 @@ t_workload_off_untainted_adds_and_changed() {
     assert_contains "control-plane:NoSchedule:NoSchedule" "$(cat "$TMP_DIR/taint.log")" "加回 control-plane 污点"
 }
 
-t_workload_off_tainted_skips() {
+@test "t_workload_off_tainted_skips" {
     stub_workload_env
     rm -f "$TMP_DIR/taint.log"
     FAKE_TAINTS="node-role.kubernetes.io/control-plane:NoSchedule" run_fn do_workload_off
@@ -110,16 +112,15 @@ t_workload_off_tainted_skips() {
     assert_eq "" "$(cat "$TMP_DIR/taint.log" 2>/dev/null || echo)" "已有污点时不应调用 taint"
 }
 
-t_smoke_test_without_kube_credentials_fails_cleanly() {
+@test "t_smoke_test_without_kube_credentials_fails_cleanly" {
     # id=0（过 need_root）、kubectl 走假查询表（过 setup_kube 的 command -v），
-    # 但 KUBECONFIG 未设且 admin.conf 不存在 → 应清晰报错而非半路乱跑
+    # 但 KUBECONFIG 未设且 admin.conf 不存在 → 应清晰报错而非半路乱跑。
+    # K8S_ADMIN_CONF 指向不存在路径，避免宿主机真实集群凭据干扰。
     stub id <<'EOF'
 #!/usr/bin/env bash
 echo "0"
 EOF
-    FAKE_CMDS="dnf kubectl" FAKE_ONLY=1 run_fn do_smoke_test
+    K8S_ADMIN_CONF="$TMP_DIR/no-admin.conf" FAKE_CMDS="dnf kubectl" FAKE_ONLY=1 run_fn do_smoke_test
     assert_eq 1 "$RC" "无集群凭据 → 清晰失败"
     assert_contains "kubectl credentials not found" "$ERR" "报错指明缺凭据"
 }
-
-finish

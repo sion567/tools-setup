@@ -45,15 +45,24 @@ RC=0
 
 # 假的 command -v：FAKE_CMDS 里列出的命令视为存在；FAKE_ONLY 非空时，
 # 没列出的命令一律视为不存在（模拟"这台机器只装了 apt-get"）。
+# FAKE_STUBS_ONLY=1（且 FAKE_ONLY 为空）时只看桩目录里当前有哪些可执行桩，
+# 不暴露宿主机真实命令（避免 WSL 等机器上装了 containerd 干扰测试）。
 # 用函数覆盖内置 command，被测脚本里的 command -v 会经过这里。
 FAKE_CMDS=""
 FAKE_ONLY=""
+FAKE_STUBS_ONLY=0
 command() {
-    if [ "$1" = "-v" ] && { [ -n "$FAKE_CMDS" ] || [ -n "$FAKE_ONLY" ]; }; then
-        case " $FAKE_CMDS " in
-            *" $2 "*) echo "$STUB_DIR/$2"; return 0 ;;
-        esac
-        [ -n "$FAKE_ONLY" ] && return 1
+    if [ "$1" = "-v" ]; then
+        if [ -n "$FAKE_ONLY" ]; then
+            case " $FAKE_CMDS " in
+                *" $2 "*) echo "$STUB_DIR/$2"; return 0 ;;
+            esac
+            return 1
+        fi
+        if [ "$FAKE_STUBS_ONLY" = "1" ]; then
+            if [ -x "$STUB_DIR/$2" ]; then echo "$STUB_DIR/$2"; return 0; fi
+            return 1
+        fi
     fi
     builtin command "$@"
 }
@@ -107,14 +116,45 @@ assert_contains() { # $1=子串 $2=文本 $3=说明
     esac
 }
 
-# 逐个运行本文件里定义的 t_* 函数并汇总；失败时退出码非 0
+# 逐个运行本文件里定义的 t_* 函数，输出用例级（TAP 风格）结果并汇总；失败时退出码非 0。
+# 用例级判定：该用例执行期间 FAIL 增长、返回非零、或一条断言都没跑（PASS 未增长），
+# 都算失败。没有 t_* 的套件（如 net-guard.bash 在文件顶层直接断言）整体算一个隐式用例。
 finish() {
-    local name
-    for name in $(declare -F | awk '{print $3}' | grep '^t_' | sort); do
-        CURRENT="$name"
-        "$name"
-    done
-    CURRENT=""
+    local names=()
+    local name p0 f0 rc i total list
+    list="$(declare -F | awk '{print $3}' | grep '^t_' | sort || true)"
+    while IFS= read -r name; do
+        [ -n "$name" ] && names+=("$name")
+    done <<< "$list"
+    total=${#names[@]}
+    if [ "$total" -eq 0 ]; then
+        echo "1..1"
+        if [ "$FAIL" -gt 0 ]; then
+            echo "not ok 1 - file-level assertions"
+        else
+            echo "ok 1 - file-level assertions"
+        fi
+    else
+        echo "1..$total"
+        for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            CURRENT="$name"
+            p0=$PASS
+            f0=$FAIL
+            rc=0
+            "$name" || rc=$?
+            if [ "$FAIL" -gt "$f0" ] || [ "$rc" -ne 0 ]; then
+                echo "not ok $((i + 1)) - $name"
+            elif [ "$PASS" -eq "$p0" ]; then
+                FAIL=$((FAIL + 1))
+                echo "  FAIL [$name] no assertions executed" >&2
+                echo "not ok $((i + 1)) - $name"
+            else
+                echo "ok $((i + 1)) - $name"
+            fi
+        done
+        CURRENT=""
+    fi
     rm -rf "$TMP_DIR"
     if [ "$FAIL" -gt 0 ]; then
         echo "FAILED: $FAIL assertion(s) failed, $PASS passed ($(basename "$0"))" >&2

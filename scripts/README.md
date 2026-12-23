@@ -95,6 +95,8 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
 ```
 
+输出为用例级 TAP 风格（`ok N - t_xxx` / `not ok N - t_xxx` 或 Bats 的 `ok N t_xxx`），全量回归以 WSL（Ubuntu/Debian）为准，Git Bash 可做 `*.bash` 单套件快速反馈；`.bats` 套件需要 WSL/Linux 里的 bats（当前 1.11.1）。
+ShellCheck 门禁：`bash tools/shellcheck.sh`（`--full` 输出全量基线报告；需 WSL/Linux 环境）。
 桩测试不碰真实系统、不联网，外部命令由 `stub` 替代。所有脚本与 `images.txt` **必须保持 LF 换行**，不要用 Windows 记事本改完存成 CRLF，否则 Linux 上 shebang 会变成 `#!/usr/bin/env bash\r` 而报错。
 
 ---

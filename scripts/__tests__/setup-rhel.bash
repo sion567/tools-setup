@@ -7,6 +7,8 @@ load_script setup-rhel.sh
 export FAKE_DNF_VERSION
 FAKE_ONLY=1
 FAKE_CMDS="dnf"
+# FAKE_ONLY 清空时让 command -v 只看桩目录，不暴露宿主机的真实 containerd/dnf
+FAKE_STUBS_ONLY=1
 
 stub_dnf_version() {
     stub dnf <<'EOF'

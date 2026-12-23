@@ -119,7 +119,8 @@ t_top_level() {
             vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN KVM_ENV_PROXY_FILE VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE"
         fi
         # 每个产物只 source 一次，由子 bash 汇总输出；逐变量起 bash -c 在 Git Bash 下很贵
-        # shellcheck disable=SC2086  -- vars 为空格分隔名单
+        # vars 为空格分隔名单
+        # shellcheck disable=SC2086
         state="$(bash -c '
             source "$1"
             for v in "${@:2}"; do

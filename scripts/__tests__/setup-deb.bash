@@ -7,8 +7,10 @@ load_script setup-deb.sh
 # 测试里轮询间隔缩短到 50ms，避免每装一次都等心跳周期
 HEARTBEAT_INTERVAL=0.05
 
-# 默认让 command -v 走真实 PATH 查找（桩文件放进 $STUB_DIR 即视为已安装）
+# 默认让 command -v 只看桩目录（桩文件放进 $STUB_DIR 即视为已安装）；
+# 不暴露宿主机真实命令，避免 WSL 上预装的 containerd 等让用例失真。
 FAKE_ONLY=""
+FAKE_STUBS_ONLY=1
 
 # apt-config 桩：未配置代理，use_apt_proxy 输出空
 stub apt-config <<'EOF'

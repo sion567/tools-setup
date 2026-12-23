@@ -1039,7 +1039,8 @@ net_guard_apply() {
         echo '#!/usr/bin/env bash'
         echo 'set -Eeuo pipefail'
         echo "trap 'x=\$?; [ \"\$x\" -eq 0 ] && echo applied > \"$NET_GUARD_DIR/state\"; echo \"\$x\" > \"$rc\"' EXIT"
-        # shellcheck disable=SC2086  -- 名单按词拆开
+        # 名单按词拆开
+        # shellcheck disable=SC2086
         declare -f $NET_GUARD_EXPORT_FNS "$fn" 2>/dev/null
         declare -p $NET_GUARD_EXPORT_VARS 2>/dev/null
         printf '%q ' "$fn" "$@"

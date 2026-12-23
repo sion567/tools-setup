@@ -5,30 +5,63 @@
 #   bash scripts/__tests__/run.sh          # 全部（并行跑，按文件名顺序输出结果）
 #   bash scripts/__tests__/run.sh kvm      # 只跑文件名含 kvm 的（串行，输出即时可见）
 #
-# 每个测试文件（*.bash）在独立的 bash 进程里跑，互不影响；任一失败则退出码非 0。
+# 套件有两种形态：
+#   *.bash —— 旧自研 harness（lib.sh + t_* + finish，输出用例级 TAP）
+#   *.bats —— Bats 试点（bats-helper.sh 复用桩与 run_fn，输出 Bats TAP）
+# .bats 需要 bats（WSL 下 apt 安装，当前基线 1.11.1）；Git Bash 没装 bats 时只能跑 *.bash。
+# 每个测试文件在独立进程里跑，互不影响；任一失败则退出码非 0。
 # 这些测试不碰系统、不联网：系统命令全部由桩替代（见 lib.sh）。
 #
-# 为什么全量要并行：Windows Git Bash 的进程创建很贵（fork 模拟），1017 条断言背后
-# 是几千次 stub 子进程调用，串行全量要跑 5 分钟左右。各套件使用各自的 TMP_DIR/stub
-# 目录（lib.sh 里 per-process mktemp），彼此无共享状态，可以安全并行；结果按文件名
-# 顺序汇总输出，与串行一致。
+# 全量以 WSL 为基线（约十几秒）；Windows Git Bash 的进程创建很贵，全量分钟级，
+# 只适合单套件快速反馈。各套件使用各自的 TMP_DIR/stub 目录（per-process mktemp），
+# 彼此无共享状态，可以安全并行；结果按文件名顺序汇总输出，与串行一致。
 # ============================================================
 cd "$(dirname "$0")" || exit 1
+
+shopt -s nullglob
+files=()
+while IFS= read -r f; do
+    [ -n "$f" ] && files+=("$f")
+done < <(printf '%s\n' *.bash *.bats | LC_ALL=C sort)
+
+run_suite() { # $1=套件文件名；stdout/stderr 由调用方决定
+    case "$1" in
+        *.bats) bats --formatter tap "$1" ;;
+        *) bash "$1" ;;
+    esac
+}
+
+need_bats_for() { # $1=套件文件名；.bats 且无 bats 时返回非 0
+    case "$1" in
+        *.bats)
+            if ! command -v bats >/dev/null 2>&1; then
+                echo "[ERROR] bats not found: .bats suites need WSL/Linux with bats (apt-get install -y bats)" >&2
+                return 1
+            fi
+            ;;
+    esac
+    return 0
+}
 
 rc=0
 ran=0
 
 if [ -z "${1:-}" ]; then
-    # 全量模式：并行跑，逐文件收日志，按文件名顺序输出（与串行口径一致）
+    # 全量模式：先确认所需工具都在，避免每个 .bats 各报一遍
+    for f in "${files[@]}"; do
+        if ! need_bats_for "$f"; then
+            exit 2
+        fi
+    done
     logdir="$(mktemp -d)" || exit 1
     trap 'rm -rf "$logdir"' EXIT
     declare -A pids=()
-    for f in *.bash; do
+    for f in "${files[@]}"; do
         ran=$((ran + 1))
-        bash "$f" >"$logdir/$f.log" 2>&1 &
+        run_suite "$f" >"$logdir/$f.log" 2>&1 &
         pids[$f]=$!
     done
-    for f in *.bash; do
+    for f in "${files[@]}"; do
         if wait "${pids[$f]}"; then
             cat "$logdir/$f.log"
         else
@@ -42,10 +75,13 @@ if [ -z "${1:-}" ]; then
 fi
 
 # 过滤模式：串行，输出即时可见（只跑一个套件，并行没有收益）
-for f in *.bash; do
+for f in "${files[@]}"; do
     case "$f" in *"$1"*) ;; *) continue ;; esac
+    if ! need_bats_for "$f"; then
+        exit 2
+    fi
     ran=$((ran + 1))
-    if ! bash "$f"; then
+    if ! run_suite "$f"; then
         rc=1
     fi
 done

@@ -31,7 +31,7 @@ case "\$1" in
     fi
     exit 0 ;;
   images) [ -f "\${TMP_DIR}/docker_fake_images" ] && cat "\${TMP_DIR}/docker_fake_images"; exit 0 ;;
-  load) echo "Loaded image: fake"; exit \${DOCKER_LOAD_RC:-0} ;;
+  load) cat >/dev/null; echo "Loaded image: fake"; exit \${DOCKER_LOAD_RC:-0} ;;
   version) [ "\${DOCKER_VERSION_FAIL:-0}" = "1" ] && exit 1
     printf '%s' "\${DOCKER_API_FAKE:-1.51}" ;;
 esac

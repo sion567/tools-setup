@@ -1,8 +1,9 @@
-#!/usr/bin/env bash
-# setup-time.sh 的单元测试：家族判定、配置生成、时区设置、同步等待。全部走桩，
-# 不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-time
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script setup-time.sh
+#!/usr/bin/env bats
+# setup-time.sh 的单元测试（Bats 试点）：家族判定、配置生成、时区设置、同步等待。
+# 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-time（WSL 下需已装 bats）
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script setup-time.sh
 
 BACKUP_DIR="$TMP_DIR/backup"
 
@@ -49,7 +50,7 @@ EOF
 
 # ---------- 家族判定 ----------
 
-t_detect_family_by_tools() {
+@test "t_detect_family_by_tools" {
     FAKE_ONLY=1
     for f in "apt-get deb" "dnf rhel" "yum rhel"; do
         FAKE_CMDS=${f%% *}
@@ -65,12 +66,10 @@ t_detect_family_by_tools() {
     FAKE_CMDS=""
     run_fn detect_family
     assert_eq 1 "$RC" "no package manager: rc 1"
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # 配置文件与服务名按家族: deb = /etc/chrony/chrony.conf + chrony，rhel = /etc/chrony.conf + chronyd
-t_chrony_paths_per_family() {
+@test "t_chrony_paths_per_family" {
     FAKE_ONLY=1
     FAKE_CMDS="apt-get"
     run_fn chrony_conf; assert_eq /etc/chrony/chrony.conf "$OUT" "deb conf path"
@@ -78,14 +77,12 @@ t_chrony_paths_per_family() {
     FAKE_CMDS="dnf"
     run_fn chrony_conf; assert_eq /etc/chrony.conf "$OUT" "rhel conf path"
     run_fn chrony_svc;  assert_eq chronyd "$OUT" "rhel service name"
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # ---------- 配置生成 ----------
 
 # 服务器列表拆行、iburst 追时、核心指令齐备、原文件头带备份目录
-t_write_chrony_conf() {
+@test "t_write_chrony_conf" {
     local conf="$TMP_DIR/chrony/chrony.conf"
     run_fn write_chrony_conf "$conf" "ntp1.lan,10.0.0.1,ntp2.lan"
     assert_eq 0 "$RC" "exit code"
@@ -110,7 +107,7 @@ t_write_chrony_conf() {
 
 # ---------- 时区 ----------
 
-t_set_timezone() {
+@test "t_set_timezone" {
     setup_fake_env
     # 时区库不在开发机上: 指到临时目录（只造一个真实存在的时区，Mars/Base 留作不存在的反例）
     mkdir -p "$TMP_DIR/zoneinfo/Asia"
@@ -122,13 +119,11 @@ t_set_timezone() {
     ZONEINFO_DIR="$TMP_DIR/zoneinfo" run_fn set_timezone Mars/Base
     assert_eq 1 "$RC" "unknown tz: rejected"
     assert_contains "unknown timezone" "$ERR" "says why"
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # ---------- 同步等待 ----------
 
-t_wait_sync() {
+@test "t_wait_sync" {
     setup_fake_env
     # 已同步（Leap Normal + stratum）: 立即返回
     run_fn wait_sync 5
@@ -142,13 +137,11 @@ t_wait_sync() {
     assert_contains "[warn] not synchronized yet" "$OUT" "warns"
     assert_contains "setup-time.sh status" "$OUT" "points at how to check"
     unset CH_LEAP
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # ---------- 装包 ----------
 
-t_install_chrony_picks_the_package_manager() {
+@test "t_install_chrony_picks_the_package_manager" {
     setup_fake_env
     stub apt-get <<'EOF'
 #!/usr/bin/env bash
@@ -169,27 +162,23 @@ EOF
     FAKE_CMDS="dnf systemctl timedatectl chronyc"
     run_fn install_chrony
     assert_contains "install -y chrony" "$(cat "$TMP_DIR/dnf.log")" "dnf install chrony"
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # ---------- status（只读） ----------
 
-t_status_is_readable_and_quiet() {
+@test "t_status_is_readable_and_quiet" {
     setup_fake_env
     run_fn do_status
     assert_eq 0 "$RC" "exit code"
     assert_contains "timezone : Asia/Shanghai" "$OUT" "timezone line"
     assert_contains "synced   : yes" "$OUT" "synced line"
     assert_contains "Stratum" "$OUT" "chronyc tracking details"
-    FAKE_ONLY=""
-    FAKE_CMDS=""
 }
 
 # ---------- 主流程 ----------
 
 # apply 的参数解析: -z/-S/-y；未知参数拒绝
-t_apply_parses_flags() {
+@test "t_apply_parses_flags" {
     local body
     body=$(declare -f do_apply)
     assert_contains 'getopts ":z:S:yh"' "$body" "getopts covers z/S/y/h"
@@ -200,11 +189,9 @@ t_apply_parses_flags() {
 }
 
 # 只读动作不需要 root（巡检/排查用）
-t_status_needs_no_root() {
+@test "t_status_needs_no_root" {
     local body
     body=$(declare -f do_status)
     assert_eq 0 "$(printf '%s\n' "$body" | grep -c need_root)" "status: no root required"
     assert_contains "chronyc" "$(declare -f do_status)" "status: reports chronyc tracking"
 }
-
-finish
