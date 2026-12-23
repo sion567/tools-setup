@@ -1,7 +1,9 @@
 //! 脚本嵌入与上传。
 //!
 //! 原则：不修改磁盘上的原始脚本。脚本通过 include_str! 打进 exe；
-//! 唯一的运行时加工是把 setup-proxy.sh 头部的代理常量块替换为全局设置里的值。
+//! 运行时加工只替换头部常量块：setup-proxy.sh（代理）、
+//! setup-registry-client.sh（镜像加速器）。NTP 服务器按机器保存在步骤参数里，
+//! 不上传时全局覆盖 setup-time.sh。
 
 use crate::settings::ProxyConfig;
 
@@ -232,6 +234,7 @@ pub fn render_proxy_script(proxy: &ProxyConfig) -> String {
     let c = SETUP_PROXY;
     let c = set_const(c, "PROXY_HOST", &proxy.host);
     let c = set_const(&c, "HTTP_PORT", &proxy.http_port.to_string());
+    let c = set_const(&c, "SOCKS_PORT", &proxy.socks_port.to_string());
     let c = set_const(&c, "PROXY_USER", &proxy.user);
     let c = set_const(&c, "PROXY_PASS_ENC", &percent_encode_userinfo(&proxy.password_plain));
     set_const(&c, "NO_PROXY_LIST", &proxy.no_proxy)
@@ -317,7 +320,7 @@ mod tests {
         let proxy = ProxyConfig {
             host: "10.0.0.9".into(),
             http_port: 3128,
-            socks_port: 1080,
+            socks_port: 1081,
             user: "u1".into(),
             password_plain: "p!ss".into(),
             password_in_keychain: false,
@@ -326,6 +329,7 @@ mod tests {
         let out = render_proxy_script(&proxy);
         assert!(out.contains("PROXY_HOST=\"10.0.0.9\""));
         assert!(out.contains("HTTP_PORT=\"3128\""));
+        assert!(out.contains("SOCKS_PORT=\"1081\""));
         assert!(out.contains("PROXY_USER=\"u1\""));
         assert!(out.contains("PROXY_PASS_ENC=\"p%21ss\""));
         assert!(out.contains("NO_PROXY_LIST=\"localhost\""));

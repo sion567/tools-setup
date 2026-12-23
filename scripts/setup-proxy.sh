@@ -58,9 +58,11 @@ fi
 # ---------- 代理服务器参数（服务器变更时只改这里） ----------
 PROXY_HOST="192.168.40.198"
 HTTP_PORT="8888"
+SOCKS_PORT="1080"
 PROXY_USER="puser"
 PROXY_PASS_ENC="Password123%21"   # URL 编码: 密码里的 '!' 必须写成 %21
 PROXY_URL="http://${PROXY_USER}:${PROXY_PASS_ENC}@${PROXY_HOST}:${HTTP_PORT}"
+SOCKS_URL="socks5h://${PROXY_USER}:${PROXY_PASS_ENC}@${PROXY_HOST}:${SOCKS_PORT}"
 
 # NO_PROXY 豁免：本地 + 全部 RFC1918 内网段 + 集群域名后缀。
 # 内网地址走外网代理必然失败（代理路由不回内网），且会劫持 kubectl/kubeadm
@@ -160,6 +162,12 @@ EOF
     {
         echo "http_proxy=\"${PROXY_URL}\""
         echo "https_proxy=\"${PROXY_URL}\""
+        # all_proxy/ALL_PROXY 供 curl/git 等识别 SOCKS5；apt/dnf/docker/containerd 不会用它
+        #（那些仍走 HTTP 代理配置）；SOCKS_PORT=0 时跳过，便于显式关闭 SOCKS。
+        if [ "${SOCKS_PORT:-0}" != "0" ]; then
+            echo "all_proxy=\"${SOCKS_URL}\""
+            echo "ALL_PROXY=\"${SOCKS_URL}\""
+        fi
         echo "no_proxy=\"${NO_PROXY_LIST}\""
     } >> "$ENV_FILE"
     chmod 644 "$ENV_FILE"
@@ -236,7 +244,7 @@ mask_pw() {
 do_show() {
     echo "=== Proxy server (constants in this script) ==="
     echo "  HTTP   : $(printf '%s' "$PROXY_URL" | mask_pw)"
-    echo "  SOCKS5 : socks5h://${PROXY_USER}:***@${PROXY_HOST}:1080"
+    echo "  SOCKS5 : $(printf '%s' "$SOCKS_URL" | mask_pw)"
     echo ""
     echo "=== $APT_CONF ==="
     if [ -f "$APT_CONF" ]; then mask_pw < "$APT_CONF"; else echo "  (not configured)"; fi
@@ -249,8 +257,8 @@ do_show() {
     fi
     echo ""
     echo "=== proxy lines in $ENV_FILE ==="
-    if [ -f "$ENV_FILE" ] && grep -Eq '^(http_proxy|https_proxy|no_proxy|all_proxy)' "$ENV_FILE"; then
-        grep -E '^(http_proxy|https_proxy|no_proxy|all_proxy|HTTP_PROXY|HTTPS_PROXY)' "$ENV_FILE" | mask_pw
+    if [ -f "$ENV_FILE" ] && grep -Eq '^(http_proxy|https_proxy|no_proxy|all_proxy|ALL_PROXY)' "$ENV_FILE"; then
+        grep -E '^(http_proxy|https_proxy|no_proxy|all_proxy|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)' "$ENV_FILE" | mask_pw
     else
         echo "  (not configured)"
     fi

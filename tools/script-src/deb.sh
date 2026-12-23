@@ -672,6 +672,10 @@ cni_binaries() {
 # ---------- init: 初始化控制平面 ----------
 do_init() {
     need_root "$@"
+    local k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
+    if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
+        die "existing control-plane state found in $k8s_etc - refusing to init (if a cluster is already running, skip init; only run 'sudo bash $0 reset -y' if you intend to destroy and re-init)"
+    fi
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found - run: sudo bash $0 k8s"
     verify_containerd_cri || die "containerd CRI is not ready - run: sudo bash $0 containerd-config first"

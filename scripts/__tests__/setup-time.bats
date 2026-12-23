@@ -79,6 +79,30 @@ EOF
     run_fn chrony_svc;  assert_eq chronyd "$OUT" "rhel service name"
 }
 
+# 厂商路径之外的支持: 环境变量覆盖 + 解析 chronyd -f <path>（自编译/非常规布局）
+@test "t_chrony_paths_runtime_override_and_daemon_flag" {
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get"
+    CHRONY_CONF=/tmp/custom-chrony.conf run_fn chrony_conf
+    assert_eq /tmp/custom-chrony.conf "$OUT" "CHRONY_CONF overrides family path"
+    CHRONY_SVC=custom-chrony run_fn chrony_svc
+    assert_eq custom-chrony "$OUT" "CHRONY_SVC overrides family service"
+
+    printf '/usr/sbin/chronyd\0-F\0 1\0-f\0/tmp/chrony/custom.conf\0' > "$TMP_DIR/cmdline"
+    run_fn parse_chrony_conf_arg "$TMP_DIR/cmdline"
+    assert_eq /tmp/chrony/custom.conf "$OUT" "detect -f <path>"
+    assert_eq 0 "$RC" "-f <path>: rc 0"
+
+    printf '/usr/sbin/chronyd\0-f/tmp/chrony/attached.conf\0' > "$TMP_DIR/cmdline2"
+    run_fn parse_chrony_conf_arg "$TMP_DIR/cmdline2"
+    assert_eq /tmp/chrony/attached.conf "$OUT" "detect -f<path>"
+
+    printf '/usr/sbin/chronyd\0-F\0 1\0' > "$TMP_DIR/cmdline3"
+    run_fn parse_chrony_conf_arg "$TMP_DIR/cmdline3"
+    assert_eq "" "$OUT" "no -f: empty output"
+    assert_eq 1 "$RC" "no -f: nonzero rc"
+}
+
 # ---------- 配置生成 ----------
 
 # 服务器列表拆行、iburst 追时、核心指令齐备、原文件头带备份目录
@@ -186,6 +210,14 @@ EOF
         "a default timezone exists"
     # 缺 -y 的非交互调用必须拒绝，不能默默改时间
     assert_contains 'pass -y' "$body" "non-interactive without -y is refused"
+}
+
+# 重跑本步骤时必须 restart（enable --now 对已 active 的服务不加载新配置）
+@test "t_apply_restarts_service_to_load_config" {
+    local body
+    body=$(declare -f do_apply)
+    assert_contains 'systemctl restart "$svc"' "$body" "restarts service so new chrony.conf is loaded"
+    assert_contains 'systemctl enable "$svc"' "$body" "still enables the service"
 }
 
 # 只读动作不需要 root（巡检/排查用）

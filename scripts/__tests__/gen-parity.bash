@@ -100,8 +100,8 @@ t_functions() {
         assert_eq 0 "$?" "$prod function set == fragment function set"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 45 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 45 functions"
-    assert_eq 48 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 48 functions"
+    assert_eq 46 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 46 functions"
+    assert_eq 49 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 49 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
         assert_eq 84 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 84 functions"
     fi

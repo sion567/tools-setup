@@ -67,6 +67,7 @@ pub fn settings_param_default(step_id: &str, key: &str, s: &Settings) -> Option<
         ("k8s" | "k8s-update", "series") => non_empty(&s.k8s_series),
         ("init", "cidr") => non_empty(&s.pod_cidr),
         ("static-ip", "dns") => non_empty(&s.default_dns),
+        ("time-sync", "servers") => non_empty(&s.ntp_servers),
         _ => None,
     }
 }
@@ -137,10 +138,15 @@ mod tests {
         s.k8s_series = "1.38".into();
         s.pod_cidr = "10.96.0.0/12".into();
         s.default_dns = "8.8.8.8".into();
+        s.ntp_servers = "192.168.40.198".into();
         assert_eq!(settings_param_default("k8s", "series", &s).as_deref(), Some("1.38"));
         assert_eq!(settings_param_default("k8s-update", "series", &s).as_deref(), Some("1.38"));
         assert_eq!(settings_param_default("init", "cidr", &s).as_deref(), Some("10.96.0.0/12"));
         assert_eq!(settings_param_default("static-ip", "dns", &s).as_deref(), Some("8.8.8.8"));
+        assert_eq!(
+            settings_param_default("time-sync", "servers", &s).as_deref(),
+            Some("192.168.40.198")
+        );
         // 升级步骤默认「当前系列·补丁升级」，不跟随安装大版本
         assert!(settings_param_default("kops-upgrade-control", "series", &s).is_none());
         assert!(settings_param_default("kops-upgrade-node", "series", &s).is_none());

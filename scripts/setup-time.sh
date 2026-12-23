@@ -87,20 +87,86 @@ detect_family() {
     return 1
 }
 
-# chrony 的配置文件与服务名按家族不同: deb = /etc/chrony/chrony.conf + chrony.service，
-# rhel = /etc/chrony.conf + chronyd.service
+# chrony 配置路径/服务名探测:
+#   1. 环境变量显式覆盖（CHRONY_CONF / CHRONY_SVC）
+#   2. 运行中的 chronyd 命令行带 -f <path> 时以它为准（自编译/非常规布局）
+#   3. 家族默认: deb = /etc/chrony/chrony.conf + chrony，
+#                rhel = /etc/chrony.conf + chronyd
+#   4. 未知家族: 选实际存在的候选配置文件 / systemd 实际存在的 unit，
+#                找不到则报错并提示设置环境变量，避免改错文件
 chrony_conf() {
-    case "$(detect_family)" in
-        deb)  echo /etc/chrony/chrony.conf ;;
-        rhel) echo /etc/chrony.conf ;;
+    if [ -n "${CHRONY_CONF:-}" ]; then
+        printf '%s\n' "$CHRONY_CONF"
+        return 0
+    fi
+
+    local conf="" family=""
+    conf=$(chrony_proc_conf 2>/dev/null || true)
+    if [ -n "$conf" ]; then
+        printf '%s\n' "$conf"
+        return 0
+    fi
+
+    family=$(detect_family 2>/dev/null || true)
+    case "$family" in
+        deb)  echo /etc/chrony/chrony.conf; return 0 ;;
+        rhel) echo /etc/chrony.conf; return 0 ;;
     esac
+    for conf in /etc/chrony/chrony.conf /etc/chrony.conf; do
+        if [ -f "$conf" ]; then
+            printf '%s\n' "$conf"
+            return 0
+        fi
+    done
+    die "cannot determine chrony config path on this system (set CHRONY_CONF=/path/to/chrony.conf)"
 }
 
 chrony_svc() {
-    case "$(detect_family)" in
-        deb)  echo chrony ;;
-        rhel) echo chronyd ;;
+    if [ -n "${CHRONY_SVC:-}" ]; then
+        printf '%s\n' "$CHRONY_SVC"
+        return 0
+    fi
+
+    local family="" svc=""
+    family=$(detect_family 2>/dev/null || true)
+    case "$family" in
+        deb)  echo chrony; return 0 ;;
+        rhel) echo chronyd; return 0 ;;
     esac
+    for svc in chronyd chrony; do
+        if command -v systemctl >/dev/null 2>&1 && systemctl cat "$svc.service" >/dev/null 2>&1; then
+            echo "$svc"
+            return 0
+        fi
+    done
+    die "cannot determine chrony service name on this system (set CHRONY_SVC=chronyd|chrony)"
+}
+
+# 从 chronyd 命令行（NUL 分隔的 cmdline 文件）中提取 -f 指定的配置文件
+parse_chrony_conf_arg() { # $1=cmdline 文件路径
+    local file=$1 tok prev="" path=""
+    [ -r "$file" ] || return 1
+    while IFS= read -r -d '' tok; do
+        if [ "$prev" = "-f" ]; then path=$tok; break; fi
+        case "$tok" in
+            -f) prev="-f" ;;
+            -f?*) path=${tok#-f}; break ;;
+        esac
+    done < "$file"
+    [ -n "$path" ] || return 1
+    printf '%s\n' "$path"
+}
+
+# 运行中 chronyd 的 -f 配置路径（没有运行中的 chronyd / 未带 -f 时返回 1）
+chrony_proc_conf() {
+    local pid=""
+    if command -v pgrep >/dev/null 2>&1; then
+        pid=$(pgrep -xo chronyd 2>/dev/null || true)
+    elif command -v ps >/dev/null 2>&1; then
+        pid=$(ps -eo pid=,comm= 2>/dev/null | awk '$2 == "chronyd" { p = $1 } END { print p }' || true)
+    fi
+    [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] || return 1
+    parse_chrony_conf_arg "/proc/$pid/cmdline"
 }
 
 chrony_installed() {
@@ -225,8 +291,11 @@ do_apply() {
 
     set_timezone "$tz"
     write_chrony_conf "$conf" "$servers"
-    systemctl enable --now "$svc" >/dev/null 2>&1 || systemctl restart "$svc"
-    echo "[ok] service: $svc enabled and running"
+    # enable --now 对已 active 的服务不会重启，新写的 chrony.conf 不会生效；
+    # 必须显式 restart，确保重跑本步骤也能加载新配置。
+    systemctl enable "$svc" >/dev/null 2>&1 || true
+    systemctl restart "$svc"
+    echo "[ok] service: $svc enabled and restarted"
     wait_sync 15
 
     echo ""

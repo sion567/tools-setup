@@ -406,4 +406,24 @@ EOF
     fi
 }
 
+t_rhel_init_refuses_existing_control_plane() {
+    local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    local etc="$TMP_DIR/rhel-init-existing-k8s"
+    mkdir -p "$etc/manifests"
+    : > "$etc/manifests/kube-apiserver.yaml"
+    FAKE_ONLY=1
+    FAKE_CMDS=""
+    K8S_ETC_DIR="$etc" run_fn do_init
+    assert_eq 1 "$RC" "existing control-plane state: rhel init refused"
+    assert_contains "existing control-plane state found" "$ERR" "rhel init explains refusal"
+    assert_contains "refusing to init" "$ERR" "rhel init does not run kubeadm on existing state"
+    assert_contains "reset -y" "$ERR" "rhel init points at reset only for intentional re-init"
+    FAKE_ONLY="$saved_fake_only"
+    FAKE_CMDS="$saved_fake_cmds"
+}
+
 finish

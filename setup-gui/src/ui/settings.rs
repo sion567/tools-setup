@@ -120,6 +120,10 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             ui.label("默认 DNS");
             field(ui, &mut dirty, &mut s.default_dns);
             ui.end_row();
+            ui.label("默认 NTP 服务器");
+            field_w(ui, &mut dirty, &mut s.ntp_servers, 320.0)
+                .on_hover_text("逗号分隔；仅作为时间同步步骤参数的默认值（按机器保存、可在卡片里单独覆盖）；内网可填如 192.168.40.198");
+            ui.end_row();
             ui.label("体检 URL");
             field(ui, &mut dirty, &mut s.health_url);
             ui.end_row();

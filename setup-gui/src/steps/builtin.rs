@@ -831,7 +831,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
                 ParamDef::text("tz", "时区", "Asia/Shanghai", Some("-z"), true)
                     .with_help("timedatectl 的时区名；保持上海时区直接用默认值"),
                 ParamDef::text("servers", "NTP 服务器(可选)", "", Some("-S"), false)
-                    .with_help("逗号分隔；留空 = ntp.aliyun.com + ntp.tencent.com；内网有自建 NTP 就填内网的"),
+                    .with_help("逗号分隔；留空 = 脚本内置 ntp.aliyun.com + ntp.tencent.com；设置页「默认 NTP 服务器」只作为新机器/首次启用时的默认填值，每台机器可在此单独覆盖；内网可填 192.168.40.198"),
             ],
             needs_root: true,
             pty: false,
@@ -1178,7 +1178,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         StepDef {
             id: "k8s-node-prep".into(),
             group: GROUP_K8S.into(),
-            title: "节点准备 (hostname/swap)".into(),
+            title: "节点准备 (hostname/swap/内核)".into(),
             order: 45,
             families: both.clone(),
             roles: vec![],
@@ -1196,7 +1196,9 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "worker 加入前的前置：唯一主机名（k8s Node 名）+ 关闭 swap（含 zram）；\
+            description: "worker 加入前的前置：唯一主机名（k8s Node 名）+ 关闭 swap（含 zram）+\
+                内核前置（overlay/br_netfilter、ip_forward=1、bridge-nf-call）+ CNI 基础二进制；\
+                join 前必须先在 worker 上跑本步，否则 kubeadm join 预检会报 ip_forward 不是 1。\
                 控制面的同名事项在「初始化控制面」卡片里".into(),
             native: false,
         },

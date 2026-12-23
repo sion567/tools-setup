@@ -1570,6 +1570,18 @@ impl App {
             crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
         );
 
+        // join 预检常见失败是 worker 漏跑「节点准备」：在日志里给出下一步动作
+        if !success
+            && step_tag == builtin::NATIVE_JOIN_WORKER
+            && out_text.contains("ip_forward")
+        {
+            self.push_log(
+                &mid,
+                "[warn] ip_forward is not 1 on this worker: run the worker's \"节点准备 (hostname/swap/内核)\" step first (sets overlay/br_netfilter, ip_forward=1 and CNI binaries), then retry join\n",
+            );
+            self.toast("worker 缺少节点准备：先跑「节点准备 (hostname/swap/内核)」再重试 join");
+        }
+
         if success {
             match step_tag.as_str() {
                 builtin::NATIVE_DETECT => {

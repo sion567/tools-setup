@@ -436,6 +436,23 @@ dump_kube_init_diag() {
 # 不改配置/不写文件/不装包；把镜像仓库、CRI、本地 pause、代理 drop-in 等
 # 环境问题在 kubeadm init 之前暴露出来，失败时明确“这是环境问题而非脚本问题”。
 # 返回 0 = 无阻塞项（可有 [warn]），1 = 有 [fail] 阻塞项。
+
+# 探测已有控制面是否真的可用（只读、限时、绕过代理）:
+# 有 admin.conf 且 apiserver /readyz 可响应 → 视为已初始化完成的正常集群；
+# 只有残留文件但探测失败 → 视为半途/失效状态，才提示 reset。
+cluster_ready_probe() { # $1=kubeconfig 路径
+    local kc=$1
+    [ -r "$kc" ] || return 1
+    command -v kubectl >/dev/null 2>&1 || return 1
+    if command -v timeout >/dev/null 2>&1; then
+        NO_PROXY='*' no_proxy='*' timeout 6 \
+            kubectl --kubeconfig "$kc" --request-timeout=3s get --raw=/readyz >/dev/null 2>&1
+    else
+        NO_PROXY='*' no_proxy='*' \
+            kubectl --kubeconfig "$kc" --request-timeout=3s get --raw=/readyz >/dev/null 2>&1
+    fi
+}
+
 do_precheck() {
     need_root "$@"
     local fails=0 warns=0 proxy="" cfg="" dropin=""
@@ -517,8 +534,12 @@ do_precheck() {
 
     k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
     if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
-        echo "[fail] previous cluster state found in $k8s_etc (run reset -y before re-init)"
-        fails=$((fails + 1))
+        if cluster_ready_probe "$k8s_etc/admin.conf"; then
+            echo "[info] existing active cluster in $k8s_etc (control plane reachable; init already done - skip init, or run reset -y only if you intend to destroy and re-init)"
+        else
+            echo "[fail] previous cluster state found in $k8s_etc but control plane is unreachable (run reset -y before re-init)"
+            fails=$((fails + 1))
+        fi
     else
         echo "[ok] no existing control-plane state in $k8s_etc"
     fi

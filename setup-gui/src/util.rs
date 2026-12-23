@@ -330,7 +330,14 @@ pub enum LogLevel {
 
 pub fn classify_line(line: &str) -> LogLevel {
     let t = line.trim_start();
-    if t.contains("[ERROR]") || t.starts_with("[FAIL") || t.contains("aborted") {
+    if t.contains("[ERROR")
+        || t.contains("[error")
+        || t.starts_with("error:")
+        || t.starts_with("Error:")
+        || t.starts_with("[FAIL")
+        || t.contains("[fail]")
+        || t.contains("aborted")
+    {
         LogLevel::Error
     } else if t.contains("[ok]") || t.starts_with("[OK") || t.contains("成功") {
         LogLevel::Ok
@@ -552,6 +559,15 @@ mod tests {
     fn classify() {
         assert_eq!(classify_line("[ok] done"), LogLevel::Ok);
         assert_eq!(classify_line("[ERROR] bad"), LogLevel::Error);
+        assert_eq!(
+            classify_line("\t[ERROR FileContent--proc-sys-net-ipv4-ip_forward]: /proc/sys/net/ipv4/ip_forward contents are not set to 1"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            classify_line("error: error execution phase preflight: preflight checks failed"),
+            LogLevel::Error
+        );
+        assert_eq!(classify_line("[fail] previous cluster state"), LogLevel::Error);
         assert_eq!(classify_line("[warn] careful"), LogLevel::Warn);
     }
 

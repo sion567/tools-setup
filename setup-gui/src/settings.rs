@@ -52,7 +52,11 @@ pub struct Settings {
     pub proxy: ProxyConfig,
     pub k8s_series: String,
     pub pod_cidr: String,
+    /// 默认 DNS（逗号分隔）
     pub default_dns: String,
+    /// 默认 NTP 服务器（逗号分隔）：只作为「时间同步 (chrony)」步骤参数的默认值
+    /// 按机器保存，每台机器可在卡片里单独覆盖，不随上传改写所有机器
+    pub ntp_servers: String,
     pub health_url: String,
     pub exec_timeout_secs: u64,
     pub no_output_watchdog_secs: u64,
@@ -72,6 +76,7 @@ impl Default for Settings {
             k8s_series: String::new(),
             pod_cidr: "10.244.0.0/16".into(),
             default_dns: "223.5.5.5,114.114.114.114".into(),
+            ntp_servers: "ntp.aliyun.com,ntp.tencent.com".into(),
             health_url: "https://mirrors.aliyun.com".into(),
             exec_timeout_secs: 3600,
             no_output_watchdog_secs: 180,

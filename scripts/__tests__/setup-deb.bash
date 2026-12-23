@@ -593,6 +593,73 @@ t_precheck_fails_on_missing_dockerio_mirror() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
+t_precheck_reports_active_cluster_without_fail() {
+    local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
+    stub_precheck_tools
+    write_precheck_config
+    printf 'registry.k8s.io/pause:3.10.2\n' > "$TMP_DIR/ctr-images"
+    printf '200 OK\n' > "$TMP_DIR/curl-v2-status"
+    printf '200' > "$TMP_DIR/curl-manifest-code"
+    mkdir -p "$K8S_ETC_DIR"
+    printf 'apiVersion: v1\n' > "$K8S_ETC_DIR/admin.conf"
+    FAKE_ONLY=1
+    FAKE_CMDS="$PRECHECK_FAKE_CMDS"
+    run_fn do_precheck
+    assert_eq 0 "$RC" "active existing cluster is not a fail"
+    assert_contains "existing active cluster in" "$OUT" "recognizes reachable existing cluster"
+    assert_contains "init already done" "$OUT" "explains init was already done"
+    assert_contains "ENVIRONMENT CHECK PASSED" "$OUT" "passes precheck"
+    rm -f "$K8S_ETC_DIR/admin.conf"
+    FAKE_ONLY="$saved_fake_only"
+    FAKE_CMDS="$saved_fake_cmds"
+}
+
+t_precheck_fails_on_stale_cluster_state() {
+    local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
+    stub_precheck_tools
+    write_precheck_config
+    printf 'registry.k8s.io/pause:3.10.2\n' > "$TMP_DIR/ctr-images"
+    printf '200 OK\n' > "$TMP_DIR/curl-v2-status"
+    printf '200' > "$TMP_DIR/curl-manifest-code"
+    mkdir -p "$K8S_ETC_DIR/manifests"
+    : > "$K8S_ETC_DIR/manifests/kube-apiserver.yaml"
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="$PRECHECK_FAKE_CMDS"
+    run_fn do_precheck
+    assert_eq 1 "$RC" "stale cluster state -> rc 1"
+    assert_contains "previous cluster state found" "$OUT" "reports stale state"
+    assert_contains "control plane is unreachable" "$OUT" "says why it is stale"
+    assert_contains "run reset -y" "$OUT" "tells user to reset"
+    rm -rf "$K8S_ETC_DIR"
+    stub_precheck_tools
+    FAKE_ONLY="$saved_fake_only"
+    FAKE_CMDS="$saved_fake_cmds"
+}
+
+t_init_refuses_existing_control_plane() {
+    local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    local etc="$TMP_DIR/init-existing-k8s"
+    mkdir -p "$etc"
+    : > "$etc/admin.conf"
+    FAKE_ONLY=1
+    FAKE_CMDS=""
+    K8S_ETC_DIR="$etc" run_fn do_init
+    assert_eq 1 "$RC" "existing control-plane state: init refused"
+    assert_contains "existing control-plane state found" "$ERR" "explains refusal"
+    assert_contains "refusing to init" "$ERR" "does not run kubeadm on existing state"
+    assert_contains "reset -y" "$ERR" "points at reset only for intentional re-init"
+    FAKE_ONLY="$saved_fake_only"
+    FAKE_CMDS="$saved_fake_cmds"
+}
+
 t_containerd_install_and_config_require_install() {
     stub id <<'EOF'
 #!/usr/bin/env bash

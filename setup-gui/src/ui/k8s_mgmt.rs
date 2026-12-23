@@ -108,10 +108,16 @@ pub(crate) fn clear_cluster_progress(m: &mut Machine) {
     }
 }
 
-/// init 成功 = 这台控制面开始建新集群：上一轮的 CNI/join/升级/销毁记录都作废
+/// init 成功 = 这台控制面开始建新集群：上一轮的 CNI/join/升级/销毁记录都作废。
+/// 保留本次 init 前刚跑过的 `init-precheck` 结果——否则收尾插入 init Ok 后，
+/// 预检卡片反而被清成灰色「未执行」，看起来像预检没生效。
 pub(crate) fn clear_progress_before_init(m: &mut Machine) {
+    let precheck = m.step_states.get("init-precheck").cloned();
     clear_cluster_progress(m);
     m.step_states.remove("reset");
+    if let Some(st) = precheck {
+        m.step_states.insert("init-precheck".into(), st);
+    }
 }
 
 /// reset 成功后的状态联动（纯数据层）：清掉该机的集群进度；若它曾是控制面，
@@ -1150,11 +1156,13 @@ mod tests {
     #[test]
     fn reinit_and_leave_cluster_clear_stale_progress() {
         let mut cp = m("cp1", Role::ControlPlane, None, Some("c1"));
+        cp.step_states.insert("init-precheck".into(), ok_state());
         cp.step_states.insert("init".into(), ok_state());
         cp.step_states.insert("join-worker".into(), ok_state());
         cp.step_states.insert("reset".into(), ok_state());
         cp.step_states.insert("k8s".into(), ok_state());
         clear_progress_before_init(&mut cp);
+        assert!(cp.step_states.contains_key("init-precheck"), "本次 init 的预检结果保留");
         assert!(cp.step_states.contains_key("k8s"), "install state untouched");
         assert!(!cp.step_states.contains_key("join-worker"), "old join cleared before new init");
         assert!(!cp.step_states.contains_key("reset"), "old reset marker cleared before new init");
