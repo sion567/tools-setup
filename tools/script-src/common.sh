@@ -306,8 +306,8 @@ verify_containerd_cri() {
 # $1=pause_ref（config.toml/kubeadm 侧的完整引用）$2=pause_src（实际拉取的上游引用）
 # 拉取由 ctr **客户端**出网（不吃 daemon 的 drop-in）——所以这里从 /etc/environment
 # 现读代理注入 ctr 命令（会话变量可能是 apply 之前建立的旧快照，不可靠）。
-# 拉取报错不能吞：预拉失败是 init 挂掉的常见根因，[warn] 里必须带出 ctr 的真实
-# 报错（曾经只打一行干 warn，且旧版丢失了 proxy export，用户无从排查）。
+# 拉取报错不能吞：预拉失败是 init/节点 NotReady 的常见根因，[warn] 里必须带出
+# ctr 的真实报错；网络抖动自动重试 3 次，最终失败必须返回非零让批量步骤判失败。
 prepull_pause_image() {
     local pause_ref="$1" pause_src="$2"
     command -v ctr >/dev/null 2>&1 || return 0
@@ -324,15 +324,19 @@ prepull_pause_image() {
         sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
         sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
     fi
-    local pull_err=""
+    local pull_err="" pull_log="/tmp/setup-pause-pull-$$.log"
     if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
-            pull_err=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
-                ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+                ctr -n k8s.io images pull "$pause_src" || true
         else
-            pull_err=$(ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                ctr -n k8s.io images pull "$pause_src" || true
         fi
+        pull_err=$(cat "$pull_log" 2>/dev/null || true)
+        rm -f "$pull_log"
     fi
     if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
         [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
@@ -348,7 +352,7 @@ prepull_pause_image() {
     echo "       from $ENV_PROXY_FILE - written by 'proxy apply'. Check that file and the proxy" >&2
     echo "       service, then re-run containerd-config, or pull manually:" >&2
     echo "         ctr -n k8s.io images pull $pause_src" >&2
-    return 0
+    return 1
 }
 
 # ---------- 节点准备公共函数（init 与 node-prep 共用） ----------

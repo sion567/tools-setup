@@ -32,6 +32,56 @@ set -Eeuo pipefail
 
 VERSION="1.1"
 
+# >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
+# 标准重试模块（规范源：tools/script-src/retry.sh；独立脚本内嵌同一份并逐字校验）
+# 环境变量:
+#   RETRY_MAX      总尝试次数（含首次，>=1；默认 3；1=不重试）
+#   RETRY_MODE     exp=指数退避（默认，别名 exponential/backoff）
+#                  fixed=等时重试（别名 const/equal/interval）
+#   RETRY_INTERVAL 基准间隔秒（默认 2；exp: base*2^(attempt-1)，fixed: 固定 base）
+retry_run_to() { # $1=日志文件（空=继承当前 stdout/stderr；非空=每次尝试覆盖写入） $2=标签; 其余=命令
+    local log="$1" label="$2"
+    shift 2
+    local max="${RETRY_MAX:-3}" mode="${RETRY_MODE:-exp}" base="${RETRY_INTERVAL:-2}"
+    case "$max" in ''|*[!0-9]*) max=3 ;; esac
+    [ "$max" -ge 1 ] || max=3
+    case "$base" in ''|*[!0-9]*) base=2 ;; esac
+    case "$mode" in
+        exp|exponential|backoff) mode=exp ;;
+        fixed|const|equal|interval) mode=fixed ;;
+        *) mode=exp ;;
+    esac
+    local attempt=1 rc=0 delay
+    while :; do
+        rc=0
+        if [ -n "$log" ]; then
+            "$@" >"$log" 2>&1 || rc=$?
+        else
+            "$@" || rc=$?
+        fi
+        [ "$rc" -eq 0 ] && return 0
+        if [ "$attempt" -ge "$max" ]; then
+            return "$rc"
+        fi
+        if [ "$mode" = "fixed" ]; then
+            delay="$base"
+        elif [ "$attempt" -ge 10 ]; then
+            delay=$(( base * 512 ))
+        else
+            delay=$(( base << (attempt - 1) ))
+        fi
+        echo "[warn] $label failed (attempt $attempt/$max), retrying in ${delay}s ..." >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+}
+
+retry_run() { # $1=标签; 其余=命令；输出继承当前 stdout/stderr
+    local label="$1"
+    shift
+    retry_run_to "" "$label" "$@"
+}
+# <<< RETRY-MODULE-END <<<
 # 跨片段常量：deb.sh / rhel.sh 读取
 # shellcheck disable=SC2034
 K8S_SERIES_DEFAULT="1.37"
@@ -340,8 +390,8 @@ verify_containerd_cri() {
 # $1=pause_ref（config.toml/kubeadm 侧的完整引用）$2=pause_src（实际拉取的上游引用）
 # 拉取由 ctr **客户端**出网（不吃 daemon 的 drop-in）——所以这里从 /etc/environment
 # 现读代理注入 ctr 命令（会话变量可能是 apply 之前建立的旧快照，不可靠）。
-# 拉取报错不能吞：预拉失败是 init 挂掉的常见根因，[warn] 里必须带出 ctr 的真实
-# 报错（曾经只打一行干 warn，且旧版丢失了 proxy export，用户无从排查）。
+# 拉取报错不能吞：预拉失败是 init/节点 NotReady 的常见根因，[warn] 里必须带出
+# ctr 的真实报错；网络抖动自动重试 3 次，最终失败必须返回非零让批量步骤判失败。
 prepull_pause_image() {
     local pause_ref="$1" pause_src="$2"
     command -v ctr >/dev/null 2>&1 || return 0
@@ -358,15 +408,19 @@ prepull_pause_image() {
         sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
         sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
     fi
-    local pull_err=""
+    local pull_err="" pull_log="/tmp/setup-pause-pull-$$.log"
     if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
-            pull_err=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
-                ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+                ctr -n k8s.io images pull "$pause_src" || true
         else
-            pull_err=$(ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                ctr -n k8s.io images pull "$pause_src" || true
         fi
+        pull_err=$(cat "$pull_log" 2>/dev/null || true)
+        rm -f "$pull_log"
     fi
     if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
         [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
@@ -382,7 +436,7 @@ prepull_pause_image() {
     echo "       from $ENV_PROXY_FILE - written by 'proxy apply'. Check that file and the proxy" >&2
     echo "       service, then re-run containerd-config, or pull manually:" >&2
     echo "         ctr -n k8s.io images pull $pause_src" >&2
-    return 0
+    return 1
 }
 
 # ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
@@ -818,8 +872,9 @@ on_error() {
 
 # ---------- 识别发行版（mirror/docker/k8s 三个动作都要用） ----------
 detect_distro() {
-    [ -r /etc/os-release ] || die "/etc/os-release not found"
-    . /etc/os-release
+    local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
+    [ -r "$os_release" ] || die "$os_release not found"
+    . "$os_release"
     DIST="${ID:-}"
     case $DIST in
         ubuntu|debian) ;;
@@ -919,7 +974,35 @@ apt_install() {
                 install -y "$@"
 }
 
+# apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
+# 网络卡死时按超时重试；与 apt_install 同口径。
+apt_update() {
+    apt-get -o DPkg::Lock::Timeout=120 \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=60 \
+            -o Acquire::https::Timeout=60 \
+            update "$@"
+}
+
 # ---------- mirror: apt 源换国内镜像 ----------
+# deb822 源文件中的所有 URIs 是否都已指向指定镜像，且没有遗留启用的一行式 deb 源
+apt_sources_point_to_mirror() { # $1=deb822 文件 $2=legacy 文件 $3=镜像 host
+    local deb822="$1" legacy="$2" mirror="$3"
+    [ -f "$deb822" ] || return 1
+    if [ -f "$legacy" ] && grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]' "$legacy"; then
+        return 1
+    fi
+    awk -v m="$mirror" '
+        /^[[:space:]]*URIs:/ {
+            found = 1
+            for (i = 2; i <= NF; i++) {
+                u = $i
+                if (index(u, "https://" m "/") != 1 && index(u, "http://" m "/") != 1) bad = 1
+            }
+        }
+        END { exit (found && !bad) ? 0 : 1 }
+    ' "$deb822"
+}
 do_mirror() {
     need_root
     detect_distro
@@ -974,13 +1057,22 @@ do_mirror() {
     echo "[setup-deb.sh v$VERSION]"
     echo "Detected: $DIST ${VERSION_ID:-?} ($CODENAME) -> mirror: $MIRROR"
 
+    local apt_dir="${APT_DIR:-/etc/apt}"
+    local deb822="$apt_dir/sources.list.d/${DIST}.sources" legacy="$apt_dir/sources.list"
+
+    # 幂等：已是目标源就直接跳过，不再备份/重写/刷新索引（重跑不再因 apt 锁变红失败）
+    if apt_sources_point_to_mirror "$deb822" "$legacy" "$MIRROR"; then
+        echo "[ok] apt sources already use https://${MIRROR}${repo_path}/; skip mirror switch"
+        echo "[STATUS] skipped"
+        return 0
+    fi
+
     use_apt_proxy
 
     # 备份（带时间戳，重复运行不覆盖旧备份）
-    local deb822="/etc/apt/sources.list.d/${DIST}.sources" legacy=/etc/apt/sources.list
     local ts backup_dir
     ts=$(date +%Y%m%d-%H%M%S)
-    backup_dir="/etc/apt/sources-backup-$ts"
+    backup_dir="$apt_dir/sources-backup-$ts"
     mkdir -p "$backup_dir"
     [ -f "$deb822" ] && cp -a "$deb822" "$backup_dir/" || true
     [ -f "$legacy" ] && cp -a "$legacy" "$backup_dir/" || true
@@ -992,7 +1084,7 @@ do_mirror() {
         echo "Renamed $legacy -> $legacy.disabled"
     fi
 
-    mkdir -p /etc/apt/sources.list.d
+    mkdir -p "$apt_dir/sources.list.d"
     cat > "$deb822" <<EOF
 Types: deb
 URIs: https://${MIRROR}${repo_path}/
@@ -1010,7 +1102,8 @@ EOF
     echo "New sources written -> $deb822"
 
     echo "Running apt-get update ..."
-    apt-get update
+    run_with_heartbeat "apt-get update" apt_update \
+        || die "apt-get update failed (another apt process may hold the lock; retry after it finishes or check 'ps aux | grep apt')"
 }
 
 # docker-ce apt 源路径（测试可通过环境变量重定向到临时目录）
@@ -1106,7 +1199,7 @@ do_docker() {
 
     setup_docker_apt_repo "$MIRROR"
 
-    apt-get update
+    apt_update
     apt-get install -y docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
@@ -1188,7 +1281,7 @@ do_k8s() {
 
     k8s_repo "$series"
 
-    apt-get update
+    apt_update
     apt-get install -y kubelet kubeadm kubectl cri-tools
     # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
     apt-mark hold kubelet kubeadm kubectl cri-tools
@@ -1206,7 +1299,7 @@ do_index_update() {
     use_apt_proxy
 
     echo "Refreshing apt index ..."
-    apt-get update
+    apt_update
 
     echo ""
     echo "[ok] apt index refreshed (no packages upgraded)"
@@ -1228,7 +1321,7 @@ Pin-Priority: -1
 EOF
 
     echo "Refreshing apt index ..."
-    apt-get update
+    apt_update
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
     if DEBIAN_FRONTEND=noninteractive apt-get -y \
         -o Dpkg::Options::="--force-confdef" \
@@ -1250,7 +1343,7 @@ do_kernel_update() {
     detect_distro
     use_apt_proxy
 
-    apt-get update
+    apt_update
 
     # 找已安装的内核元包：Ubuntu generic/virtual/云变体（含 hwe-XX.XX）；Debian 用 linux-image-<arch> 元包
     local metas
@@ -1279,7 +1372,7 @@ do_docker_update() {
     detect_distro
     use_apt_proxy
 
-    apt-get update
+    apt_update
     echo "Upgrading Docker CE packages to latest ..."
     DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
         docker-ce docker-ce-cli containerd.io \
@@ -1306,7 +1399,7 @@ do_k8s_update() {
 
     k8s_repo "$series"
 
-    apt-get update
+    apt_update
     # 安装时锁了版本：升级前解锁，装完锁回去
     apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
@@ -1349,7 +1442,7 @@ ensure_containerd() {
         detect_distro
     fi
     setup_docker_apt_repo "${MIRROR:-mirrors.aliyun.com}"
-    run_with_heartbeat "apt-get update" apt-get update \
+    run_with_heartbeat "apt-get update" apt_update \
         || die "apt-get update failed (proxy? check apt proxy config)"
     # 老发行版的 containerd/runc 包与 containerd.io 冲突：先移除旧包
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
@@ -1432,7 +1525,9 @@ do_containerd_config() {
 
     # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
     # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
-    prepull_pause_image "$pause_ref" "$pause_src"
+    # 核心 sandbox 镜像拉不到必须让本步骤失败，否则批量会显示成功、worker join 后全是 NotReady。
+    prepull_pause_image "$pause_ref" "$pause_src" \
+        || die "pause image pre-pull failed ($pause_ref): kubelet on this node cannot create pod sandboxes; fix network/proxy and re-run containerd-config"
 
     if systemctl is-active --quiet docker; then
         systemctl restart docker

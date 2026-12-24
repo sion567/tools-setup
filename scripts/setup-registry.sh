@@ -47,6 +47,57 @@ fi
 set -uo pipefail
 VERSION="v1.1.0"
 
+# >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
+# 标准重试模块（规范源：tools/script-src/retry.sh；独立脚本内嵌同一份并逐字校验）
+# 环境变量:
+#   RETRY_MAX      总尝试次数（含首次，>=1；默认 3；1=不重试）
+#   RETRY_MODE     exp=指数退避（默认，别名 exponential/backoff）
+#                  fixed=等时重试（别名 const/equal/interval）
+#   RETRY_INTERVAL 基准间隔秒（默认 2；exp: base*2^(attempt-1)，fixed: 固定 base）
+retry_run_to() { # $1=日志文件（空=继承当前 stdout/stderr；非空=每次尝试覆盖写入） $2=标签; 其余=命令
+    local log="$1" label="$2"
+    shift 2
+    local max="${RETRY_MAX:-3}" mode="${RETRY_MODE:-exp}" base="${RETRY_INTERVAL:-2}"
+    case "$max" in ''|*[!0-9]*) max=3 ;; esac
+    [ "$max" -ge 1 ] || max=3
+    case "$base" in ''|*[!0-9]*) base=2 ;; esac
+    case "$mode" in
+        exp|exponential|backoff) mode=exp ;;
+        fixed|const|equal|interval) mode=fixed ;;
+        *) mode=exp ;;
+    esac
+    local attempt=1 rc=0 delay
+    while :; do
+        rc=0
+        if [ -n "$log" ]; then
+            "$@" >"$log" 2>&1 || rc=$?
+        else
+            "$@" || rc=$?
+        fi
+        [ "$rc" -eq 0 ] && return 0
+        if [ "$attempt" -ge "$max" ]; then
+            return "$rc"
+        fi
+        if [ "$mode" = "fixed" ]; then
+            delay="$base"
+        elif [ "$attempt" -ge 10 ]; then
+            delay=$(( base * 512 ))
+        else
+            delay=$(( base << (attempt - 1) ))
+        fi
+        echo "[warn] $label failed (attempt $attempt/$max), retrying in ${delay}s ..." >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+}
+
+retry_run() { # $1=标签; 其余=命令；输出继承当前 stdout/stderr
+    local label="$1"
+    shift
+    retry_run_to "" "$label" "$@"
+}
+# <<< RETRY-MODULE-END <<<
+
 # registry 镜像 tag：钉具体版本（2.8 EOL；3.1.2 前的缓存模式有 CVE-2026-85747）
 REGISTRY_IMAGE="${REGISTRY_IMAGE:-registry:3.1.4}"
 REGISTRY_PORT="${REGISTRY_PORT:-5000}"
@@ -84,7 +135,7 @@ ensure_image() {
     return
   fi
   warn "本机没有 $REGISTRY_IMAGE 镜像，尝试拉取（内网拉不动属正常）..."
-  if ! docker pull "$REGISTRY_IMAGE" 2>/dev/null; then
+  if ! retry_run "docker pull $REGISTRY_IMAGE" docker pull "$REGISTRY_IMAGE" 2>/dev/null; then
     err "拉取失败。请先从可达源获取 $REGISTRY_IMAGE 再重跑，例如："
     err "  docker pull docker.1ms.run/library/registry:3.1.4 && docker tag docker.1ms.run/library/registry:3.1.4 $REGISTRY_IMAGE"
     err "  或从其他机器 docker save $REGISTRY_IMAGE 传包过来 docker load"

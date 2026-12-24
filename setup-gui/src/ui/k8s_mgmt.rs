@@ -19,6 +19,10 @@ pub struct K8sMgmtState {
     pub pick_open: bool,
     /// 弹窗里勾选的机器 id（打开时预勾现有成员；确定 = 整份成员清单）
     pub pick_sel: BTreeSet<String>,
+    /// 「查看节点状态」只显示当前选中机器对应的节点行
+    pub only_selected_node: bool,
+    /// 成员表筛选关键字（名称/IP/用户/角色）
+    pub member_filter: String,
 }
 
 impl Default for K8sMgmtState {
@@ -27,6 +31,8 @@ impl Default for K8sMgmtState {
             cluster_sel: -1,
             pick_open: false,
             pick_sel: BTreeSet::new(),
+            only_selected_node: false,
+            member_filter: String::new(),
         }
     }
 }
@@ -159,6 +165,45 @@ fn selected_member<'a>(members: &'a [Machine], selected: Option<&str>) -> Option
         return Some(m);
     }
     members.first()
+}
+
+/// 成员表筛选：空关键字全显；否则按名称 / 主机(IP) / 登录用户 / 角色标签子串匹配（忽略大小写）
+fn member_matches_filter(m: &Machine, filter: &str) -> bool {
+    let f = filter.trim().to_lowercase();
+    if f.is_empty() {
+        return true;
+    }
+    m.name.to_lowercase().contains(&f)
+        || m.host.to_lowercase().contains(&f)
+        || m.username.to_lowercase().contains(&f)
+        || m.role.label().to_lowercase().contains(&f)
+}
+
+/// 「查看节点状态」命令：在控制面执行 `kubectl get nodes -o wide`；
+/// only_selected=true 时用 awk 只保留表头与选中机器对应的节点行，
+/// 匹配选中机器的 host（IP/主机名）、node-prep/init 里填的 Node 名，
+/// 以及 `-o wide` 的 INTERNAL-IP / EXTERNAL-IP 列。
+fn k8s_nodes_cmd(only_selected: bool, m: &Machine) -> String {
+    let base = "KUBECONFIG=/etc/kubernetes/admin.conf kubectl get nodes -o wide";
+    if !only_selected {
+        return base.to_string();
+    }
+    let host = m.host.trim();
+    let node = m
+        .params
+        .get("k8s-node-prep")
+        .and_then(|p| p.get("hostname"))
+        .or_else(|| m.params.get("init").and_then(|p| p.get("hostname")))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    let host_q = crate::util::shell_quote(host);
+    let node_q = crate::util::shell_quote(node);
+    format!(
+        "{base} | awk -v host={host_q} -v node={node_q} \
+         'NR==1 {{ print; next }} \
+          $1==node || $1==host || $6==host || $7==host {{ print; found=1 }} \
+          END {{ if (!found && NR>1) print \"  (no node matched host=\" host \" node=\" node \")\" }}'"
+    )
 }
 
 /// 未手动选过集群（cluster_sel = -1）时，默认挑第一个含控制面的集群；没有则 0
@@ -315,16 +360,12 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    // 整页滚动：内容超出一屏（成员表 + 节点准备 + ①②③④）时不被裁掉。
+    // 顶部集群选择/成员表固定，仅下方动作区滚动（与向导/KVM 页一致）。
     // 底部留 8px 外边距：滚动区若一直顶到面板边界，会盖住日志面板拖动条的
     // 上半段命中区（egui 命中同距并列取最后注册者），日志面板就拖不大了
     egui::Frame::new()
         .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| body(app, ui, &candidates));
-        });
+        .show(ui, |ui| body(app, ui, &candidates));
 }
 
 fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<String>)]) {
@@ -428,8 +469,15 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             }
         });
     } else {
+        let filter_now = app.k8sm.member_filter.trim().to_string();
+        let shown_now = members.iter().filter(|m| member_matches_filter(m, &filter_now)).count();
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("成员（{}）", members.len())).strong().size(15.0));
+            let title = if filter_now.is_empty() {
+                format!("成员（{}）", members.len())
+            } else {
+                format!("成员（{shown_now}/{} 匹配）", members.len())
+            };
+            ui.label(egui::RichText::new(title).strong().size(15.0));
             if ui
                 .small_button("成员管理…")
                 .on_hover_text("树形勾选成员（层级 = 跳板链）；确定后勾选清单就是整份成员名单")
@@ -439,8 +487,24 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 app.k8sm.pick_sel = members.iter().map(|m| m.id.clone()).collect();
                 app.k8sm.pick_open = true;
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut app.k8sm.member_filter)
+                    .hint_text("搜索 名称/IP/角色…")
+                    .desired_width(160.0),
+            );
+            if !app.k8sm.member_filter.is_empty()
+                && ui.small_button("×").on_hover_text("清空筛选").clicked()
+            {
+                app.k8sm.member_filter.clear();
+            }
         });
         ui.separator();
+        // 成员多时限高内部滚动，固定顶部不被 100+ 行撑满整屏
+        let filter = app.k8sm.member_filter.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("k8sm_members_scroll")
+            .max_height(260.0)
+            .show(ui, |ui| {
         egui::Grid::new("k8sm_members")
             .num_columns(9)
             .spacing([10.0, 3.0])
@@ -450,7 +514,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 }
                 ui.end_row();
                 // iter_mut：角色改动同步进本地副本，本帧后续区块（节点准备/①②③）即时生效
+                let mut shown_rows = 0usize;
                 for m in members.iter_mut() {
+                    if !member_matches_filter(m, &filter) {
+                        continue;
+                    }
+                    shown_rows += 1;
                     if ui
                         .selectable_label(app.selected.as_deref() == Some(m.id.as_str()), &m.name)
                         .clicked()
@@ -514,6 +583,11 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                     });
                     ui.end_row();
                 }
+                if shown_rows == 0 {
+                    ui.label(egui::RichText::new("（无匹配成员）").weak());
+                    ui.end_row();
+                }
+            });
             });
     }
     });
@@ -531,6 +605,20 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
         return;
     };
     let has_join_cmd = stored.is_some();
+    // 查看节点状态要在有集群凭据的机器上跑：选中的本身就是控制面就在它上面跑，
+    // 选中的是 worker 就取成员列表里排在最前面的控制面（members_ordered 控制面在前、按名字排）
+    let cp_target: Option<(String, String)> = if sel.role == Role::ControlPlane {
+        Some((sel.id.clone(), sel.name.clone()))
+    } else {
+        members
+            .iter()
+            .find(|m| m.role == Role::ControlPlane)
+            .map(|m| (m.id.clone(), m.name.clone()))
+    };
+    // 下方操作区独立滚动（顶部集群/成员表固定不动，与向导/KVM 页一致）
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     crate::ui::wizard::fieldset(ui, |ui| {
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -750,15 +838,27 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             crate::ui::wizard::fieldset(ui, |ui| {
                 k8s_group_header(
                     ui,
-                    "集群冒烟测试（部署测试应用自动验证，约 1-3 分钟）",
-                    "部署 2 副本 nginx → 验证调度 → NodePort 连通 → 集群 DNS → 自动清理测试资源；\
+                    "集群冒烟测试",
+                    "「测试当前环境」只读巡检 节点/Pod/kubelet/etcd/证书；\
+                     「部署测试应用并验证」部署 2 副本 nginx → 验证调度 → NodePort 连通 → 集群 DNS → 自动清理测试资源，\
                      缺 kube-proxy/CoreDNS 插件时会自动补齐（恢复自夭折 init 的集群建议跑一次）",
                     sel,
                     &[],
                 );
-                if ui.button("部署测试应用并验证").clicked() {
-                    crate::ui::ops::run_k8sops_smoke(app, &sel.id);
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("测试当前环境")
+                        .on_hover_text(
+                            "只读巡检当前集群：节点状态、异常 Pod、kubelet、etcd、证书；不部署或删除任何资源",
+                        )
+                        .clicked()
+                    {
+                        crate::ui::ops::run_k8sops_env_test(app, &sel.id);
+                    }
+                    if ui.button("部署测试应用并验证").clicked() {
+                        crate::ui::ops::run_k8sops_smoke(app, &sel.id);
+                    }
+                });
             });
         }
         Role::Worker => {
@@ -838,19 +938,45 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("查看节点状态")
-                .on_hover_text("在控制面上执行 kubectl get nodes -o wide（输出进日志面板）")
-                .clicked()
-            {
-                crate::ui::ops::run_ops_cmd(
-                    app,
-                    &sel.id,
-                    "查看节点状态",
-                    "kubectl get nodes -o wide",
-                    "ops-nodes",
-                    60,
+            if let Some((cp_id, cp_name)) = cp_target.as_ref() {
+                let only_sel = app.k8sm.only_selected_node;
+                let cmd = k8s_nodes_cmd(only_sel, sel);
+                if ui
+                    .button("查看节点状态")
+                    .on_hover_text(format!(
+                        "在控制面 {cp_name} 上执行 KUBECONFIG=/etc/kubernetes/admin.conf kubectl get nodes -o wide；\
+                         输出是全集群节点列表（包含当前选中的机器）。\
+                         选中控制面时就在该控制面执行，选中 worker 时取成员列表里第一台控制面"
+                    ))
+                    .clicked()
+                {
+                    crate::ui::ops::run_ops_cmd(
+                        app,
+                        cp_id,
+                        "查看节点状态",
+                        &cmd,
+                        "ops-nodes",
+                        60,
+                    );
+                }
+                ui.checkbox(&mut app.k8sm.only_selected_node, "仅看选中节点")
+                    .on_hover_text(
+                        "勾选后只显示当前选中机器对应的节点行：按机器主机（IP/主机名）、\
+                         节点准备/初始化里填的 Node 名，以及 INTERNAL-IP / EXTERNAL-IP 匹配",
+                    );
+                let only_sel_now = app.k8sm.only_selected_node;
+                ui.label(
+                    egui::RichText::new(format!("执行位置：控制面 {cp_name}（{}）", if only_sel_now {
+                        format!("仅看 {}", sel.name)
+                    } else {
+                        "返回全集群节点列表".to_string()
+                    }))
+                    .weak()
+                    .small(),
                 );
+            } else {
+                ui.add_enabled(false, egui::Button::new("查看节点状态"))
+                    .on_disabled_hover_text("集群里还没有控制面：先在成员表把 master 角色设为「控制面」");
             }
         });
         ui.label(
@@ -861,6 +987,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             .weak(),
         );
     });
+        });
 
     // ---- 成员管理弹窗：按跳板层级的树形勾选 ----
     member_pick_window(app, ui, &cluster.id);
@@ -1012,7 +1139,7 @@ mod tests {
 
     use super::{
         apply_membership, apply_reset_progress, clear_progress_before_init, default_cluster_idx_of,
-        import_candidates, members_ordered, selected_member,
+        import_candidates, k8s_nodes_cmd, member_matches_filter, members_ordered, selected_member,
     };
     use std::collections::BTreeSet;
 
@@ -1063,6 +1190,47 @@ mod tests {
         // 谁都没有控制面 → 回退第一个
         assert_eq!(default_cluster_idx_of(&[c1], &ms), 0);
         assert_eq!(default_cluster_idx_of(&[], &ms), 0);
+    }
+
+    #[test]
+    fn k8s_nodes_cmd_filters_selected_node() {
+        let mut m = m("o2", Role::Worker, None, Some("c1"));
+        m.host = "192.168.122.35".into();
+        m.params
+            .entry("k8s-node-prep".into())
+            .or_default()
+            .insert("hostname".into(), "o2".into());
+        let all = k8s_nodes_cmd(false, &m);
+        assert_eq!(
+            "KUBECONFIG=/etc/kubernetes/admin.conf kubectl get nodes -o wide",
+            all
+        );
+        let one = k8s_nodes_cmd(true, &m);
+        assert!(one.contains("-v host=192.168.122.35"));
+        assert!(one.contains("-v node=o2"));
+        assert!(one.contains("$1==node"));
+        assert!(one.contains("$6==host"));
+        assert!(one.contains("$7==host"));
+        // 特殊字符的 host 会经过 shell_quote，避免命令注入
+        m.host = "o2;rm -rf /".into();
+        let quoted = k8s_nodes_cmd(true, &m);
+        assert!(quoted.contains("-v host='o2;rm -rf /'"));
+    }
+
+    #[test]
+    fn member_filter_matches_name_host_and_role() {
+        let mut w = m("o57", Role::Worker, None, Some("c1"));
+        w.host = "192.168.122.57".into();
+        w.username = "root".into();
+        assert!(member_matches_filter(&w, ""));
+        assert!(member_matches_filter(&w, "  "));
+        assert!(member_matches_filter(&w, "o57"));
+        assert!(member_matches_filter(&w, "122.57"));
+        assert!(member_matches_filter(&w, "ROOT"));
+        assert!(member_matches_filter(&w, "worker"));
+        assert!(member_matches_filter(&w, " 192.168.122.57 "));
+        assert!(!member_matches_filter(&w, "control"));
+        assert!(!member_matches_filter(&w, "o58"));
     }
 
     #[test]

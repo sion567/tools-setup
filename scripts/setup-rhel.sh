@@ -37,6 +37,56 @@ set -Eeuo pipefail
 
 VERSION="1.2"
 
+# >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
+# 标准重试模块（规范源：tools/script-src/retry.sh；独立脚本内嵌同一份并逐字校验）
+# 环境变量:
+#   RETRY_MAX      总尝试次数（含首次，>=1；默认 3；1=不重试）
+#   RETRY_MODE     exp=指数退避（默认，别名 exponential/backoff）
+#                  fixed=等时重试（别名 const/equal/interval）
+#   RETRY_INTERVAL 基准间隔秒（默认 2；exp: base*2^(attempt-1)，fixed: 固定 base）
+retry_run_to() { # $1=日志文件（空=继承当前 stdout/stderr；非空=每次尝试覆盖写入） $2=标签; 其余=命令
+    local log="$1" label="$2"
+    shift 2
+    local max="${RETRY_MAX:-3}" mode="${RETRY_MODE:-exp}" base="${RETRY_INTERVAL:-2}"
+    case "$max" in ''|*[!0-9]*) max=3 ;; esac
+    [ "$max" -ge 1 ] || max=3
+    case "$base" in ''|*[!0-9]*) base=2 ;; esac
+    case "$mode" in
+        exp|exponential|backoff) mode=exp ;;
+        fixed|const|equal|interval) mode=fixed ;;
+        *) mode=exp ;;
+    esac
+    local attempt=1 rc=0 delay
+    while :; do
+        rc=0
+        if [ -n "$log" ]; then
+            "$@" >"$log" 2>&1 || rc=$?
+        else
+            "$@" || rc=$?
+        fi
+        [ "$rc" -eq 0 ] && return 0
+        if [ "$attempt" -ge "$max" ]; then
+            return "$rc"
+        fi
+        if [ "$mode" = "fixed" ]; then
+            delay="$base"
+        elif [ "$attempt" -ge 10 ]; then
+            delay=$(( base * 512 ))
+        else
+            delay=$(( base << (attempt - 1) ))
+        fi
+        echo "[warn] $label failed (attempt $attempt/$max), retrying in ${delay}s ..." >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+}
+
+retry_run() { # $1=标签; 其余=命令；输出继承当前 stdout/stderr
+    local label="$1"
+    shift
+    retry_run_to "" "$label" "$@"
+}
+# <<< RETRY-MODULE-END <<<
 # 跨片段常量：deb.sh / rhel.sh 读取
 # shellcheck disable=SC2034
 K8S_SERIES_DEFAULT="1.37"
@@ -345,8 +395,8 @@ verify_containerd_cri() {
 # $1=pause_ref（config.toml/kubeadm 侧的完整引用）$2=pause_src（实际拉取的上游引用）
 # 拉取由 ctr **客户端**出网（不吃 daemon 的 drop-in）——所以这里从 /etc/environment
 # 现读代理注入 ctr 命令（会话变量可能是 apply 之前建立的旧快照，不可靠）。
-# 拉取报错不能吞：预拉失败是 init 挂掉的常见根因，[warn] 里必须带出 ctr 的真实
-# 报错（曾经只打一行干 warn，且旧版丢失了 proxy export，用户无从排查）。
+# 拉取报错不能吞：预拉失败是 init/节点 NotReady 的常见根因，[warn] 里必须带出
+# ctr 的真实报错；网络抖动自动重试 3 次，最终失败必须返回非零让批量步骤判失败。
 prepull_pause_image() {
     local pause_ref="$1" pause_src="$2"
     command -v ctr >/dev/null 2>&1 || return 0
@@ -363,15 +413,19 @@ prepull_pause_image() {
         sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
         sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
     fi
-    local pull_err=""
+    local pull_err="" pull_log="/tmp/setup-pause-pull-$$.log"
     if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
-            pull_err=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
-                ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+                ctr -n k8s.io images pull "$pause_src" || true
         else
-            pull_err=$(ctr -n k8s.io images pull "$pause_src" 2>&1 >/dev/null) || true
+            retry_run_to "$pull_log" "pause image pull" \
+                ctr -n k8s.io images pull "$pause_src" || true
         fi
+        pull_err=$(cat "$pull_log" 2>/dev/null || true)
+        rm -f "$pull_log"
     fi
     if ctr -n k8s.io images tag "$pause_src" "$pause_ref" 2>/dev/null; then
         [ "$pause_ref" != "$PAUSE_IMAGE" ] && \
@@ -387,7 +441,7 @@ prepull_pause_image() {
     echo "       from $ENV_PROXY_FILE - written by 'proxy apply'. Check that file and the proxy" >&2
     echo "       service, then re-run containerd-config, or pull manually:" >&2
     echo "         ctr -n k8s.io images pull $pause_src" >&2
-    return 0
+    return 1
 }
 
 # ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
@@ -1315,7 +1369,9 @@ do_containerd_config() {
 
     # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
     # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
-    prepull_pause_image "$pause_ref" "$pause_src"
+    # 核心 sandbox 镜像拉不到必须让本步骤失败，否则批量会显示成功、worker join 后全是 NotReady。
+    prepull_pause_image "$pause_ref" "$pause_src" \
+        || die "pause image pre-pull failed ($pause_ref): kubelet on this node cannot create pod sandboxes; fix network/proxy and re-run containerd-config"
 
     if systemctl is-active --quiet docker; then
         systemctl restart docker

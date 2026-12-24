@@ -37,6 +37,9 @@ set -Eeuo pipefail
 
 VERSION="1.2"
 
+# >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
+@@RETRY@@
+# <<< RETRY-MODULE-END <<<
 @@COMMON@@
 @@RHEL@@
 

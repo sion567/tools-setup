@@ -72,6 +72,18 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 - 结构化输出：`kvm-setup.sh inventory` 用 `---END---` 定界、`oslist` 用 `---OSIDS---` 定界；凭据通过 `---RESULT-BEGIN---` 结果块回传。
 - 关键失败诊断：`kubeadm init` 失败保留 `dump_kube_init_diag()` 输出；`verify_containerd_cri` 失败保留 plugins/config/journal。
 
+### 标准重试模块
+
+规范源在 `tools/script-src/retry.sh`：生成的 `setup-deb.sh` / `setup-rhel.sh` 由生成器嵌入，独立脚本
+（`sync-images.sh`、`setup-registry.sh`、`export-images.sh`）内嵌同一份模块块，`gen-parity` 逐字节校验一致。
+
+- `retry_run <标签> <命令...>`：失败自动重试，命令输出继承当前 stdout/stderr。
+- `retry_run_to <日志文件> <标签> <命令...>`：每次尝试把命令输出覆盖写入日志文件，便于失败时只展示尾部报错。
+- 环境变量（GUI 设置页「标准重试」保存后会注入上传脚本作默认值；远端 shell 显式同名变量优先）：
+  - `RETRY_MAX`：总尝试次数（含首次，默认 3，`1` 表示不重试）。
+  - `RETRY_MODE`：`exp`（默认，指数退避，别名 `exponential`/`backoff`）或 `fixed`（等时重试，别名 `const`/`equal`/`interval`）。
+  - `RETRY_INTERVAL`：基准间隔秒（默认 2；`exp` 为 2、4、8… 递增，`fixed` 固定为该值）。
+
 ## 四、最小版本兼容表（2026-12 基线）
 
 | 组件 | 当前基线 | 说明 |

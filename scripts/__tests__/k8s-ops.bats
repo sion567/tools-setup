@@ -191,3 +191,59 @@ EOF
     run_fn do_drain node1 --bogus
     assert_eq 1 "$RC" "未知选项拒绝"
 }
+
+@test "t_status_reads_node_status_from_column2" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "get" ] && [ "$2" = "nodes" ]; then
+    if [ "$3" = "-o" ]; then
+        printf 'NAME   STATUS   ROLES           AGE   VERSION\n'
+        printf 'o1     Ready    control-plane   85s   v1.38.0\n'
+        printf 'o2     NotReady <none>          10s   v1.38.0\n'
+    else
+        printf 'o1 Ready control-plane 85s v1.38.0\n'
+        printf 'o2 NotReady <none> 10s v1.38.0\n'
+    fi
+    exit 0
+fi
+if [ "$1" = "get" ] && [ "$2" = "pods" ]; then
+    printf 'default web 1/1 Running 0 5m\n'
+    exit 0
+fi
+exit 0
+EOF
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+    K8S_ADMIN_CONF="$TMP_DIR/no-admin.conf" run_fn do_status
+    assert_eq 1 "$RC" "NotReady node makes status fail"
+    assert_contains "node not Ready: o2 (NotReady)" "$OUT" "warns the NotReady node with its status"
+    case "$OUT" in
+        *"node not Ready: o1"*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] Ready node with role must not be warned" >&2
+            return 1 ;;
+    esac
+
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "get" ] && [ "$2" = "nodes" ]; then
+    if [ "$3" = "-o" ]; then
+        printf 'NAME   STATUS   ROLES           AGE   VERSION\n'
+        printf 'o1     Ready    control-plane   85s   v1.38.0\n'
+    else
+        printf 'o1 Ready control-plane 85s v1.38.0\n'
+    fi
+    exit 0
+fi
+if [ "$1" = "get" ] && [ "$2" = "pods" ]; then
+    printf 'default web 1/1 Running 0 5m\n'
+    exit 0
+fi
+exit 0
+EOF
+    K8S_ADMIN_CONF="$TMP_DIR/no-admin.conf" run_fn do_status
+    assert_eq 0 "$RC" "all Ready -> status ok"
+    assert_contains "[STATUS] ok" "$OUT" "healthy cluster returns ok"
+}

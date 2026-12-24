@@ -387,6 +387,7 @@ EOF
     assert_contains "[warn] pause pre-pull failed" "$ERR" "预拉失败出 warn"
     assert_contains "connection refused" "$ERR" "ctr 真实报错带出来（不再静默吞掉）"
     assert_contains "the pull runs in the ctr client" "$ERR" "提示出网通道是 ctr 客户端"
+    assert_eq 1 "$RC" "预拉失败必须返回非零，批量步骤才能判失败"
 
     # 成功路径：pull 成功 → tag 成功 → [ok]，不出 warn
     stub ctr <<'EOF'
@@ -405,6 +406,7 @@ EOF
         run_fn prepull_pause_image "registry.k8s.io/pause:3.10.2" \
         "registry.aliyuncs.com/google_containers/pause:3.10.2"
     assert_contains "[ok] pause pre-pulled and tagged: registry.k8s.io/pause:3.10.2" "$OUT" "成功时 [ok] 带 ref"
+    assert_eq 0 "$RC" "预拉成功返回 0"
     case "$OUT" in
         *warn*) echo "  FAIL [$BATS_TEST_DESCRIPTION] 成功路径不应出 warn" >&2; return 1 ;;
     esac

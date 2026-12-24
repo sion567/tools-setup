@@ -233,7 +233,7 @@ do_status() {
     echo "== Nodes =="
     kubectl get nodes -o wide || { echo "[STATUS] failed" >&2; exit 1; }
     not_ready=$(kubectl get nodes --no-headers 2>/dev/null \
-        | awk '{ if ($3 != "Ready" && $3 != "Ready,SchedulingDisabled") print "  [WARN] node not Ready: "$1" ("$3")" }' || true)
+        | awk '{ if ($2 != "Ready" && $2 != "Ready,SchedulingDisabled") print "  [WARN] node not Ready: "$1" ("$2")" }' || true)
     if [ -n "$not_ready" ]; then echo "$not_ready"; healthy=0; fi
 
     echo ""

@@ -247,7 +247,7 @@ pub fn render_registry_client_script(accelerator: &str) -> String {
 }
 
 /// 需要上传的脚本清单 -> (脚本文件名, 内容)；绝对路径在拿到家目录后由 jobs 层计算。
-/// proxy / accelerator 等设置值在此时注入对应脚本头部常量
+/// proxy / accelerator / retry 等设置值在此时注入对应脚本头部常量/环境变量默认值
 pub fn prepare_uploads(
     names: &[ScriptName],
     settings: &crate::settings::Settings,
@@ -261,9 +261,33 @@ pub fn prepare_uploads(
             }
             _ => n.content().to_string(),
         };
+        let content = inject_retry_env(&content, settings);
         out.push((n.file_name().to_string(), content.into_bytes()));
     }
     out
+}
+
+/// 给带标准重试模块的脚本注入环境变量默认值（`: "${VAR:=default}"` 保留远端显式环境变量优先）。
+/// 插在 shebang 之后；不带重试模块标记的脚本原样返回。
+fn inject_retry_env(content: &str, s: &crate::settings::Settings) -> String {
+    if !content.contains("# >>> RETRY-MODULE-BEGIN") {
+        return content.to_string();
+    }
+    let max = s.retry_max.max(1);
+    let mode = if s.retry_mode == "fixed" { "fixed" } else { "exp" };
+    let interval = s.retry_interval_secs.max(1);
+    let block = format!(
+        "# retry defaults injected by GUI (remote env overrides)\n\
+         : \"${{RETRY_MAX:={max}}}\"\n\
+         : \"${{RETRY_MODE:={mode}}}\"\n\
+         : \"${{RETRY_INTERVAL:={interval}}}\"\n"
+    );
+    if let Some((first, rest)) = content.split_once('\n')
+        && first.starts_with("#!")
+    {
+        return format!("{first}\n{block}{rest}");
+    }
+    format!("{block}{content}")
 }
 
 /// 解析 os-release 文本 -> DistroInfo
@@ -340,6 +364,30 @@ mod tests {
         assert!(out.contains("do_apply"));
         // 原脚本常量未被改动
         assert!(SETUP_PROXY.contains("PROXY_HOST=\"192.168.40.198\""));
+    }
+
+    #[test]
+    fn test_inject_retry_env_after_shebang() {
+        let mut s = crate::settings::Settings::default();
+        s.retry_max = 5;
+        s.retry_mode = "fixed".into();
+        s.retry_interval_secs = 4;
+        let src = "#!/usr/bin/env bash\n# >>> RETRY-MODULE-BEGIN\n";
+        let out = inject_retry_env(src, &s);
+        assert!(out.starts_with("#!/usr/bin/env bash\n# retry defaults injected by GUI"));
+        assert!(out.contains(": \"${RETRY_MAX:=5}\""));
+        assert!(out.contains(": \"${RETRY_MODE:=fixed}\""));
+        assert!(out.contains(": \"${RETRY_INTERVAL:=4}\""));
+        // 不带重试模块标记的脚本不注入
+        assert_eq!(
+            inject_retry_env("#!/usr/bin/env bash\necho hi\n", &s),
+            "#!/usr/bin/env bash\necho hi\n"
+        );
+        // 上传清单里带模块的脚本会带上注入块，且原始嵌入脚本保持不变
+        let up = prepare_uploads(&[ScriptName::BkSyncImages], &s);
+        let text = String::from_utf8(up[0].1.clone()).unwrap();
+        assert!(text.contains(": \"${RETRY_MODE:=fixed}\""));
+        assert!(!BK_SYNC_IMAGES.contains("retry defaults injected by GUI"));
     }
 
     #[test]

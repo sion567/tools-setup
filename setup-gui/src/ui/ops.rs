@@ -898,9 +898,15 @@ pub fn run_ops_cmd_uploads(
     app.spawn_raw(m, title.to_string(), tag.to_string(), req, uploads);
 }
 
-/// K8s管理页：一键集群冒烟测试（上传 k8s-ops.sh 后执行 smoke-test 子命令，
-/// 脚本侧自动创建/清理测试资源，验证 调度 / Service / DNS）
-pub fn run_k8sops_smoke(app: &mut App, machine_id: &str) {
+/// K8s管理页：上传 k8s-ops.sh 后执行指定子命令（status / smoke-test 等）
+fn run_k8sops_action(
+    app: &mut App,
+    machine_id: &str,
+    action: &str,
+    title: &str,
+    tag: &str,
+    timeout_secs: u64,
+) {
     let script = crate::scripts::ScriptName::K8sOps;
     let uploads = vec![(
         script.file_name().to_string(),
@@ -911,18 +917,22 @@ pub fn run_k8sops_smoke(app: &mut App, machine_id: &str) {
     // SUDO_USER 做 ~ 展开 = 登录用户家目录（root 直登场景回退 $HOME），确定正确
     let inner = format!(
         "H=$(eval echo ~\"$SUDO_USER\" 2>/dev/null || echo \"$HOME\"); \
-         bash \"$H/.config/linux-setup-gui/{}\" smoke-test",
-        script.file_name()
+         bash \"$H/.config/linux-setup-gui/{}\" {}",
+        script.file_name(),
+        action
     );
-    run_ops_cmd_uploads(
-        app,
-        machine_id,
-        "K8s 冒烟测试",
-        &inner,
-        "ops-smoke-test",
-        300,
-        uploads,
-    );
+    run_ops_cmd_uploads(app, machine_id, title, &inner, tag, timeout_secs, uploads);
+}
+
+/// K8s管理页：只读测试当前集群环境（k8s-ops.sh status：节点/Pod/kubelet/etcd/证书）
+pub fn run_k8sops_env_test(app: &mut App, machine_id: &str) {
+    run_k8sops_action(app, machine_id, "status", "测试当前环境", "ops-env-test", 120);
+}
+
+/// K8s管理页：一键集群冒烟测试（上传 k8s-ops.sh 后执行 smoke-test 子命令，
+/// 脚本侧自动创建/清理测试资源，验证 调度 / Service / DNS）
+pub fn run_k8sops_smoke(app: &mut App, machine_id: &str) {
+    run_k8sops_action(app, machine_id, "smoke-test", "K8s 冒烟测试", "ops-smoke-test", 300);
 }
 
 // ---------- 渲染 ----------
@@ -1158,7 +1168,17 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- 历史命令（填充页面下方空区；点击填入命令框） ----
     ui.separator();
-    ui.heading("历史命令");
+    ui.horizontal(|ui| {
+        ui.heading("历史命令");
+        if !app.history.adhoc_list(1).is_empty()
+            && ui
+                .small_button("清理历史")
+                .on_hover_text("移除所有已保存的历史命令并刷新下方列表")
+                .clicked()
+        {
+            app.history.adhoc_clear();
+        }
+    });
     ui.label(
         egui::RichText::new("点击填入命令框；执行过的命令自动记录（最近 20 条，跨重启保留）").weak().small(),
     );
@@ -1196,11 +1216,6 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
                 app.history.adhoc_remove(&hist[i]);
             }
         });
-    ui.horizontal(|ui| {
-        if !app.history.adhoc_list(1).is_empty() && ui.small_button("清空历史").clicked() {
-            app.history.adhoc_clear();
-        }
-    });
 }
 
 // ---- K8s ----

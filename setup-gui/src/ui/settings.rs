@@ -170,6 +170,50 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.separator();
 
+        ui.heading("标准重试（注入脚本环境变量 RETRY_MAX / RETRY_MODE / RETRY_INTERVAL）");
+        ui.label(
+            egui::RichText::new(
+                "镜像拉取/同步等带标准重试模块的脚本在上传前注入这些默认值；\
+                 远端命令显式设置的 RETRY_* 环境变量优先于这里。",
+            )
+            .weak(),
+        );
+        egui::Grid::new("retry_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+            ui.label("最大尝试次数（含首次）");
+            num_field(ui, &mut dirty, &mut s.retry_max, 20.0)
+                .on_hover_text("RETRY_MAX；1 = 不重试");
+            ui.end_row();
+            ui.label("重试模式");
+            let mode_label = if s.retry_mode == "fixed" {
+                "等时重试（每次固定间隔）"
+            } else {
+                "指数退避（2s → 4s → 8s…）"
+            };
+            egui::ComboBox::from_id_salt("settings_retry_mode")
+                .selected_text(mode_label)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut s.retry_mode, "exp".to_string(), "指数退避（exp）")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    if ui
+                        .selectable_value(&mut s.retry_mode, "fixed".to_string(), "等时重试（fixed）")
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                });
+            ui.end_row();
+            ui.label("基准间隔（秒）");
+            num_field(ui, &mut dirty, &mut s.retry_interval_secs, 600.0)
+                .on_hover_text("RETRY_INTERVAL；指数退避下按 基准、2×基准、4×基准… 递增；等时重试固定为该间隔");
+            ui.end_row();
+        });
+        ui.separator();
+
         ui.heading("存储");
         ui.label(format!("状态文件: {}", app.state_path.display()));
         ui.label(egui::RichText::new(if crate::secrets::store().available() {

@@ -502,7 +502,9 @@ do_containerd_config() {
 
     # 预拉 kubeadm 版本对应的 pause 并打上配置里用到的名字（及 kubeadm 可能改写的
     # registry.k8s.io 名）：本地命中后启动静态 Pod 完全不碰网络。
-    prepull_pause_image "$pause_ref" "$pause_src"
+    # 核心 sandbox 镜像拉不到必须让本步骤失败，否则批量会显示成功、worker join 后全是 NotReady。
+    prepull_pause_image "$pause_ref" "$pause_src" \
+        || die "pause image pre-pull failed ($pause_ref): kubelet on this node cannot create pod sandboxes; fix network/proxy and re-run containerd-config"
 
     if systemctl is-active --quiet docker; then
         systemctl restart docker

@@ -99,7 +99,7 @@ assert_rc0() { # $1=说明 其余=命令
         assert_eq "" "$dup" "$prod has no duplicate function definitions"
         # 片段里的函数集合完整出现在产物中，且产物函数全部来自片段
         if [ "$t" = deb ] || [ "$t" = rhel ]; then
-            frag_files=("$SRC/common.sh" "$SRC/$t.sh")
+            frag_files=("$SRC/retry.sh" "$SRC/common.sh" "$SRC/$t.sh")
         else
             frag_files=("$SRC"/kvm-*.sh)
         fi
@@ -107,8 +107,8 @@ assert_rc0() { # $1=说明 其余=命令
         assert_rc0 "$prod function set == fragment function set" cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 46 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 46 functions"
-    assert_eq 49 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 49 functions"
+    assert_eq 50 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 50 functions"
+    assert_eq 51 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 51 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
         assert_eq 84 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 84 functions"
     fi
@@ -182,6 +182,16 @@ assert_rc0() { # $1=说明 其余=命令
     done
     assert_rc0 "images.txt.example exists" test -f "$SCRIPTS/images.txt.example"
     assert_rc0 "images.txt is not committed" test ! -e "$SCRIPTS/images.txt"
+}
+
+@test "t_retry_module_parity" {
+    local mod="$SRC/retry.sh" s out
+    for s in setup-deb.sh setup-rhel.sh sync-images.sh setup-registry.sh export-images.sh; do
+        out="$TMP_DIR/retry-$s"
+        awk '/^# >>> RETRY-MODULE-BEGIN/ { on = 1; next } /^# <<< RETRY-MODULE-END/ { on = 0 } on' \
+            "$SCRIPTS/$s" > "$out"
+        assert_rc0 "$s embeds the canonical retry module byte-for-byte" cmp -s "$mod" "$out"
+    done
 }
 
 @test "t_static_fragments" {

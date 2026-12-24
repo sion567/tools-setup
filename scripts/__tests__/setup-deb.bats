@@ -711,6 +711,7 @@ EOF
     assert_contains "[warn] pause pre-pull failed" "$ERR" "预拉失败出 warn"
     assert_contains "connection refused" "$ERR" "ctr 真实报错带出来（不再静默吞掉）"
     assert_contains "the pull runs in the ctr client" "$ERR" "提示出网通道是 ctr 客户端"
+    assert_eq 1 "$RC" "预拉失败必须返回非零，批量步骤才能判失败"
 
     # 成功路径：pull 成功 → tag 成功 → [ok]，不出 warn
     stub ctr <<'EOF'
@@ -729,10 +730,176 @@ EOF
         run_fn prepull_pause_image "registry.k8s.io/pause:3.10.2" \
         "registry.aliyuncs.com/google_containers/pause:3.10.2"
     assert_contains "[ok] pause pre-pulled and tagged: registry.k8s.io/pause:3.10.2" "$OUT" "成功时 [ok] 带 ref"
+    assert_eq 0 "$RC" "预拉成功返回 0"
     case "$OUT" in
         *warn*)
             echo "  FAIL [$BATS_TEST_DESCRIPTION] 成功路径不应出 warn" >&2
             return 1 ;;
     esac
+}
+
+@test "t_prepull_pause_retries_transient_pull_failure" {
+    rm -f "$TMP_DIR/ctr-pull-count"
+    stub ctr <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-n" ] && [ "$2" = "k8s.io" ]; then
+    case "${4:-}" in
+        inspect) exit 1 ;;
+        pull)
+            n=$(cat "$TMP_DIR/ctr-pull-count" 2>/dev/null || echo 0)
+            n=$((n + 1))
+            echo "$n" > "$TMP_DIR/ctr-pull-count"
+            if [ "$n" -lt 2 ]; then
+                echo "502 Bad Gateway" >&2
+                exit 1
+            fi
+            exit 0 ;;
+        tag) exit 0 ;;
+    esac
+fi
+exit 0
+EOF
+    ENV_PROXY_FILE="$TMP_DIR/no-environment" \
+        PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10" \
+        run_fn prepull_pause_image "registry.k8s.io/pause:3.10.2" \
+        "registry.aliyuncs.com/google_containers/pause:3.10.2"
+    assert_eq 0 "$RC" "第二次拉取成功时整体返回 0"
+    assert_contains "retrying" "$ERR" "第一次失败后输出重试提示"
+    assert_contains "[ok] pause pre-pulled and tagged: registry.k8s.io/pause:3.10.2" "$OUT" "重试成功后正常打标"
+    assert_eq 2 "$(cat "$TMP_DIR/ctr-pull-count")" "只重试一次即停止"
+}
+
+@test "t_retry_module_modes_and_env" {
+    stub flaky <<'EOF'
+#!/usr/bin/env bash
+n=$(cat "$TMP_DIR/flaky-count" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$TMP_DIR/flaky-count"
+[ "$n" -ge 3 ]
+EOF
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/sleep.log"
+EOF
+    rm -f "$TMP_DIR/flaky-count" "$TMP_DIR/sleep.log"
+    RETRY_MAX=3 RETRY_MODE=fixed RETRY_INTERVAL=4 run_fn retry_run "flaky" flaky
+    assert_eq 0 "$RC" "fixed mode succeeds on 3rd attempt"
+    assert_eq 3 "$(cat "$TMP_DIR/flaky-count")" "3 total attempts"
+    assert_eq $'4\n4' "$(cat "$TMP_DIR/sleep.log")" "fixed delays are constant 4s"
+    assert_contains "retrying in 4s" "$ERR" "logs retry delay"
+
+    rm -f "$TMP_DIR/flaky-count" "$TMP_DIR/sleep.log"
+    RETRY_MAX=3 RETRY_MODE=exp RETRY_INTERVAL=1 run_fn retry_run "flaky" flaky
+    assert_eq 0 "$RC" "exp mode succeeds on 3rd attempt"
+    assert_eq $'1\n2' "$(cat "$TMP_DIR/sleep.log")" "exp delays double"
+
+    rm -f "$TMP_DIR/flaky-count" "$TMP_DIR/sleep.log"
+    stub flaky <<'EOF'
+#!/usr/bin/env bash
+echo x >> "$TMP_DIR/flaky-count"
+exit 7
+EOF
+    RETRY_MAX=2 RETRY_MODE=fixed RETRY_INTERVAL=0 run_fn retry_run "always-fail" flaky
+    assert_eq 7 "$RC" "exhausted retries return last exit code"
+    assert_eq 2 "$(wc -l < "$TMP_DIR/flaky-count" | tr -d ' ')" "stops after RETRY_MAX attempts"
+}
+
+@test "t_mirror_skips_when_sources_already_target" {
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$TMP_DIR/apt.log"
+exit 0
+EOF
+    printf 'ID=ubuntu\nNAME="Ubuntu"\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n' > "$TMP_DIR/os-release"
+    mkdir -p "$TMP_DIR/apt/sources.list.d"
+    cat > "$TMP_DIR/apt/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: https://mirrors.aliyun.com/ubuntu/
+Suites: noble noble-updates noble-backports
+Components: main restricted universe multiverse
+
+Types: deb
+URIs: https://mirrors.aliyun.com/ubuntu/
+Suites: noble-security
+Components: main restricted universe multiverse
+EOF
+    OS_RELEASE_FILE="$TMP_DIR/os-release" APT_DIR="$TMP_DIR/apt" run_fn do_mirror 1
+    assert_eq 0 "$RC" "already-target mirror exits 0"
+    assert_contains "[STATUS] skipped" "$OUT" "emits skipped status marker"
+    assert_contains "already use https://mirrors.aliyun.com/ubuntu/" "$OUT" "explains nothing to change"
+    if [ -f "$TMP_DIR/apt.log" ]; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] apt-get should not run when already target" >&2
+        return 1
+    fi
+    if compgen -G "$TMP_DIR/apt/sources-backup-*" >/dev/null; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] no extra backup on skipped run" >&2
+        return 1
+    fi
+}
+
+@test "t_mirror_switch_waits_for_apt_lock_and_rewrites" {
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$TMP_DIR/apt.log"
+exit 0
+EOF
+    printf 'ID=ubuntu\nNAME="Ubuntu"\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n' > "$TMP_DIR/os-release"
+    mkdir -p "$TMP_DIR/apt/sources.list.d"
+    cat > "$TMP_DIR/apt/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: noble
+Components: main
+EOF
+    OS_RELEASE_FILE="$TMP_DIR/os-release" APT_DIR="$TMP_DIR/apt" run_fn do_mirror 1
+    assert_eq 0 "$RC" "switch to aliyun exits 0"
+    assert_contains "New sources written -> $TMP_DIR/apt/sources.list.d/ubuntu.sources" "$OUT" "rewrites deb822"
+    assert_contains "URIs: https://mirrors.aliyun.com/ubuntu/" "$(cat "$TMP_DIR/apt/sources.list.d/ubuntu.sources")" "aliyun URIs written"
+    assert_contains "DPkg::Lock::Timeout=120" "$(cat "$TMP_DIR/apt.log")" "apt-get update waits for lock"
+    assert_contains "update" "$(cat "$TMP_DIR/apt.log")" "runs apt-get update"
+    if compgen -G "$TMP_DIR/apt/sources-backup-*" >/dev/null; then
+        :
+    else
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] backup dir created before rewrite" >&2
+        return 1
+    fi
+}
+
+@test "t_mirror_does_not_skip_with_active_legacy_source" {
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$TMP_DIR/apt.log"
+exit 0
+EOF
+    printf 'ID=ubuntu\nNAME="Ubuntu"\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n' > "$TMP_DIR/os-release"
+    mkdir -p "$TMP_DIR/apt/sources.list.d"
+    cat > "$TMP_DIR/apt/sources.list.d/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: https://mirrors.aliyun.com/ubuntu/
+Suites: noble
+Components: main
+EOF
+    printf 'deb http://archive.ubuntu.com/ubuntu noble main\n' > "$TMP_DIR/apt/sources.list"
+    OS_RELEASE_FILE="$TMP_DIR/os-release" APT_DIR="$TMP_DIR/apt" run_fn do_mirror 1
+    assert_eq 0 "$RC" "legacy active source still triggers rewrite"
+    case "$OUT" in
+        *"[STATUS] skipped"*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] must not skip while legacy deb lines are active" >&2
+            return 1 ;;
+    esac
+    assert_contains "Renamed $TMP_DIR/apt/sources.list -> $TMP_DIR/apt/sources.list.disabled" "$OUT" "disables legacy source"
+    assert_contains "update" "$(cat "$TMP_DIR/apt.log")" "refreshes apt index after switch"
 }
 

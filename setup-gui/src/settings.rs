@@ -67,6 +67,10 @@ pub struct Settings {
     pub accelerator: String,
     /// 自定义脚本目录（默认 exe 同目录下 scripts/）
     pub custom_scripts_dir: Option<String>,
+    /// 标准重试模块环境变量默认值（上传带重试模块的脚本时注入；远端显式同名变量优先）
+    pub retry_max: u32,
+    pub retry_mode: String,
+    pub retry_interval_secs: u32,
 }
 
 impl Default for Settings {
@@ -83,6 +87,9 @@ impl Default for Settings {
             max_parallel: 8,
             accelerator: "https://docker.1ms.run".into(),
             custom_scripts_dir: None,
+            retry_max: 3,
+            retry_mode: "exp".into(),
+            retry_interval_secs: 2,
         }
     }
 }
