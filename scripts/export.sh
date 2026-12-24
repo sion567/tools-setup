@@ -119,7 +119,8 @@ do_check() {
   info "找到 ${#check_dirs[@]} 个目录需要校验"
   echo "" | tee -a "$LOG_TARGET"
 
-  local CHECK_SUMMARY="$RUN_DIR/check-summary-$(date +%Y%m%d-%H%M%S).csv"
+  local CHECK_SUMMARY
+  CHECK_SUMMARY="$RUN_DIR/check-summary-$(date +%Y%m%d-%H%M%S).csv"
   echo "目录,文件名,状态,期望hash,实际hash" > "$CHECK_SUMMARY"
 
   for dir in "${check_dirs[@]}"; do
@@ -136,7 +137,8 @@ do_check() {
 
     # checksum 可能写在本目录的父级（export 把 checksum 放在 CWD 而非 exported/ 内部）
     if [ -z "$cs_file" ]; then
-      local parent_dir=$(dirname "$dir")
+      local parent_dir
+      parent_dir=$(dirname "$dir")
       for pattern in "checksum.txt" "*checksum*.txt"; do
         cs_file=$(find "$parent_dir" -maxdepth 1 -name "$pattern" 2>/dev/null | head -1)
         [ -n "$cs_file" ] && break
@@ -148,7 +150,8 @@ do_check() {
       while IFS= read -r tarf; do
         if [ -f "$tarf" ]; then
           info "  计算 $(basename "$tarf") 的 sha256..."
-          local actual=$(sha256sum "$tarf" | awk '{print $1}')
+          local actual
+          actual=$(sha256sum "$tarf" | awk '{print $1}')
           log "  $(basename "$tarf"): $actual"
           echo "$(basename "$dir"),$(basename "$tarf"),NO_CHECKSUM_FILE,$actual,$actual" >> "$CHECK_SUMMARY"
         fi
@@ -158,9 +161,11 @@ do_check() {
 
     info "  校验文件: $(basename "$cs_file")"
 
-    local cs_dir=$(dirname "$cs_file")
-    local cs_base=$(basename "$cs_file")
-    cd "$cs_dir"
+    local cs_dir
+    cs_dir=$(dirname "$cs_file")
+    local cs_base
+    cs_base=$(basename "$cs_file")
+    cd "$cs_dir" || return 1
 
     # 只算一次 sha256sum -c，here-string 解析，变量在当前 shell 累加
     local check_output
@@ -189,7 +194,7 @@ do_check() {
       esac
     done <<< "$check_output"
 
-    cd "$RUN_DIR" > /dev/null
+    cd "$RUN_DIR" > /dev/null || return 1
     echo "" | tee -a "$LOG_TARGET"
   done
 
@@ -396,15 +401,15 @@ elif [ ! -s "$SUCCESS_LIST" ]; then
   warn "没有成功导出的镜像，跳过合并打包"
 else
   log "合并打包为 $TAR_OUTPUT ..."
-  cd "$OUTPUT_DIR"
+  cd "$OUTPUT_DIR" || exit 1
   if tar -cf "../$TAR_OUTPUT" -T "$SUCCESS_LIST" >> "../$LOG_TARGET" 2>&1; then
-    cd "$RUN_DIR"
+    cd "$RUN_DIR" || exit 1
     TAR_SIZE=$(du -h "$TAR_OUTPUT" | cut -f1)
     TAR_BYTES=$(file_bytes "$TAR_OUTPUT")
     log "合并完成: $TAR_OUTPUT ($TAR_SIZE)"
     TAR_OUTPUT_OK=1
   else
-    cd "$RUN_DIR"
+    cd "$RUN_DIR" || exit 1
     err "合并打包失败，跳过压缩/拆分"
     rm -f "$TAR_OUTPUT"
   fi

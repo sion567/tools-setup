@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
 # ShellCheck 基线：在 WSL/Linux 上检查脚本源码、生成物与测试脚本。
-#   bash tools/shellcheck.sh          # 门禁：只把 error 级当失败（当前基线 0 error）
-#   bash tools/shellcheck.sh --full   # 全量报告（warning/info 仍为基线告警，逐步收敛）
+#   bash tools/shellcheck.sh          # 门禁：只把 error 级当失败（当前基线 0 error / 0 warning）
+#   bash tools/shellcheck.sh --full   # 全量报告（info/style 仅提示）
 # -s bash：tools/script-src/ 的片段没有 shebang，按 bash 方言检查，避免误报 SC2148。
 # ============================================================
 set -Eeuo pipefail

@@ -1,14 +1,12 @@
-#!/usr/bin/env bash
-# ============================================================
-# push-images.sh 单元测试 —— 不碰系统、不联网：docker/curl 全走桩。
+#!/usr/bin/env bats
+# push-images.sh 的单元测试 —— 不碰系统、不联网：docker/curl 全走桩。
 # 重点：images.txt 解析（注释/空行/行内注释/CRLF/registry:2 与无 tag 跳过）、
 #       GUI 单参数多镜像的空白拆分、push 失败的汇总与退出码、--help 前置。
 # 注意：被测脚本在 source 时捕获 RUN_DIR="$(pwd)"，先 cd 进临时工作目录。
-# ============================================================
-source "$(dirname "$0")/lib.sh"
 
-mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work"
-load_script push-images.sh
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work" || exit 1
+bats_load_script push-images.sh
 
 DOCKER_LOG="$TMP_DIR/docker.log"
 
@@ -49,7 +47,7 @@ write_images_txt() { # stdin = 清单内容
     cat > "$TMP_DIR/work/images.txt"
 }
 
-t_help_and_version_first() {
+@test "t_help_and_version_first" {
     write_docker_stub "" ""
     run_fn main --help
     assert_eq 0 "$RC" "--help 退出码"
@@ -58,15 +56,13 @@ t_help_and_version_first() {
     assert_contains "push-images.sh v" "$OUT" "--version 输出"
 }
 
-t_no_docker_aborts() {
-    FAKE_ONLY="zzz"
-    run_fn main 10.0.0.1:5000 redis:7
-    FAKE_ONLY=""
+@test "t_no_docker_aborts" {
+    FAKE_ONLY="zzz" run_fn main 10.0.0.1:5000 redis:7
     assert_eq 1 "$RC" "无 docker 退出码"
     assert_contains "docker 不可用" "$OUT" "无 docker 报错"
 }
 
-t_push_from_images_txt() {
+@test "t_push_from_images_txt" {
     write_docker_stub "" ""
     stub_curl 0
     write_images_txt <<'EOF'
@@ -86,12 +82,11 @@ EOF
     assert_contains "docker push 10.0.0.1:5000/postgres:15-alpine" "$log" "postgres 行内注释已剥"
     assert_contains "docker push 10.0.0.1:5000/nginx:1.25-alpine" "$log" "空行后条目已推"
     case "$log" in
-        *registry:2*) assert_eq "未推 registry:2" "推了 registry:2" "私服自身不应入清单" ;;
-        *) assert_eq "未推 registry:2" "未推 registry:2" "私服自身跳过" ;;
+        *registry:2*) echo "  FAIL [$BATS_TEST_DESCRIPTION] 私服自身不应入清单" >&2; return 1 ;;
     esac
 }
 
-t_push_crlf_list() {
+@test "t_push_crlf_list" {
     write_docker_stub "" ""
     stub_curl 0
     printf 'redis:7-alpine\r\n\r\npostgres:15-alpine\r\n' > "$TMP_DIR/work/images.txt"
@@ -100,7 +95,7 @@ t_push_crlf_list() {
     assert_contains "成功 2 / 失败 0 / 跳过 0" "$OUT" "CRLF 行尾被剥掉"
 }
 
-t_push_args_whitespace_split() {
+@test "t_push_args_whitespace_split" {
     write_docker_stub "" ""
     stub_curl 0
     rm -f "$TMP_DIR/work/images.txt"
@@ -113,7 +108,7 @@ t_push_args_whitespace_split() {
     assert_contains "docker push 10.0.0.1:5000/postgres:15-a" "$log" "postgres 已推"
 }
 
-t_push_failures_aggregated() {
+@test "t_push_failures_aggregated" {
     # failme 推送失败；missing 本机没有（inspect 失败）；redis 正常
     write_docker_stub "failme" "missing:1"
     stub_curl 0
@@ -124,7 +119,7 @@ t_push_failures_aggregated() {
     assert_contains "docker login 10.0.0.1:5000" "$OUT" "认证失败提示"
 }
 
-t_registry_unreachable_warns_but_continues() {
+@test "t_registry_unreachable_warns_but_continues" {
     write_docker_stub "" ""
     stub_curl 1
     run_fn main 10.0.0.9:5000 redis:7
@@ -134,7 +129,7 @@ t_registry_unreachable_warns_but_continues() {
 
 # ---- --all 全量模式（v1.2.0：来源优先级 镜像参数 > --all > images.txt）----
 
-t_push_all_flag() {
+@test "t_push_all_flag" {
     write_docker_stub "" ""
     stub_curl 0
     : > "$DOCKER_LOG"
@@ -150,7 +145,7 @@ app/api:2.0
     assert_contains "docker push 10.0.0.1:5000/app/api:2.0" "$log" "api 已推"
 }
 
-t_push_images_beats_all() {
+@test "t_push_images_beats_all" {
     write_docker_stub "" ""
     stub_curl 0
     : > "$DOCKER_LOG"
@@ -164,13 +159,12 @@ app/api:2.0
     assert_contains "按参数推送" "$OUT" "--all 同传提示"
     local log; log="$(cat "$DOCKER_LOG")"
     case "$log" in
-        *app/web:1.0*) assert_eq "未推全量" "推了全量" "参数优先于 --all" ;;
-        *) assert_eq "未推全量" "未推全量" "参数优先于 --all" ;;
+        *app/web:1.0*) echo "  FAIL [$BATS_TEST_DESCRIPTION] 参数优先于 --all" >&2; return 1 ;;
     esac
 }
 
 # push 失败识别 http 私服未加 insecure-registries 的特征报错并给出解法
-t_push_https_hint() {
+@test "t_push_https_hint" {
     # failme 的 push 失败且带 HTTPS 特征报错；redis 正常成功
     write_docker_stub "failme" ""
     stub_curl 0
@@ -180,11 +174,10 @@ t_push_https_hint() {
     assert_contains "HTTP/HTTPS 不匹配" "$OUT" "特征报错识别"
     assert_contains "insecure-registries" "$OUT" "解法提示"
     assert_contains "setup-registry-client.sh 10.0.0.1:5000 --restart" "$OUT" "给出接入命令"
-    # 正常成功的用例不应出现误报（前面 redis:7 成功；本用例日志含特征串但无失败时不触发——单测里失败场景已覆盖）
 }
 
 # 私服别名标签：跳过不重复推（否则叠成非法 addr/addr/名字）；成功后清理本机别名
-t_push_skips_and_cleans_aliases() {
+@test "t_push_skips_and_cleans_aliases" {
     write_docker_stub "" ""
     stub_curl 0
     : > "$DOCKER_LOG"
@@ -199,10 +192,7 @@ t_push_skips_and_cleans_aliases() {
     local log; log="$(cat "$DOCKER_LOG")"
     assert_contains "docker push 192.168.40.9:5000/apache/kafka:4.4.0" "$log" "原名正常推"
     case "$log" in
-        *"5000/192.168.40.9:5000/"*) assert_eq "无双重前缀" "出现双重前缀" "不得推 addr/addr/名字" ;;
-        *) assert_eq "无双重前缀" "无双重前缀" "别名不重复推" ;;
+        *"5000/192.168.40.9:5000/"*) echo "  FAIL [$BATS_TEST_DESCRIPTION] 不得推 addr/addr/名字" >&2; return 1 ;;
     esac
     assert_contains "docker rmi 192.168.40.9:5000/apache/kafka:4.4.0" "$log" "成功后清理本机别名"
 }
-
-finish

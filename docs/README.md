@@ -25,13 +25,13 @@ linux-setup-gui.exe --selftest # 无窗口自检：SSH/SFTP/sudo -S 全链路（
 bash scripts/__tests__/run.sh        # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
 ```
 
-四个套件、350+ 条断言，测的是不碰系统、不联网的纯逻辑与命令拼装：
-kvm-setup（家族判定、包名、架构、镜像 URL、libvirt 判活、inventory/oslist 契约、
-桥接还原脚本）、setup-ip（回滚兜底的状态机、各后端还原）、setup-time（chrony 配置）、
-net-guard（两个脚本里的兜底原语逐字一致——单文件分发不引共享库，改一边忘另一边当场红）。
-系统命令全部由桩替代（见 `scripts/__tests__/lib.sh`）。这些脚本以 root 运行、会改网络和删虚拟机，
-而 `bash -n` 查不出逻辑错误——给脚本加功能时在对应 `*.bash` 里加一个 `t_<name>` 函数即可，
-每个踩过的坑都值得留一条用例。
+13 套 Bats 桩测试（`scripts/__tests__/*.bats`，210 个用例），测的是不碰系统、不联网的纯逻辑与命令拼装，
+覆盖生成物一致性（gen-parity）、装机脚本家族判定/包名/架构/镜像 URL、setup-ip 回滚状态机、
+setup-time/proxy/registry*、k8s-ops、镜像导出/导入/推送/同步，以及 net-guard（setup-ip.sh 与
+kvm-setup.sh 的兜底原语逐字一致——单文件分发不引共享库，改一边忘另一边当场红）。
+系统命令全部由桩替代（见 `scripts/__tests__/lib.sh` / `bats-helper.sh`）；需要 WSL/Linux 的 bats
+（1.11.1），全量约 20 秒。这些脚本以 root 运行、会改网络和删虚拟机，而 `bash -n` 查不出逻辑错误——
+给脚本加功能时在对应 `scripts/__tests__/*.bats` 里加一个 `@test "t_<name>"` 即可，每个踩过的坑都值得留一条用例。
 
 ## 渲染兼容性（RDP / 无 GPU 服务器）
 

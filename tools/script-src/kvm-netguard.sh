@@ -142,7 +142,7 @@ net_guard_apply() {
 # 确认保留新配置: 取消回滚。给 GUI/另一条 SSH 会话用（`kvm-setup.sh net-confirm`）。
 # 第一行 guard=... 给机器读: confirmed / not-ready / rolled-back / none
 net_confirm_cmd() {
-    need_root "$@"
+    need_root
     local state=""
     [ -f "$NET_GUARD_DIR/state" ] && state=$(cat "$NET_GUARD_DIR/state" 2>/dev/null)
     if [ -f "$NET_GUARD_DIR/done" ]; then
@@ -168,7 +168,7 @@ net_confirm_cmd() {
 
 # 立即回滚，不等定时器: 变更明确失败了、而会话还在的时候用
 net_rollback_cmd() {
-    need_root "$@"
+    need_root
     if [ -f "$NET_GUARD_DIR/done" ]; then
         echo "guard=rolled-back"
         return 0

@@ -244,6 +244,8 @@ net_guard_arm() { # $1=target 地址 $2=网卡
     echo "---NET-GUARD--- target=$target iface=$iface seconds=$NET_GUARD_SECS"
 }
 
+# 可选参数仅用于失败提示里回显命令；主流程不传参
+# shellcheck disable=SC2120
 need_root() { [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"; }
 
 # 变更已全部落地: 此后才接受确认
@@ -290,7 +292,7 @@ net_guard_apply() {
 # 确认保留新配置: 取消回滚。给 GUI/另一条 SSH 会话用（`<脚本> net-confirm`）。
 # 第一行 guard=... 给机器读: confirmed / not-ready / rolled-back / none
 net_confirm_cmd() {
-    need_root "$@"
+    need_root
     local state=""
     [ -f "$NET_GUARD_DIR/state" ] && state=$(cat "$NET_GUARD_DIR/state" 2>/dev/null)
     if [ -f "$NET_GUARD_DIR/done" ]; then
@@ -316,7 +318,7 @@ net_confirm_cmd() {
 
 # 立即回滚，不等定时器: 变更明确失败了、而会话还在的时候用
 net_rollback_cmd() {
-    need_root "$@"
+    need_root
     if [ -f "$NET_GUARD_DIR/done" ]; then
         echo "guard=rolled-back"
         return 0
@@ -421,7 +423,7 @@ parse_args() {
         shift
     done
     if [ ${#args[@]} -gt 0 ]; then set -- "${args[@]}"; else set --; fi
-    while getopts ":i:yndhV" opt; do
+    while getopts ":i:ynhV" opt; do
         case $opt in
             i) IFACE_ARG=$OPTARG ;;
             y) ASSUME_YES=1 ;;

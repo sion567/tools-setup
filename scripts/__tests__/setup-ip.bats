@@ -1,13 +1,16 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # setup-ip.sh 的单元测试：参数解析、输入校验、改网络的"确认或回滚"兜底。全部走桩，
 # 不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-ip
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script setup-ip.sh
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script setup-ip.sh
 
 # 兜底的文件都落在临时目录；桩进程靠环境变量找到它
 NET_GUARD_DIR="$TMP_DIR/guard"
 export NET_GUARD_DIR
 BACKUP_DIR="$TMP_DIR/backup"
+# 被测还原脚本生成时读取的默认网卡
+# shellcheck disable=SC2034
 IFACE=ens18
 
 # need_root 看 id -u
@@ -39,10 +42,12 @@ case "$1" in
 esac
 exit 0
 EOF
-# 没有 setsid 的开发环境: 让桩直接变成要跑的命令
+# 没有 setsid 的开发环境: 让桩直接变成要跑的命令。
+# 关掉 fd 3：Bats 用它收集 TAP 输出，脱离会话的后台回滚进程若继承该 fd，
+# Bats 会一直等到后台 sleep 结束才结束本用例（30s 无谓等待）。
 stub setsid <<'EOF'
 #!/usr/bin/env bash
-exec "$@"
+exec "$@" 3>&-
 EOF
 
 # 假的 nmcli: ens18 上有一条 DHCP 连接（NM_NO_CON=1 时没有连接）
@@ -72,7 +77,7 @@ with_body() { # $1=正文 其余=函数名与参数
 # ---------- 参数与校验 ----------
 
 # 兜底相关的长选项: 可带秒数；秒数只认纯数字，不会把后面的 IP 吞掉
-t_parse_args_rollback_options() {
+@test "t_parse_args_rollback_options" {
     NET_GUARD=-1 NET_GUARD_SECS=180 OPTIND=1
     parse_args --rollback -i ens33 192.168.1.100/24 192.168.1.1
     assert_eq 1 "$NET_GUARD" "--rollback: guard on"
@@ -95,9 +100,17 @@ t_parse_args_rollback_options() {
     parse_args 192.168.1.100 192.168.1.1
     assert_eq -1 "$NET_GUARD" "no flag: left to the terminal check in main"
     NET_GUARD=-1
+
+    # 遗留的 -d 不属于合法选项：必须明确报错，不能静默吞掉
+    OPTIND=1
+    run_fn parse_args -d 192.168.1.100 192.168.1.1
+    assert_eq 1 "$RC" "undocumented -d: rejected"
+    assert_contains "Unknown option: -d" "$ERR" "undocumented -d: says why"
 }
 
-t_validate_inputs() {
+@test "t_validate_inputs" {
+# 被测 validate_inputs 读取的全局变量（含 set -u 兜底）
+# shellcheck disable=SC2034
     STATIC_IP=192.168.1.100/24 GATEWAY=192.168.1.1 DNS_INPUT="" NET_GUARD=0 NET_GUARD_SECS=180
     run_fn validate_inputs
     assert_eq 0 "$RC" "address/prefix + gateway: valid"
@@ -119,7 +132,7 @@ t_validate_inputs() {
 # ---------- 兜底: 登记 / 确认 / 回滚 ----------
 
 # 登记回滚 = 写一份自包含的还原脚本 + 挂定时器；取消 = 停定时器
-t_net_guard_schedule_arms_and_cancel_stops() {
+@test "t_net_guard_schedule_arms_and_cancel_stops" {
     local body='echo hello-from-restore'
     run_fn with_body "$body" net_guard_schedule 90
     assert_eq 0 "$RC" "exit code"
@@ -147,7 +160,7 @@ t_net_guard_schedule_arms_and_cancel_stops() {
 }
 
 # 没有 systemd（容器等）: 退到脱离会话的后台进程，照样能查询、能取消
-t_net_guard_schedule_falls_back_to_background_process() {
+@test "t_net_guard_schedule_falls_back_to_background_process" {
     export SYSTEMD_RUN_FAIL=1
     # 兜底后台进程（setsid bash -c "sleep $secs; restore.sh"）必须真实存活到取消：
     # 覆盖全局 no-op sleep 桩，按参数真睡（封顶 30s 防意外挂死）；net_guard_cancel
@@ -171,7 +184,6 @@ EOF
     run_fn net_guard_pending
     assert_eq 1 "$RC" "cancelled: the background process is gone"
     unset SYSTEMD_RUN_FAIL
-    # 恢复全局 no-op sleep 桩（本文件其余用例不需要真等待）
     stub sleep <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -179,7 +191,7 @@ EOF
 }
 
 # 登记回滚时打一行标记给 GUI: 地址、网卡、秒数
-t_net_guard_arm_prints_marker() {
+@test "t_net_guard_arm_prints_marker" {
     run_fn with_body 'echo restore' net_guard_arm 192.168.1.100 ens18
     assert_contains "---NET-GUARD--- target=192.168.1.100 iface=ens18 seconds=180" "$OUT" \
         "marker carries the address to reconnect to, the NIC and the window"
@@ -187,7 +199,7 @@ t_net_guard_arm_prints_marker() {
 }
 
 # 确认与回滚的状态机: 变更没落地之前不接受确认；到点了只认"已回滚"
-t_net_confirm_and_rollback_states() {
+@test "t_net_confirm_and_rollback_states" {
     mkdir -p "$NET_GUARD_DIR"
     echo systemd > "$NET_GUARD_DIR/mode"
 
@@ -206,8 +218,8 @@ t_net_confirm_and_rollback_states() {
     run_fn net_confirm_cmd
     assert_eq 0 "$RC" "applied: confirmed"
     assert_contains "guard=confirmed" "$OUT" "applied: says so for machines"
-    [ -f "$NET_GUARD_DIR/confirmed" ]
-    assert_eq 0 $? "confirmed marker written (the waiting script looks for it)"
+    assert_eq 0 "$( [ -f "$NET_GUARD_DIR/confirmed" ] && echo 0 || echo 1 )" \
+        "confirmed marker written (the waiting script looks for it)"
     run_fn net_guard_pending
     assert_eq 1 "$RC" "confirmed: rollback cancelled"
 
@@ -225,7 +237,7 @@ t_net_confirm_and_rollback_states() {
 }
 
 # 立即回滚: 现在就执行还原脚本，不等定时器
-t_net_rollback_runs_restore_now() {
+@test "t_net_rollback_runs_restore_now" {
     run_fn with_body 'echo hello-from-restore' net_guard_schedule 600
     assert_eq 0 "$RC" "armed"
     echo applied > "$NET_GUARD_DIR/state"
@@ -233,14 +245,13 @@ t_net_rollback_runs_restore_now() {
     assert_eq 0 "$RC" "exit code"
     assert_contains "guard=rolled-back" "$OUT" "result for machines"
     assert_contains "hello-from-restore" "$OUT" "the restore steps actually ran"
-    [ -f "$NET_GUARD_DIR/done" ]
-    assert_eq 0 $? "done marker written"
+    assert_eq 0 "$( [ -f "$NET_GUARD_DIR/done" ] && echo 0 || echo 1 )" "done marker written"
     run_fn net_guard_pending
     assert_eq 1 "$RC" "rollback executed: nothing left pending"
 }
 
 # 兜底开关只认 1: 未指定时 NET_GUARD 是 -1，(( NET_GUARD )) 会把它当成真
-t_net_guard_on_only_when_explicitly_enabled() {
+@test "t_net_guard_on_only_when_explicitly_enabled" {
     NET_GUARD=-1
     run_fn net_guard_on
     assert_eq 1 "$RC" "unspecified (-1): off"
@@ -255,7 +266,8 @@ t_net_guard_on_only_when_explicitly_enabled() {
 
 # 变更本体在独立于会话的子进程里跑: 成功时它自己记下"已落地"并留下退出码，
 # 父进程原样拿到退出码与输出；失败时不记"已落地"
-t_net_guard_apply_runs_detached_and_records_state() {
+@test "t_net_guard_apply_runs_detached_and_records_state" {
+    mkdir -p "$NET_GUARD_DIR"
     demo_change() { echo "changing $1"; echo "$2" > "$TMP_DIR/applied-by-child"; }
     echo scheduled > "$NET_GUARD_DIR/state"
     run_fn net_guard_apply demo_change arg1 value1
@@ -277,7 +289,8 @@ t_net_guard_apply_runs_detached_and_records_state() {
 }
 
 # 等待确认（非交互）: 别处确认了 → 0；已回滚或没有待执行的回滚 → 1。两条都不该等满窗口
-t_net_guard_wait_reflects_confirmation() {
+@test "t_net_guard_wait_reflects_confirmation" {
+    mkdir -p "$NET_GUARD_DIR"
     touch "$NET_GUARD_DIR/confirmed"
     run_fn net_guard_wait 600 </dev/null
     assert_eq 0 "$RC" "confirmed elsewhere: success, without waiting"
@@ -296,7 +309,7 @@ t_net_guard_wait_reflects_confirmation() {
 # ---------- 各后端的还原脚本 ----------
 
 # netplan / ifupdown / networkd: 把备份的配置文件写回去再重载
-t_net_guard_body_file_backends() {
+@test "t_net_guard_body_file_backends" {
     BACKEND=netplan
     run_fn net_guard_body
     assert_contains "rm -f /etc/netplan/*.yaml" "$OUT" "netplan: drops what the change wrote"
@@ -319,8 +332,10 @@ t_net_guard_body_file_backends() {
 }
 
 # NetworkManager: 按属性还原（keyfile / ifcfg 两种存法都认），不依赖配置文件
-t_net_guard_body_nmcli_restores_properties() {
+@test "t_net_guard_body_nmcli_restores_properties" {
     local U=11111111-2222-3333-4444-555555555555
+# 被测 net_guard_body 读取的后端选择变量
+# shellcheck disable=SC2034
     BACKEND=nmcli
     run_fn net_guard_body
     assert_eq 0 "$RC" "exit code"
@@ -352,7 +367,7 @@ EOF
 # ---------- 主流程的顺序 ----------
 
 # 兜底不能弄反顺序: 先备份、再登记回滚、最后才动网络；变更失败时立即回滚
-t_main_backs_up_before_arming_and_arms_before_changing() {
+@test "t_main_backs_up_before_arming_and_arms_before_changing" {
     local body after_backup
     body=$(declare -f main)
     after_backup=${body#*backup_configs}
@@ -366,11 +381,9 @@ t_main_backs_up_before_arming_and_arms_before_changing() {
 }
 
 # netplan 后端不再用 netplan try（改 IP 时会话一断它就自己回滚，新 IP 留不住）
-t_backend_netplan_applies_directly() {
+@test "t_backend_netplan_applies_directly" {
     local body
     body=$(declare -f backend_netplan)
     assert_contains "netplan apply" "$body" "netplan: applies"
     assert_eq 0 "$(printf '%s\n' "$body" | grep -c 'netplan try')" "netplan: no more netplan try"
 }
-
-finish

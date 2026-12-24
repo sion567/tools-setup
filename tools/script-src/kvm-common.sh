@@ -1,4 +1,6 @@
 
+# 跨片段常量：kvm-actions.sh / GUI 读取
+# shellcheck disable=SC2034
 VM_DIR="/var/lib/libvirt/images"
 
 TS=$(date +%Y%m%d-%H%M%S)
@@ -245,10 +247,20 @@ RESULT_END="---RESULT-END---"
 #      ---BRIDGES---  每行一个宿主机网桥名（inventory）
 #      ---OSIDS---    每行一个常用 os-variant 短 ID（oslist）
 #      ---END---      收尾标记: 缺了它说明输出被截断（SSH 半路断开等），解析方应丢弃整份
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 INV_BEGIN="---VMINV---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 STORAGE_BEGIN="---STORAGE---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 BRIDGES_BEGIN="---BRIDGES---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 OSIDS_BEGIN="---OSIDS---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 SECTIONS_END="---END---"
 # 网桥从 sysfs 直读（/sys/class/net/<名>/bridge 存在即网桥），不依赖 virsh；
 # 测试里会把它指到临时目录

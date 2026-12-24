@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # ============================================================
 # setup-registry-client.sh 单元测试 —— 不碰系统：/etc/docker/daemon.json
 # 通过覆盖 DAEMON_JSON 指到临时文件，root 检查用 id 桩绕过。
@@ -6,7 +6,7 @@
 #       daemon.json 合并幂等（python3/python/jq 兜底链，解释器缺失走手工指引）、
 #       probe 探测（网关命中/候选去重/桥接直连/全不可达/空仓提示/缓存建议）。
 # ============================================================
-source "$(dirname "$0")/lib.sh"
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
 
 # containerd 路径整体指到临时区：无论开发机有没有真实 /etc/containerd 都不影响。
 # 注意必须在 load_script 之前 export——脚本顶部的 CERTS_DIR="${CONTAINERD_CERTS_DIR:-...}"
@@ -16,7 +16,18 @@ export CONTAINERD_CONFIG="$TMP_DIR/etc/containerd/config.toml"
 mkdir -p "$(dirname "$CONTAINERD_CONFIG")"
 printf 'version = 3\nconfig_path = "%s"\n' "$CONTAINERD_CERTS_DIR" > "$CONTAINERD_CONFIG"
 
-load_script setup-registry-client.sh
+bats_load_script setup-registry-client.sh
+
+# id 桩伪装 root；systemctl 不真重启。
+# 旧 harness 中它们由靠前的用例留下，Bats 每用例独立进程，必须在文件级显式声明。
+stub id <<'EOF'
+#!/bin/bash
+printf '0'
+EOF
+stub systemctl <<'EOF'
+#!/bin/bash
+exit 0
+EOF
 
 # 合并逻辑依赖真实解释器（python3/python/jq 至少其一）；都没有的环境只测手工指引兜底
 have_json_interpreter() {
@@ -25,7 +36,7 @@ have_json_interpreter() {
         || builtin command -v jq >/dev/null 2>&1
 }
 
-t_strip_scheme() {
+@test "t_strip_scheme" {
     run_fn strip_scheme "http://host:5000/"
     assert_eq "host:5000" "$OUT" "剥 http 前缀与尾斜杠"
     run_fn strip_scheme "https://registry.internal:443"
@@ -34,33 +45,33 @@ t_strip_scheme() {
     assert_eq "192.168.40.9:5000" "$OUT" "无前缀原样保留"
 }
 
-t_normalize_mirror() {
+@test "t_normalize_mirror" {
     run_fn normalize_mirror "host:5001"
     assert_eq "http://host:5001" "$OUT" "无 scheme 补 http://"
     run_fn normalize_mirror "http://host:5001/"
     assert_eq "http://host:5001" "$OUT" "已有 scheme 保留、去尾斜杠"
 }
 
-t_check_addr_rejects_scheme() {
+@test "t_check_addr_rejects_scheme" {
     run_fn check_addr "http://host:5000"
     assert_eq 1 "$RC" "带 scheme 的地址报错"
     assert_contains "不要带" "$OUT" "报错文案"
 }
 
-t_missing_mirror_value_dies() {
+@test "t_missing_mirror_value_dies" {
     # --mirror 后面没跟地址：在参数解析阶段就该死掉（不到 need_root）
     run_fn main 192.168.40.9:5000 --mirror
     assert_eq 1 "$RC" "--mirror 缺参数退出码"
     assert_contains "--mirror" "$OUT" "--mirror 缺参数报错"
 }
 
-t_usage_without_args() {
+@test "t_usage_without_args" {
     run_fn main
     assert_eq 1 "$RC" "无参数退出码"
     assert_contains "用法" "$OUT" "无参数打印用法"
 }
 
-t_apply_full_and_idempotent() {
+@test "t_apply_full_and_idempotent" {
     if ! have_json_interpreter; then
         assert_eq "skip" "skip" "本机无 python3/python/jq，跳过合并用例"
         return
@@ -107,13 +118,12 @@ EOF
     j="$(cat "$DAEMON_JSON")"
     assert_contains "192.168.40.9:5001" "$j" "mirror 不受 remove 影响"
     if grep -q '"insecure-registries"' "$DAEMON_JSON"; then
-        assert_eq "键已删" "键未删净" "insecure-registries 删空后应移除键"
-    else
-        assert_eq "键已删" "键已删" "insecure-registries 删空后移除键"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] insecure-registries 删空后应移除键" >&2
+        return 1
     fi
 }
 
-t_merge_rejects_non_object_root() {
+@test "t_merge_rejects_non_object_root" {
     if ! have_json_interpreter; then
         assert_eq "skip" "skip" "本机无 python3/python/jq，跳过合并用例"
         return
@@ -126,7 +136,7 @@ t_merge_rejects_non_object_root() {
     assert_eq "[1,2]" "$(cat "$DAEMON_JSON")" "原文件未被破坏"
 }
 
-t_merge_manual_instructions_when_no_interpreter() {
+@test "t_merge_manual_instructions_when_no_interpreter" {
     # FAKE_ONLY 让 command -v 对 python3/python/jq 全部假装不存在
     if ! have_json_interpreter; then
         assert_eq "skip" "skip" "本机本就无解释器，无法模拟缺失场景"
@@ -135,6 +145,8 @@ t_merge_manual_instructions_when_no_interpreter() {
     DAEMON_JSON="$TMP_DIR/manual.json"
     FAKE_ONLY="zzz"
     run_fn merge_daemon_json "$DAEMON_JSON" insecure-registries add x:5000
+# 恢复 command -v 假查询表默认行为
+# shellcheck disable=SC2034
     FAKE_ONLY=""
     assert_eq 3 "$RC" "无解释器走手工指引退出码"
     assert_contains "手工编辑" "$ERR" "手工编辑指引"
@@ -172,7 +184,7 @@ stub_probe_curl() {
     chmod +x "$STUB_DIR/curl"
 }
 
-t_probe_gateway_hit_with_cache() {
+@test "t_probe_gateway_hit_with_cache" {
     stub_ip "192.168.122.1"
     stub_probe_curl ""
     run_fn main probe
@@ -185,7 +197,7 @@ t_probe_gateway_hit_with_cache() {
     assert_contains "--noproxy" "$(cat "$TMP_DIR/curl.log")" "curl 带 --noproxy"
 }
 
-t_probe_dedup_same_candidate() {
+@test "t_probe_dedup_same_candidate" {
     stub_ip "192.168.122.1"
     stub_probe_curl ""
     run_fn main probe 5000 192.168.122.1
@@ -193,7 +205,7 @@ t_probe_dedup_same_candidate() {
     assert_eq 1 "$(printf '%s' "$OUT" | grep -c '可达: http://192.168.122.1:5000')" "网关与直连同址只测一次"
 }
 
-t_probe_bridged_extra_addr() {
+@test "t_probe_bridged_extra_addr" {
     # NAT 网关上没有私服（模拟无响应），桥接直连地址 40.91 才是私服
     stub_ip "192.168.122.1"
     stub_probe_curl "192.168.40.91"
@@ -204,7 +216,7 @@ t_probe_bridged_extra_addr() {
     assert_contains "setup-registry-client.sh 192.168.40.91:5000" "$OUT" "下一步命令用直连地址"
 }
 
-t_probe_all_unreachable() {
+@test "t_probe_all_unreachable" {
     stub_ip "192.168.122.1"
     # 全部主机模拟无响应（match 串取一个必然不在候选里的）
     stub_probe_curl "0.0.0.0"
@@ -214,7 +226,7 @@ t_probe_all_unreachable() {
     assert_contains "防火墙" "$OUT" "排查建议"
 }
 
-t_probe_empty_catalog() {
+@test "t_probe_empty_catalog" {
     stub_ip "192.168.122.1"
     stub_probe_curl "" '{"repositories":[]}'
     run_fn main probe
@@ -225,7 +237,7 @@ t_probe_empty_catalog() {
 
 # ---- containerd（K8s 节点）侧配置 ----
 
-t_containerd_hosts_written() {
+@test "t_containerd_hosts_written" {
     # 显式指回临时 certs.d（前面的用例可能改过这两个全局变量）
     CERTS_DIR="$CONTAINERD_CERTS_DIR"
     CTRD_CONFIG="$CONTAINERD_CONFIG"
@@ -256,13 +268,12 @@ EOF
     run_fn main remove 192.168.122.1:5000
     assert_eq 0 "$RC" "remove 退出码"
     if [ -f "$f1" ]; then
-        assert_eq "hosts.toml 已删" "hosts.toml 未删" "remove 应清理生成的私服 hosts.toml"
-    else
-        assert_eq "hosts.toml 已删" "hosts.toml 已删" "remove 应清理生成的私服 hosts.toml"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] remove 应清理生成的私服 hosts.toml" >&2
+        return 1
     fi
 }
 
-t_containerd_no_config_path_warns() {
+@test "t_containerd_no_config_path_warns" {
     # config.toml 没启用 config_path：hosts.toml 写了也不生效，必须警告
     CERTS_DIR="$TMP_DIR/etc2/containerd/certs.d"
     CTRD_CONFIG="$TMP_DIR/etc2/containerd/config.toml"
@@ -274,7 +285,7 @@ t_containerd_no_config_path_warns() {
     assert_contains "不会生效" "$OUT" "警告说明后果"
 }
 
-t_containerd_empty_config_path_warns() {
+@test "t_containerd_empty_config_path_warns" {
     # runtime 步骤会把 2.x 的 config_path 清成空串来给 registry.mirrors 让路——
     # 此前只 grep 行存在，空值会静默漏报，导致 certs.d 写了不生效
     CERTS_DIR="$TMP_DIR/etc3/containerd/certs.d"
@@ -287,7 +298,7 @@ t_containerd_empty_config_path_warns() {
     assert_contains "不会生效" "$OUT" "空值说明后果"
 }
 
-t_containerd_absent_skips() {
+@test "t_containerd_absent_skips" {
     # 纯 docker 机器：没有 containerd 就静默跳过，不报错。
     # 注意 dirname(CERTS_DIR) 必须不存在才算"没装"（have_containerd 按它判断）；
     # 用完恢复全局值，避免泄漏给按字母序后跑的用例
@@ -303,7 +314,7 @@ t_containerd_absent_skips() {
 
 # ---- 公共加速器模式（--mirror 无值取 ACCELERATOR_DEFAULT 常量；多 mirror 合并写入）----
 
-t_accelerator_default_multi() {
+@test "t_accelerator_default_multi" {
     stub id <<'IDEOF'
 #!/bin/bash
 printf '0'
@@ -328,13 +339,12 @@ SYSEOF
     assert_contains '[host."https://b.example"]' "$(cat "$f")" "hosts.toml 加速器 2"
     # 不碰 insecure-registries（accelerator-only 机器不需要）
     if grep -q '"insecure-registries"' "$DAEMON_JSON"; then
-        assert_eq "有 insecure" "无 insecure" "accelerator-only 不应写 insecure-registries"
-    else
-        assert_eq "无 insecure" "无 insecure" "accelerator-only 不写 insecure-registries"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] accelerator-only 不应写 insecure-registries" >&2
+        return 1
     fi
 }
 
-t_accelerator_multi_flag_merge() {
+@test "t_accelerator_multi_flag_merge" {
     CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
     ACCELERATOR_DEFAULT=""
     DAEMON_JSON="$TMP_DIR/d6.json"
@@ -346,7 +356,9 @@ t_accelerator_multi_flag_merge() {
     assert_eq 1 "$(grep -c 'server = ' "$f")" "server 上游只出现一次"
 }
 
-t_accelerator_unconfigured_dies() {
+@test "t_accelerator_unconfigured_dies" {
+# 被测 main 读取的加速器默认值覆盖
+# shellcheck disable=SC2034
     ACCELERATOR_DEFAULT=""
     DAEMON_JSON="$TMP_DIR/d7.json"
     run_fn main --mirror
@@ -371,7 +383,7 @@ exit 0
 SLEEPEOF
 }
 
-t_multi_addrs_split_and_remove_one() {
+@test "t_multi_addrs_split_and_remove_one" {
     stub_client_apply
     CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
     DAEMON_JSON="$TMP_DIR/d_multi.json"
@@ -384,9 +396,8 @@ t_multi_addrs_split_and_remove_one() {
     assert_contains '"192.168.40.9:5000"' "$j" "地址 1 写入"
     assert_contains '"192.168.40.8:5000"' "$j" "地址 2 写入"
     if grep -q '192.168.40.8:5000 192.168' "$DAEMON_JSON"; then
-        assert_eq "无整串地址" "出现带空格整串" "地址不得以整串写入"
-    else
-        assert_eq "无整串地址" "无整串地址" "地址已拆分写入"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 地址不得以整串写入" >&2
+        return 1
     fi
     local f1="$CONTAINERD_CERTS_DIR/192.168.40.9:5000/hosts.toml"
     local f2="$CONTAINERD_CERTS_DIR/192.168.40.8:5000/hosts.toml"
@@ -398,16 +409,15 @@ t_multi_addrs_split_and_remove_one() {
     j="$(cat "$DAEMON_JSON")"
     assert_contains '"192.168.40.8:5000"' "$j" "另一私服保留"
     if grep -q '192.168.40.9:5000' "$DAEMON_JSON"; then
-        assert_eq "已移除" "仍存在" "指定私服应从 daemon.json 移除"
-    else
-        assert_eq "已移除" "已移除" "指定私服已从 daemon.json 移除"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 指定私服应从 daemon.json 移除" >&2
+        return 1
     fi
     assert_eq "已删" "$([ -f "$f1" ] && echo 未删 || echo 已删)" "被移除地址的 hosts.toml"
     assert_eq "保留" "$([ -f "$f2" ] && echo 保留 || echo 缺失)" "另一地址的 hosts.toml"
     BACKUP_DIR="$save_bak"
 }
 
-t_mirror_sequence_replaces_but_keeps_private_addrs() {
+@test "t_mirror_sequence_replaces_but_keeps_private_addrs" {
     stub_client_apply
     CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
     DAEMON_JSON="$TMP_DIR/d_seq.json"
@@ -427,9 +437,8 @@ t_mirror_sequence_replaces_but_keeps_private_addrs() {
     j="$(cat "$DAEMON_JSON")"
     assert_contains '"http://192.168.40.91:5000"' "$j" "新 mirror 生效"
     if grep -q 'docker.1ms.run' "$DAEMON_JSON" || grep -q 'docker.1ms.run' "$hosts"; then
-        assert_eq "旧 mirror 已替换" "旧 mirror 残留" "registry-mirrors / hosts.toml 应整份替换"
-    else
-        assert_eq "旧 mirror 已替换" "旧 mirror 已替换" "旧 mirror 已从两处移除"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] registry-mirrors / hosts.toml 应整份替换" >&2
+        return 1
     fi
     assert_contains '[host."http://192.168.40.91:5000"]' "$(cat "$hosts")" "新 docker.io hosts.toml"
     assert_contains '"192.168.40.91:5000"' "$j" "私服地址仍在"
@@ -445,7 +454,7 @@ t_mirror_sequence_replaces_but_keeps_private_addrs() {
     BACKUP_DIR="$save_bak"
 }
 
-t_remove_one_mirror_keeps_other() {
+@test "t_remove_one_mirror_keeps_other" {
     stub_client_apply
     CERTS_DIR="$CONTAINERD_CERTS_DIR"; CTRD_CONFIG="$CONTAINERD_CONFIG"
     DAEMON_JSON="$TMP_DIR/d_rmm.json"
@@ -461,9 +470,8 @@ t_remove_one_mirror_keeps_other() {
     assert_eq 0 "$RC" "remove 单 mirror 退出码"
     local j; j="$(cat "$DAEMON_JSON")"
     if grep -q '192.168.40.9:5001' "$DAEMON_JSON" || grep -q '192.168.40.9:5001' "$hosts"; then
-        assert_eq "mirror1 已移除" "mirror1 残留" "指定 mirror 应从两处移除"
-    else
-        assert_eq "mirror1 已移除" "mirror1 已移除" "指定 mirror 已从两处移除"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 指定 mirror 应从两处移除" >&2
+        return 1
     fi
     assert_contains '"https://b.example"' "$j" "daemon.json 其余 mirror 保留"
     assert_contains '[host."https://b.example"]' "$(cat "$hosts")" "hosts.toml 其余 mirror 保留"
@@ -472,9 +480,8 @@ t_remove_one_mirror_keeps_other() {
     run_fn main remove --mirror https://b.example
     assert_eq 0 "$RC" "remove 最后一个 mirror 退出码"
     if grep -q 'registry-mirrors' "$DAEMON_JSON"; then
-        assert_eq "键已删" "键残留" "registry-mirrors 删空后应移除键"
-    else
-        assert_eq "键已删" "键已删" "registry-mirrors 键已移除"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] registry-mirrors 删空后应移除键" >&2
+        return 1
     fi
     assert_eq "已清理" "$([ -f "$hosts" ] && echo 残留 || echo 已清理)" "无 mirror 时 docker.io hosts.toml 应删除"
     BACKUP_DIR="$save_bak"
@@ -482,7 +489,7 @@ t_remove_one_mirror_keeps_other() {
 
 # ---- 0.1 设计：--target 拆开 Docker / containerd 两个配置面 ----
 
-t_target_docker_does_not_touch_containerd() {
+@test "t_target_docker_does_not_touch_containerd" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/tgt_docker/certs.d"; CTRD_CONFIG="$TMP_DIR/tgt_docker/config.toml"
     DAEMON_JSON="$TMP_DIR/d_tgt_docker.json"
@@ -499,7 +506,7 @@ t_target_docker_does_not_touch_containerd() {
     BACKUP_DIR="$save_bak"
 }
 
-t_target_containerd_does_not_touch_daemon_json() {
+@test "t_target_containerd_does_not_touch_daemon_json" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/tgt_ctrd/certs.d"; CTRD_CONFIG="$TMP_DIR/tgt_ctrd/config.toml"
     mkdir -p "$(dirname "$CTRD_CONFIG")"
@@ -522,7 +529,7 @@ t_target_containerd_does_not_touch_daemon_json() {
     assert_eq "已删" "$([ -f "$CERTS_DIR/docker.io/hosts.toml" ] && echo 未删 || echo 已删)" "docker.io hosts.toml 已删"
 }
 
-t_https_private_skips_insecure() {
+@test "t_https_private_skips_insecure" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/https_priv/certs.d"; CTRD_CONFIG="$TMP_DIR/https_priv/config.toml"
     mkdir -p "$(dirname "$CTRD_CONFIG")"
@@ -534,7 +541,7 @@ t_https_private_skips_insecure() {
     assert_contains 'server = "https://registry.internal:5000"' "$(cat "$CERTS_DIR/registry.internal:5000/hosts.toml")" "containerd 写 https 端点"
 }
 
-t_self_signed_private_adds_insecure_and_skip_verify() {
+@test "t_self_signed_private_adds_insecure_and_skip_verify" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/selfsign/certs.d"; CTRD_CONFIG="$TMP_DIR/selfsign/config.toml"
     mkdir -p "$(dirname "$CTRD_CONFIG")"
@@ -548,7 +555,7 @@ t_self_signed_private_adds_insecure_and_skip_verify() {
     assert_contains 'skip_verify = true' "$(cat "$f")" "containerd 跳过证书校验"
 }
 
-t_http_mirror_insecure_removed_with_mirror() {
+@test "t_http_mirror_insecure_removed_with_mirror" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/http_mirror/certs.d"; CTRD_CONFIG="$TMP_DIR/http_mirror/config.toml"
     mkdir -p "$(dirname "$CTRD_CONFIG")"
@@ -562,13 +569,12 @@ t_http_mirror_insecure_removed_with_mirror() {
     assert_eq 0 "$RC" "移除 HTTP mirror 退出码"
     j="$(cat "$DAEMON_JSON")"
     if grep -q 'm1.internal:5001' "$DAEMON_JSON"; then
-        assert_eq "已清空" "有残留" "移除 mirror 同时清掉自动补的 insecure 条目"
-    else
-        assert_eq "已清空" "已清空" "移除 mirror 同时清掉自动补的 insecure 条目"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 移除 mirror 同时清掉自动补的 insecure 条目" >&2
+        return 1
     fi
 }
 
-t_k8s_registry_mapping_keeps_existing() {
+@test "t_k8s_registry_mapping_keeps_existing" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/k8s_map/certs.d"; CTRD_CONFIG="$TMP_DIR/k8s_map/config.toml"
     mkdir -p "$(dirname "$CTRD_CONFIG")" "$CERTS_DIR/registry.k8s.io"
@@ -580,7 +586,7 @@ t_k8s_registry_mapping_keeps_existing() {
     assert_eq 'server = "https://custom.k8s.io"' "$(cat "$CERTS_DIR/registry.k8s.io/hosts.toml")" "已有映射不覆盖"
 }
 
-t_legacy_migration_marker_is_rewritten_and_removable() {
+@test "t_legacy_migration_marker_is_rewritten_and_removable" {
     stub_client_apply
     CERTS_DIR="$TMP_DIR/legacy_marker/certs.d"; CTRD_CONFIG="$TMP_DIR/legacy_marker/config.toml"
     DAEMON_JSON="$TMP_DIR/d_legacy_marker.json"
@@ -596,9 +602,8 @@ t_legacy_migration_marker_is_rewritten_and_removable() {
     assert_eq 0 "$RC" "迁移标记文件可被加速器卡重写"
     assert_contains '[host."https://new.example"]' "$(cat "$CERTS_DIR/docker.io/hosts.toml")" "旧迁移镜像列表被新 mirror 替换"
     if grep -q 'old.example' "$CERTS_DIR/docker.io/hosts.toml"; then
-        assert_eq "旧 mirror 已替换" "旧 mirror 残留" "迁移生成的 docker.io hosts.toml 应被整份替换"
-    else
-        assert_eq "旧 mirror 已替换" "旧 mirror 已替换" "迁移生成的 docker.io hosts.toml 应被整份替换"
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 迁移生成的 docker.io hosts.toml 应被整份替换" >&2
+        return 1
     fi
     run_fn main --target containerd remove 192.168.40.9:5000 --mirror https://new.example
     assert_eq 0 "$RC" "迁移生成的 hosts.toml 可被 remove"
@@ -607,7 +612,7 @@ t_legacy_migration_marker_is_rewritten_and_removable() {
     BACKUP_DIR="$save_bak"
 }
 
-t_target_invalid_dies() {
+@test "t_target_invalid_dies" {
     stub_client_apply
     DAEMON_JSON="$TMP_DIR/d_badtarget.json"
     run_fn main --target dockerfile 192.168.40.9:5000
@@ -615,4 +620,3 @@ t_target_invalid_dies() {
     assert_contains "--target 只接受" "$OUT" "非法 target 报错"
 }
 
-finish

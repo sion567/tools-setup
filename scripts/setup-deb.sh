@@ -32,6 +32,8 @@ set -Eeuo pipefail
 
 VERSION="1.1"
 
+# 跨片段常量：deb.sh / rhel.sh 读取
+# shellcheck disable=SC2034
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
@@ -39,9 +41,13 @@ IMAGE_REPO="registry.aliyuncs.com/google_containers"
 # 从这里读代理注入 ctr 命令——不用会话里的环境变量（GUI 长连接是连接建立时的旧快照，
 # apply 之后不会刷新，见 setup-proxy.sh / AGENTS.md）
 ENV_PROXY_FILE="${ENV_PROXY_FILE:-/etc/environment}"
+# 顶层常量：保留供后续 CNI 安装与 gen-parity 名单校验
+# shellcheck disable=SC2034
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
 # 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
 # 块默认注释，do_cni 里做了放开+改网段的兼容处理
+# 跨片段常量：deb.sh / rhel.sh 的 do_cni 读取
+# shellcheck disable=SC2034
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
 # 调试模式: sudo DEBUG=1 bash <本脚本> <action> ...
@@ -55,6 +61,8 @@ die() {
 }
 trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
 
+# 可选参数仅用于失败提示里回显命令；主流程不传参
+# shellcheck disable=SC2120
 need_root() {
     [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
 }
@@ -284,10 +292,10 @@ migrate_containerd_mirrors() {
 # 没装 cri-tools 时退回 ctr 插件表（且只认 runtime 插件，不能拿 images 插件当通过）。
 verify_containerd_cri() {
     local endpoint="unix:///var/run/containerd/containerd.sock"
-    local i out=""
+    local out=""
     if command -v crictl >/dev/null 2>&1; then
         local cri_err=""
-        for i in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             if cri_err=$(crictl --runtime-endpoint "$endpoint" info 2>&1 >/dev/null); then
                 echo "[ok] containerd CRI plugin active ($(containerd_version))"
                 return 0
@@ -298,7 +306,7 @@ verify_containerd_cri() {
         printf '%s\n' "$cri_err" | tail -n 5 >&2 || true
     else
         command -v ctr >/dev/null 2>&1 || return 0
-        for i in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             out=$(ctr plugins ls 2>/dev/null || true)
             if printf '%s\n' "$out" | awk '
                 $1 == "io.containerd.cri.v1" && $2 == "runtime" && $NF == "ok" { ok = 1 }
@@ -396,7 +404,7 @@ set_hostname() {
 
 # ---------- node-prep: worker/次节点前置（hostname + swap），控制面由 init 覆盖 ----------
 do_node_prep() {
-    need_root "$@"
+    need_root
     local hostname="" disable_swap=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -488,7 +496,7 @@ cluster_ready_probe() { # $1=kubeconfig 路径
 }
 
 do_precheck() {
-    need_root "$@"
+    need_root
     local fails=0 warns=0 proxy="" cfg="" dropin=""
     local sandbox_ref="" imgs="" present=0 img rel name tag full url mcode
     local hdrs code auth realm service tj mtok
@@ -858,6 +866,8 @@ use_apt_proxy() {
 
 # precheck 的下载代理来源：apt 配置里的代理（与 use_apt_proxy 同源）
 precheck_load_proxy() {
+# 跨片段变量：common.sh 的 precheck 读取
+# shellcheck disable=SC2034
     PRECHECK_PROXY=$(apt_proxy_url || true)
 }
 
@@ -911,7 +921,7 @@ apt_install() {
 
 # ---------- mirror: apt 源换国内镜像 ----------
 do_mirror() {
-    need_root "$@"
+    need_root
     detect_distro
 
     # 官方源地址按发行版自动区分
@@ -1050,7 +1060,7 @@ EOF
 }
 
 do_docker() {
-    need_root "$@"
+    need_root
     detect_distro
 
     local arg="" test=0 choice MIRROR=""
@@ -1088,7 +1098,8 @@ do_docker() {
         *) MIRROR="$arg" ;;
     esac
 
-    local backup_dir="/var/backups/docker-config/$(date +%Y%m%d-%H%M%S)"
+    local backup_dir
+    backup_dir="/var/backups/docker-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$backup_dir"
     [ -f "$DOCKER_APT_SOURCES" ] \
         && cp -a "$DOCKER_APT_SOURCES" "$backup_dir/" || true
@@ -1164,7 +1175,7 @@ EOF
 }
 
 do_k8s() {
-    need_root "$@"
+    need_root
     detect_distro
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
@@ -1190,7 +1201,7 @@ do_k8s() {
 
 # ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
 do_index_update() {
-    need_root "$@"
+    need_root
     detect_distro
     use_apt_proxy
 
@@ -1203,7 +1214,7 @@ do_index_update() {
 
 # ---------- update: 系统软件包更新（索引 + 全量升级，不含内核） ----------
 do_update() {
-    need_root "$@"
+    need_root
     detect_distro
     use_apt_proxy
 
@@ -1235,7 +1246,7 @@ EOF
 
 # ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
 do_kernel_update() {
-    need_root "$@"
+    need_root
     detect_distro
     use_apt_proxy
 
@@ -1264,7 +1275,7 @@ do_kernel_update() {
 
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
 do_docker_update() {
-    need_root "$@"
+    need_root
     detect_distro
     use_apt_proxy
 
@@ -1282,7 +1293,7 @@ do_docker_update() {
 
 # ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
 do_k8s_update() {
-    need_root "$@"
+    need_root
     detect_distro
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
@@ -1357,7 +1368,7 @@ ensure_containerd() {
 
 # ---------- containerd-install: 只负责安装/升级 containerd >= 1.7 ----------
 do_containerd_install() {
-    need_root "$@"
+    need_root
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "[ERROR] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
     fi
@@ -1367,7 +1378,7 @@ do_containerd_install() {
 
 # ---------- containerd-config: containerd 配置（certs.d 机制；不负责安装、代理 drop-in、镜像源） ----------
 do_containerd_config() {
-    need_root "$@"
+    need_root
     command -v containerd >/dev/null 2>&1 \
         || die "containerd not found - run 'containerd-install' first"
     containerd_version_ok \
@@ -1375,7 +1386,8 @@ do_containerd_config() {
 
     local cfg="/etc/containerd/config.toml"
     local certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
-    local backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
+    local backup_dir
+    backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
     [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
 
@@ -1471,7 +1483,7 @@ cni_binaries() {
 
 # ---------- init: 初始化控制平面 ----------
 do_init() {
-    need_root "$@"
+    need_root
     local k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
     if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
         die "existing control-plane state found in $k8s_etc - refusing to init (if a cluster is already running, skip init; only run 'sudo bash $0 reset -y' if you intend to destroy and re-init)"
@@ -1538,8 +1550,10 @@ do_init() {
     echo "  3) workers: run k8s + containerd-install + containerd-config on them (docker optional), then: sudo bash $0 join"
 }
 
+# 支持可选的 flannel|calico 与 -c CIDR 参数（GUI/手动调用可覆盖默认）
+# shellcheck disable=SC2120
 do_cni() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
     local plugin="flannel" cidr=""
@@ -1641,7 +1655,7 @@ do_cni() {
 
 # ---------- join: 打印 worker 加入命令 ----------
 do_join() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     echo "Run this ON EACH WORKER node (workers need: k8s + containerd-install + containerd-config first; docker optional):"
@@ -1658,7 +1672,7 @@ do_status() {
 
 # ---------- reset: 清空集群 ----------
 do_reset() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     local assume=0

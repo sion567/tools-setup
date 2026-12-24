@@ -1,16 +1,14 @@
-#!/usr/bin/env bash
-# ============================================================
-# setup-registry.sh 单元测试 —— 不碰系统、不联网：docker/curl 全走桩。
+#!/usr/bin/env bats
+# setup-registry.sh 的单元测试 —— 不碰系统、不联网：docker/curl 全走桩。
 # 重点：子命令分派与报错、docker run 参数拼装（端口/数据目录/上游）、
 #       remove 的容器清理与数据保留提示、连通性自检的退出码。
-# ============================================================
-source "$(dirname "$0")/lib.sh"
 
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
 # 数据目录指到临时区：断言不依赖真实 /data，脚本在 source 时读取这些默认值
 REGISTRY_DATA_DIR="$TMP_DIR/data/registry"
 CACHE_DATA_DIR="$TMP_DIR/data/cache"
 mkdir -p "$REGISTRY_DATA_DIR" "$CACHE_DATA_DIR"
-load_script setup-registry.sh
+bats_load_script setup-registry.sh
 
 DOCKER_LOG="$TMP_DIR/docker.log"
 
@@ -41,7 +39,7 @@ printf '200'
 EOF
 }
 
-t_version_and_usage() {
+@test "t_version_and_usage" {
     run_fn main --version
     assert_eq 0 "$RC" "--version 退出码"
     assert_contains "setup-registry.sh v" "$OUT" "版本输出"
@@ -51,7 +49,7 @@ t_version_and_usage() {
     assert_contains "用法" "$OUT" "未知子命令打印用法"
 }
 
-t_remove_requires_instance() {
+@test "t_remove_requires_instance" {
     write_docker_stub 0 0 0 ""
     run_fn main remove
     assert_eq 1 "$RC" "remove 缺实例名退出码"
@@ -61,7 +59,7 @@ t_remove_requires_instance() {
     assert_contains "未知实例" "$OUT" "remove 未知实例报错"
 }
 
-t_remove_host_keeps_data() {
+@test "t_remove_host_keeps_data" {
     write_docker_stub 0 0 0 "registry"
     run_fn main remove host
     assert_eq 0 "$RC" "remove host 退出码"
@@ -69,16 +67,14 @@ t_remove_host_keeps_data() {
     assert_contains "数据目录保留" "$OUT" "数据目录保留提示"
 }
 
-t_deploy_host_needs_docker() {
+@test "t_deploy_host_needs_docker" {
     # FAKE_ONLY 让 command -v docker 假装找不到（不受开发机真装 docker 影响）
-    FAKE_ONLY="zzz"
-    run_fn main host
-    FAKE_ONLY=""
+    FAKE_ONLY="zzz" run_fn main host
     assert_eq 1 "$RC" "无 docker 退出码"
     assert_contains "docker" "$OUT" "无 docker 报错"
 }
 
-t_deploy_host_ok() {
+@test "t_deploy_host_ok" {
     write_docker_stub 0 0 0 ""
     stub_curl_200
     run_fn main host 6000
@@ -94,7 +90,7 @@ t_deploy_host_ok() {
     assert_contains "--noproxy" "$(cat "$TMP_DIR/curl.log")" "探活 curl 绕开代理"
 }
 
-t_deploy_host_run_fail() {
+@test "t_deploy_host_run_fail" {
     write_docker_stub 0 1 0 ""
     stub_curl_200
     run_fn main host
@@ -102,7 +98,7 @@ t_deploy_host_run_fail() {
     assert_contains "启动失败" "$OUT" "启动失败报错"
 }
 
-t_deploy_cache_ok() {
+@test "t_deploy_cache_ok" {
     write_docker_stub 0 0 0 ""
     stub_curl_200
     run_fn main cache 6001
@@ -115,7 +111,7 @@ t_deploy_cache_ok() {
     assert_contains "registry-mirrors" "$OUT" "客户端 mirrors 提示"
 }
 
-t_deploy_cache_proxy_inherited() {
+@test "t_deploy_cache_proxy_inherited" {
     write_docker_stub 0 0 0 ""
     stub_curl_200
     # cache 进程拉上游需要代理：显式 REG_CACHE_PROXY 优先（也可继承当前 shell 代理变量）
@@ -125,7 +121,7 @@ t_deploy_cache_proxy_inherited() {
     assert_contains "-e NO_PROXY=localhost,127.0.0.1,::1" "$(cat "$DOCKER_LOG")" "NO_PROXY 豁免本机"
 }
 
-t_deploy_harbor_checks() {
+@test "t_deploy_harbor_checks" {
     # compose 插件缺失
     write_docker_stub 0 0 1 ""
     run_fn main harbor
@@ -138,14 +134,14 @@ t_deploy_harbor_checks() {
     assert_contains "harbor-offline-installer" "$OUT" "缺安装包报错"
 }
 
-t_test_cmd_reachable() {
+@test "t_test_cmd_reachable" {
     stub_curl_200
     run_fn main test 10.0.0.9:5000
     assert_eq 0 "$RC" "test 可达退出码"
     assert_contains "/v2/ 正常" "$OUT" "test 可达提示"
 }
 
-t_test_cmd_unreachable() {
+@test "t_test_cmd_unreachable" {
     stub curl <<'EOF'
 #!/bin/bash
 exit 1
@@ -154,5 +150,3 @@ EOF
     assert_eq 1 "$RC" "test 不可达退出码"
     assert_contains "无响应" "$OUT" "test 不可达报错"
 }
-
-finish

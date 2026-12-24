@@ -136,13 +136,15 @@ mode_check() {
   local nocheck=0
   local groups=0
 
-  local SUMMARY_CSV="$RUN_DIR/check-summary-$(date +%Y%m%d-%H%M%S).csv"
+  local SUMMARY_CSV
+  SUMMARY_CSV="$RUN_DIR/check-summary-$(date +%Y%m%d-%H%M%S).csv"
   echo "组名,文件名,状态,备注" > "$SUMMARY_CSV"
 
   for group_dir in "$base_dir"/*/; do
     [ ! -d "$group_dir" ] && continue
     groups=$((groups + 1))
-    local gname=$(basename "$group_dir")
+    local gname
+    gname=$(basename "$group_dir")
 
     info "----------------------------------------"
     info "组: $gname"
@@ -163,7 +165,8 @@ mode_check() {
       fi
       while IFS= read -r tarf; do
         [ -f "$tarf" ] || continue
-        local hash=$(sha256sum "$tarf" | awk '{print $1}')
+        local hash
+        hash=$(sha256sum "$tarf" | awk '{print $1}')
         info "  $(basename "$tarf"): $hash"
         echo "$gname,$(basename "$tarf"),NO_CHECKSUM,无校验文件，已计算hash" >> "$SUMMARY_CSV"
         total=$((total + 1))
@@ -174,9 +177,11 @@ mode_check() {
 
     info "  校验文件: $(basename "$cs")"
 
-    local cs_dir=$(dirname "$cs")
-    local cs_base=$(basename "$cs")
-    cd "$cs_dir"
+    local cs_dir
+    cs_dir=$(dirname "$cs")
+    local cs_base
+    cs_base=$(basename "$cs")
+    cd "$cs_dir" || return 1
 
     local check_output
     check_output=$(sha256sum -c "$cs_base" 2>&1)
@@ -202,7 +207,7 @@ mode_check() {
       total=$((total + 1))
     done <<< "$check_output"
 
-    cd "$RUN_DIR" > /dev/null
+    cd "$RUN_DIR" > /dev/null || return 1
   done
 
   echo "" | tee -a "$RUN_DIR/import.log"
@@ -251,7 +256,8 @@ mode_load_only() {
     exit 1
   fi
 
-  local SUMMARY_CSV="$RUN_DIR/load-summary-$(date +%Y%m%d-%H%M%S).csv"
+  local SUMMARY_CSV
+  SUMMARY_CSV="$RUN_DIR/load-summary-$(date +%Y%m%d-%H%M%S).csv"
   echo "组名,镜像文件,load状态,docker镜像名,备注" > "$SUMMARY_CSV"
 
   local total=0
@@ -260,7 +266,8 @@ mode_load_only() {
 
   for group_dir in "$base_dir"/*/; do
     [ ! -d "$group_dir" ] && continue
-    local gname=$(basename "$group_dir")
+    local gname
+    gname=$(basename "$group_dir")
     info "========================================"
     info "组: $gname"
     info "========================================"
@@ -272,15 +279,17 @@ mode_load_only() {
 
     if [ -n "$cs" ]; then
       info "  校验中..."
-      local cs_dir=$(dirname "$cs")
-      local cs_base=$(basename "$cs")
-      cd "$cs_dir"
+      local cs_dir
+      cs_dir=$(dirname "$cs")
+      local cs_base
+      cs_base=$(basename "$cs")
+      cd "$cs_dir" || return 1
       if ! sha256sum -c "$cs_base" >> "$RUN_DIR/import.log" 2>&1; then
         warn "  校验有失败，仍尝试继续 load..."
       else
         log "  校验通过"
       fi
-      cd "$RUN_DIR" > /dev/null
+      cd "$RUN_DIR" > /dev/null || return 1
     fi
 
     local tars
@@ -302,7 +311,8 @@ mode_load_only() {
       if echo "$load_output" | grep -Eq '^Loaded image'; then
         log "    load 成功"
         loaded=$((loaded + 1))
-        local loaded_img=$(echo "$load_output" | sed -n 's/^Loaded image.*: //p' | head -1)
+        local loaded_img
+        loaded_img=$(echo "$load_output" | sed -n 's/^Loaded image.*: //p' | head -1)
         [ -z "$loaded_img" ] && loaded_img="unknown"
         echo "$gname,$(basename "$tar_file"),OK,$loaded_img," >> "$SUMMARY_CSV"
       else
@@ -348,7 +358,8 @@ mode_registry() {
     info "  docker run -d -p 5000:5000 -v /data/registry:/var/lib/registry --name mirror registry:3.1.4"
   fi
 
-  local SUMMARY_CSV="$RUN_DIR/registry-push-summary-$(date +%Y%m%d-%H%M%S).csv"
+  local SUMMARY_CSV
+  SUMMARY_CSV="$RUN_DIR/registry-push-summary-$(date +%Y%m%d-%H%M%S).csv"
   echo "组名,原镜像,push后地址,load状态,push状态,备注" > "$SUMMARY_CSV"
 
   # ---- 第一步：加载所有镜像 ----
@@ -390,8 +401,9 @@ mode_registry() {
 
   if [ -n "$csv_files" ]; then
     for csvf in $csv_files; do
-      local gname=$(basename "$(dirname "$csvf")")
-      while IFS=',' read -r idx grp img tag digest arch tarf size status note; do
+      local gname
+      gname=$(basename "$(dirname "$csvf")")
+      while IFS=',' read -r _ _ img _ _ _ _ _ status _; do
         [ "$status" != "OK" ] && continue
         [ -z "$img" ] && continue
 
@@ -459,8 +471,10 @@ mode_harbor() {
   harbor_url="${harbor_url#https://}"
   harbor_url="${harbor_url%/}"
 
-  local registry_host=$(echo "$harbor_url" | cut -d'/' -f1)
-  local project=$(echo "$harbor_url" | cut -d'/' -f2-)
+  local registry_host
+  registry_host=$(echo "$harbor_url" | cut -d'/' -f1)
+  local project
+  project=$(echo "$harbor_url" | cut -d'/' -f2-)
 
   info "  Registry: $registry_host"
   info "  Project:  $project"
@@ -483,7 +497,8 @@ mode_harbor() {
     fi
   fi
 
-  local SUMMARY_CSV="$RUN_DIR/harbor-push-summary-$(date +%Y%m%d-%H%M%S).csv"
+  local SUMMARY_CSV
+  SUMMARY_CSV="$RUN_DIR/harbor-push-summary-$(date +%Y%m%d-%H%M%S).csv"
   echo "组名,原镜像,Harbor地址,load状态,push状态,日期tag,备注" > "$SUMMARY_CSV"
 
   # ---- 先 load ----
@@ -525,7 +540,8 @@ mode_harbor() {
   if [ -z "$csv_files" ]; then
     warn "未找到镜像清单 CSV，尝试从 docker images 推断..."
     while read img; do
-      local safe_img=$(echo "$img" | tr '/:@' '__-')
+      local safe_img
+      safe_img=$(echo "$img" | tr '/:@' '__-')
       local remote_tag="$registry_host/$project/$safe_img"
       if docker tag "$img" "$remote_tag" 2>>"$RUN_DIR/import.log"; then
         if docker push "$remote_tag" 2>>"$RUN_DIR/import.log"; then
@@ -539,18 +555,21 @@ mode_harbor() {
     done < <(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>')
   else
     for csvf in $csv_files; do
-      local gname=$(basename "$(dirname "$csvf")")
+      local gname
+      gname=$(basename "$(dirname "$csvf")")
       info "处理组: $gname ($(basename "$csvf"))"
 
-      while IFS=',' read -r idx grp img tag digest arch tarf size status note; do
+      while IFS=',' read -r _ _ img _ _ _ _ _ status _; do
         [ "$status" != "OK" ] && continue
         [ -z "$img" ] && continue
 
         info "  处理: $img"
 
-        local safe_img=$(echo "$img" | tr '/:@' '__-')
+        local safe_img
+        safe_img=$(echo "$img" | tr '/:@' '__-')
         local remote_tag="$registry_host/$project/$safe_img"
-        local date_tag="$registry_host/$project/${safe_img}-$(date +%Y%m%d)"
+        local date_tag
+        date_tag="$registry_host/$project/${safe_img}-$(date +%Y%m%d)"
 
         if docker tag "$img" "$remote_tag" 2>>"$RUN_DIR/import.log"; then
           log "    tag: $remote_tag"

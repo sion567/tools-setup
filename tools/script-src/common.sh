@@ -1,3 +1,5 @@
+# 跨片段常量：deb.sh / rhel.sh 读取
+# shellcheck disable=SC2034
 K8S_SERIES_DEFAULT="1.37"
 PAUSE_IMAGE="registry.aliyuncs.com/google_containers/pause:3.10"
 IMAGE_REPO="registry.aliyuncs.com/google_containers"
@@ -5,9 +7,13 @@ IMAGE_REPO="registry.aliyuncs.com/google_containers"
 # 从这里读代理注入 ctr 命令——不用会话里的环境变量（GUI 长连接是连接建立时的旧快照，
 # apply 之后不会刷新，见 setup-proxy.sh / AGENTS.md）
 ENV_PROXY_FILE="${ENV_PROXY_FILE:-/etc/environment}"
+# 顶层常量：保留供后续 CNI 安装与 gen-parity 名单校验
+# shellcheck disable=SC2034
 CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
 # 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
 # 块默认注释，do_cni 里做了放开+改网段的兼容处理
+# 跨片段常量：deb.sh / rhel.sh 的 do_cni 读取
+# shellcheck disable=SC2034
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
 # 调试模式: sudo DEBUG=1 bash <本脚本> <action> ...
@@ -21,6 +27,8 @@ die() {
 }
 trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
 
+# 可选参数仅用于失败提示里回显命令；主流程不传参
+# shellcheck disable=SC2120
 need_root() {
     [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
 }
@@ -250,10 +258,10 @@ migrate_containerd_mirrors() {
 # 没装 cri-tools 时退回 ctr 插件表（且只认 runtime 插件，不能拿 images 插件当通过）。
 verify_containerd_cri() {
     local endpoint="unix:///var/run/containerd/containerd.sock"
-    local i out=""
+    local out=""
     if command -v crictl >/dev/null 2>&1; then
         local cri_err=""
-        for i in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             if cri_err=$(crictl --runtime-endpoint "$endpoint" info 2>&1 >/dev/null); then
                 echo "[ok] containerd CRI plugin active ($(containerd_version))"
                 return 0
@@ -264,7 +272,7 @@ verify_containerd_cri() {
         printf '%s\n' "$cri_err" | tail -n 5 >&2 || true
     else
         command -v ctr >/dev/null 2>&1 || return 0
-        for i in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
             out=$(ctr plugins ls 2>/dev/null || true)
             if printf '%s\n' "$out" | awk '
                 $1 == "io.containerd.cri.v1" && $2 == "runtime" && $NF == "ok" { ok = 1 }
@@ -362,7 +370,7 @@ set_hostname() {
 
 # ---------- node-prep: worker/次节点前置（hostname + swap），控制面由 init 覆盖 ----------
 do_node_prep() {
-    need_root "$@"
+    need_root
     local hostname="" disable_swap=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -454,7 +462,7 @@ cluster_ready_probe() { # $1=kubeconfig 路径
 }
 
 do_precheck() {
-    need_root "$@"
+    need_root
     local fails=0 warns=0 proxy="" cfg="" dropin=""
     local sandbox_ref="" imgs="" present=0 img rel name tag full url mcode
     local hdrs code auth realm service tj mtok

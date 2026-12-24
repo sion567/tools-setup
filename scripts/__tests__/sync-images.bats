@@ -1,15 +1,15 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # ============================================================
-# sync-images.sh 单元测试 —— 不碰系统、不联网：skopeo/docker/curl/ssh/apt-get 全走桩。
+# sync-images.sh 的单元测试 —— 不碰系统、不联网：skopeo/docker/curl/ssh/apt-get 全走桩。
 # 重点：skopeo copy 命令拼装（--tls-verify=false / docker-daemon / docker:// 目标）、
 #       --namespace 前缀与非法值拒绝、镜像来源（参数拆分/images.txt/--all/远端列表）、
 #       跳过规则、--pull-missing 仓到仓直拷、skopeo 自动安装编排、pull 的 ssh save|load 流。
 # 注意：被测脚本在 source 时捕获 RUN_DIR="$(pwd)"，先 cd 进临时工作目录。
 # ============================================================
-source "$(dirname "$0")/lib.sh"
 
-mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work"
-load_script sync-images.sh
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work" || exit 1
+bats_load_script sync-images.sh
 
 DOCKER_LOG="$TMP_DIR/docker.log"
 SKOPEO_LOG="$TMP_DIR/skopeo.log"
@@ -105,7 +105,7 @@ reset_logs() {
     : > "$SKOPEO_LOG"; : > "$DOCKER_LOG"; : > "$SSH_LOG"; : > "$APT_LOG"
 }
 
-t_version_and_usage() {
+@test "t_version_and_usage" {
     run_fn main --help
     assert_eq 0 "$RC" "--help 退出码"
     assert_contains "用法" "$OUT" "--help 打印用法"
@@ -118,13 +118,13 @@ t_version_and_usage() {
     assert_contains "用法" "$OUT" "未知子命令同时打印用法"
 }
 
-t_push_requires_addr() {
+@test "t_push_requires_addr" {
     run_fn main push
     assert_eq 1 "$RC" "缺私服地址退出码"
     assert_contains "缺少私服地址" "$OUT" "缺私服地址报错"
 }
 
-t_push_uses_skopeo() {
+@test "t_push_uses_skopeo" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -141,7 +141,7 @@ EOF
     assert_contains "docker image inspect redis:7-alpine" "$(cat "$DOCKER_LOG")" "先查本机有没有"
 }
 
-t_push_args_whitespace_split() {
+@test "t_push_args_whitespace_split" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -156,7 +156,7 @@ t_push_args_whitespace_split() {
     assert_contains "docker-daemon:postgres:15-a docker://10.0.0.1:5000/postgres:15-a" "$log" "postgres 已推"
 }
 
-t_push_skip_rules() {
+@test "t_push_skip_rules" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -174,12 +174,13 @@ EOF
     local log; log="$(cat "$SKOPEO_LOG")"
     assert_contains "docker-daemon:redis:7-alpine" "$log" "只有 redis 入推"
     case "$log" in
-        *busybox*|*"registry:2"*|notag*) assert_eq "其余全跳过" "推了被跳过的" "被跳镜像不应出现在 skopeo 日志" ;;
-        *) assert_eq "其余全跳过" "其余全跳过" "被跳镜像不在 skopeo 日志" ;;
+        *busybox*|*"registry:2"*|notag*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] 被跳镜像不应出现在 skopeo 日志" >&2
+            return 1 ;;
     esac
 }
 
-t_push_all_lists_via_docker_images() {
+@test "t_push_all_lists_via_docker_images" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -195,7 +196,7 @@ t_push_all_lists_via_docker_images() {
     assert_contains "docker images --format" "$(cat "$DOCKER_LOG")" "全量来源是 docker images"
 }
 
-t_push_namespace() {
+@test "t_push_namespace" {
     stub_curl 0
     # 非法值：大写/空格直接拒绝（在 ensure_skopeo 之前就挡掉）
     run_fn main push 10.0.0.1:5000 redis:7 --namespace GroupA
@@ -212,7 +213,7 @@ t_push_namespace() {
     assert_contains "docker://10.0.0.1:5000/env-ns/redis:7" "$(cat "$SKOPEO_LOG")" "NAMESPACE env 等价 --namespace"
 }
 
-t_push_missing_fails_without_flag() {
+@test "t_push_missing_fails_without_flag" {
     write_docker_stub "missing"     # missing:1 本机没有
     stub_curl 0
     write_skopeo_stub
@@ -223,12 +224,13 @@ t_push_missing_fails_without_flag() {
     assert_contains "成功 1 / 失败 1 / 跳过 0" "$OUT" "计数"
     local log; log="$(cat "$SKOPEO_LOG")"
     case "$log" in
-        *docker.io*) assert_eq "默认不联网补拉" "补拉了" "未加 --pull-missing 不应碰 docker.io" ;;
-        *) assert_eq "默认不联网补拉" "默认不联网补拉" "未加 --pull-missing 不碰 docker.io" ;;
+        *docker.io*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] 未加 --pull-missing 不应碰 docker.io" >&2
+            return 1 ;;
     esac
 }
 
-t_push_missing_direct_copy_with_flag() {
+@test "t_push_missing_direct_copy_with_flag" {
     write_docker_stub "missing"
     stub_curl 0
     write_skopeo_stub
@@ -243,7 +245,7 @@ t_push_missing_direct_copy_with_flag() {
     assert_contains "docker://docker.io/missing:1" "$(cat "$SKOPEO_LOG")" "env 开关等价"
 }
 
-t_pull_missing_uses_env_file_proxy() {
+@test "t_pull_missing_uses_env_file_proxy" {
     # skopeo 的 HTTP 请求走它自己的进程环境（客户端出网，不吃任何 daemon 配置）：
     # 会话没有代理变量（GUI 旧会话快照，apply 之后不刷新）时，公网补拉必须从
     # /etc/environment 现读注入
@@ -274,7 +276,7 @@ EOF
     assert_contains "https_proxy=[none]" "$(cat "$SKOPEO_LOG")" "skopeo 未被注入代理"
 }
 
-t_skopeo_missing_triggers_install_and_hint() {
+@test "t_skopeo_missing_triggers_install_and_hint" {
     # 模拟"只有 apt-get、没有 skopeo"的机器：假 command 表把 skopeo 判成不存在
     FAKE_CMDS="docker curl apt-get"
     FAKE_ONLY="zzz"
@@ -294,8 +296,12 @@ EOF
     assert_contains "手工安装" "$OUT" "给出手工安装指引"
 }
 
-t_skopeo_install_fail_aborts() {
+@test "t_skopeo_install_fail_aborts" {
+# 假 command -v 查询表，模拟机器缺 skopeo
+# shellcheck disable=SC2034
     FAKE_CMDS="docker curl apt-get"
+# 假 command -v 查询表，模拟机器缺 skopeo
+# shellcheck disable=SC2034
     FAKE_ONLY="zzz"
     write_docker_stub ""
     stub_curl 0
@@ -305,14 +311,12 @@ t_skopeo_install_fail_aborts() {
 redis:7-alpine
 EOF
     run_fn main push 10.0.0.1:5000
-    FAKE_CMDS=""
-    FAKE_ONLY=""
     assert_eq 1 "$RC" "安装失败退出码"
     assert_contains "手工安装" "$OUT" "安装失败给出手工指引"
     assert_contains "apt-get install -y skopeo" "$(cat "$APT_LOG")" "确实尝试过安装"
 }
 
-t_pull_ssh_save_load_push() {
+@test "t_pull_ssh_save_load_push" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -328,7 +332,7 @@ t_pull_ssh_save_load_push() {
     assert_contains "Loaded image" "$OUT" "docker load 结果回显"
 }
 
-t_pull_namespace() {
+@test "t_pull_namespace" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -339,7 +343,7 @@ t_pull_namespace() {
     assert_contains "docker-daemon:redis:7 docker://10.9.8.7:5000/group-a/redis:7" "$(cat "$SKOPEO_LOG")" "目标私服与前缀同时生效"
 }
 
-t_pull_remote_list_filters() {
+@test "t_pull_remote_list_filters" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -353,7 +357,7 @@ t_pull_remote_list_filters() {
     assert_contains "docker-daemon:redis:7 docker://127.0.0.1:5000/redis:7" "$(cat "$SKOPEO_LOG")" "只有 redis 入库"
 }
 
-t_pull_ssh_unreachable() {
+@test "t_pull_ssh_unreachable" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -366,7 +370,7 @@ t_pull_ssh_unreachable() {
 }
 
 # push 前探出 daemon API 版本并导出（Docker 28+ 最低 1.44，老 skopeo 固定发 1.41 会被拒）
-t_push_exports_daemon_api_version() {
+@test "t_push_exports_daemon_api_version" {
     write_docker_stub ""
     stub_curl 0
     write_skopeo_stub
@@ -382,5 +386,3 @@ t_push_exports_daemon_api_version() {
     assert_contains "未能读取 daemon API 版本" "$OUT" "降级警告"
     unset DOCKER_VERSION_FAIL
 }
-
-finish

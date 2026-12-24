@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================
-# Bats 试点公共辅助：复用 lib.sh 的桩目录 / command -v 假查询表 /
+# Bats 公共辅助：复用 lib.sh 的桩目录 / command -v 假查询表 /
 # 脚本加载，但断言改为返回非零让 Bats 判红；run_fn 保持 OUT/ERR/RC 三分口径。
 # 每个 @test 由 Bats 在独立进程里跑，lib.sh 会为它创建独立 TMP_DIR；
-# teardown() 统一清理，teardown 的桩与临时文件不会跨用例泄漏。
+# teardown() 统一清理，桩与临时文件不会跨用例泄漏。
+# 脱离会话的后台桩（如 setsid）必须关 fd 3（exec "$@" 3>&-），否则继承 Bats 的
+# TAP 输出 fd，会让用例白等后台进程结束。
 # ============================================================
 
 # shellcheck source=lib.sh
@@ -48,8 +50,14 @@ assert_contains() { # $1=子串 $2=文本 $3=说明
 # 内部用 || 吞掉被测函数的预期非零退出码，避免触发 Bats 的 errexit。
 run_fn() { # 其余参数=函数名与参数；结果写入 OUT / ERR / RC
     local rc=0
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     OUT=$( ("$@") 2>"$TMP_DIR/bats-stderr" ) || rc=$?
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     RC=$rc
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     ERR=$(cat "$TMP_DIR/bats-stderr")
     return 0
 }

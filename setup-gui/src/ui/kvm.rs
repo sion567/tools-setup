@@ -185,7 +185,7 @@ pub const OSIDS_BEGIN: &str = "---OSIDS---";
 pub const SECTIONS_END: &str = "---END---";
 
 /// 清单刷新跑的命令：宿主机上的 kvm-setup.sh inventory。
-/// 清单逻辑放在脚本里——能用桩做单元测试（scripts/__tests__/kvm-setup.bash），
+/// 清单逻辑放在脚本里——能用桩做单元测试（scripts/__tests__/kvm-setup.bats），
 /// 没有 GUI 时在 SSH 里也能手敲；GUI 只负责切段解析。脚本随作业上传，与普通步骤同一机制
 pub fn inventory_command() -> String {
     format!(

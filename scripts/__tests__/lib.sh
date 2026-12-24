@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# 脚本单元测试的公共部分——被 scripts/__tests__/*.bash 逐个 source。
+# 脚本单元测试的公共部分——由 scripts/__tests__/bats-helper.sh source
+# （旧 harness 的 load_script / finish 保留兼容，当前套件全部为 .bats）。
 #
 # 测的是"不碰系统、不联网"的纯逻辑与命令拼装：家族判定、包名、架构映射、
 # 镜像 URL、libvirt 判活……系统命令一律用桩替代：
@@ -9,7 +10,7 @@
 # 这些脚本都以 root 跑、会改网络和删虚拟机，bash -n 查不出逻辑错误；
 # 每个函数的踩坑修复都应该在这里留下一条用例。
 #
-# 约定：每个测试是一个 t_<name> 函数；测试文件末尾调用 finish 汇总退出码。
+# 约定（Bats 套件已改用 @test "t_<name>"，见 bats-helper.sh；旧 load_script/finish 仅兼容）。
 # ============================================================
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -88,8 +89,14 @@ load_script() { # $1=scripts/ 下的文件名
 
 # 在子进程里调用被测函数并收集结果：函数里的 die/exit 只会结束子进程
 run_fn() { # 其余参数=函数名与参数；结果写入 OUT / ERR / RC
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     OUT=$( ("$@") 2>"$TMP_DIR/stderr" )
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     RC=$?
+# run_fn 的输出全局变量，由各测试套件读取
+# shellcheck disable=SC2034
     ERR=$(cat "$TMP_DIR/stderr")
 }
 
@@ -118,7 +125,8 @@ assert_contains() { # $1=子串 $2=文本 $3=说明
 
 # 逐个运行本文件里定义的 t_* 函数，输出用例级（TAP 风格）结果并汇总；失败时退出码非 0。
 # 用例级判定：该用例执行期间 FAIL 增长、返回非零、或一条断言都没跑（PASS 未增长），
-# 都算失败。没有 t_* 的套件（如 net-guard.bash 在文件顶层直接断言）整体算一个隐式用例。
+# 都算失败。没有 t_* 的套件（如当时的 net-guard.bash，现为 net-guard.bats）
+# 整体算一个隐式用例。
 finish() {
     local names=()
     local name p0 f0 rc i total list

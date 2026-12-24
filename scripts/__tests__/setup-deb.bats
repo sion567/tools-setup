@@ -1,15 +1,19 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # setup-deb.sh 的单元测试：containerd 缺失时自动补齐（K8s 不再要求先装 Docker）。
 # 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-deb
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script setup-deb.sh
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script setup-deb.sh
 
 # 测试里轮询间隔缩短到 50ms，避免每装一次都等心跳周期
+# 缩短被测脚本心跳等待，仅测试用
+# shellcheck disable=SC2034
 HEARTBEAT_INTERVAL=0.05
 
 # 默认让 command -v 只看桩目录（桩文件放进 $STUB_DIR 即视为已安装）；
 # 不暴露宿主机真实命令，避免 WSL 上预装的 containerd 等让用例失真。
 FAKE_ONLY=""
+# 限制 command -v 只看桩目录，供被测脚本读取
+# shellcheck disable=SC2034
 FAKE_STUBS_ONLY=1
 
 # apt-config 桩：未配置代理，use_apt_proxy 输出空
@@ -67,7 +71,7 @@ reset_containerd_env() {
     FAKE_ONLY=""
 }
 
-t_apt_proxy_url_prefers_http_and_avoids_sigpipe() {
+@test "t_apt_proxy_url_prefers_http_and_avoids_sigpipe" {
     # 大量 apt-config 输出 + pipefail：awk 不能用 exit 提前关管道（会 141 SIGPIPE）
     stub apt-config <<'EOF'
 #!/usr/bin/env bash
@@ -107,7 +111,7 @@ stub_containerd_version() {
     chmod +x "$STUB_DIR/containerd"
 }
 
-t_containerd_version_ok_boundaries() {
+@test "t_containerd_version_ok_boundaries" {
     reset_containerd_env
     stub_containerd_version 1.5.11
     run_fn containerd_version_ok
@@ -130,7 +134,7 @@ EOF
     rm -f "$STUB_DIR/containerd"
 }
 
-t_ensure_containerd_upgrades_old_version() {
+@test "t_ensure_containerd_upgrades_old_version" {
     reset_containerd_env
     stub_containerd_version 1.5.11
     stub_apt_get_installs containerd.io
@@ -147,7 +151,7 @@ EOF
     assert_contains "install -y containerd.io" "$(cat "$TMP_DIR/apt.log")" "installs containerd.io"
 }
 
-t_ensure_containerd_noop_when_present() {
+@test "t_ensure_containerd_noop_when_present" {
     reset_containerd_env
     stub_containerd_version 2.1.4
     run_fn ensure_containerd
@@ -155,7 +159,7 @@ t_ensure_containerd_noop_when_present() {
     assert_eq "" "$OUT" "already-present containerd -> no output"
 }
 
-t_verify_containerd_cri_uses_crictl() {
+@test "t_verify_containerd_cri_uses_crictl" {
     reset_containerd_env
     stub_containerd_version 2.1.4
     stub crictl <<'EOF'
@@ -180,7 +184,7 @@ EOF
     rm -f "$STUB_DIR/crictl" "$STUB_DIR/sleep"
 }
 
-t_ensure_containerd_installs_from_distro() {
+@test "t_ensure_containerd_installs_from_distro" {
     reset_containerd_env
     stub_apt_get_installs containerd
     run_fn ensure_containerd
@@ -191,7 +195,7 @@ t_ensure_containerd_installs_from_distro() {
     assert_contains "NEEDRESTART_MODE=a" "$(cat "$TMP_DIR/apt.log" 2>/dev/null)" "needrestart does not prompt"
 }
 
-t_ensure_containerd_falls_back_to_docker_ce_repo() {
+@test "t_ensure_containerd_falls_back_to_docker_ce_repo" {
     reset_containerd_env
     stub_apt_get_installs containerd.io
     stub_curl_ok
@@ -211,7 +215,7 @@ EOF
     assert_contains "fake-key" "$(cat "$TMP_DIR/docker.asc")" "downloads keyring"
 }
 
-t_ensure_containerd_repo_suite_falls_back_to_noble() {
+@test "t_ensure_containerd_repo_suite_falls_back_to_noble" {
     reset_containerd_env
     stub_apt_get_installs containerd.io
     stub_curl_ok
@@ -224,7 +228,7 @@ EOF
     assert_contains "Suites: noble" "$(cat "$TMP_DIR/docker.sources")" "unknown codename falls back to noble"
 }
 
-t_ensure_containerd_fails_when_both_paths_fail() {
+@test "t_ensure_containerd_fails_when_both_paths_fail" {
     reset_containerd_env
     stub_apt_get_installs none
     stub_curl_ok
@@ -237,7 +241,7 @@ EOF
     assert_contains "failed to install containerd.io" "$ERR" "explains final failure"
 }
 
-t_enable_containerd_certs_d() {
+@test "t_enable_containerd_certs_d" {
     local cfg="$TMP_DIR/config.toml" certs="$TMP_DIR/certs.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -253,15 +257,15 @@ EOF
     run_fn enable_containerd_certs_d "$cfg" "$certs"
     assert_eq 0 "$RC" "enable certs.d rc 0"
     assert_contains "config_path = \"$certs\"" "$(cat "$cfg")" "config_path points to certs.d"
-    if grep -q 'registry.mirrors' "$cfg"; then
-        assert_eq "旧式已清" "旧式残留" "legacy registry.mirrors removed (互斥)"
-    else
-        assert_eq "旧式已清" "旧式已清" "legacy registry.mirrors removed (互斥)"
-    fi
+    case "$(cat "$cfg")" in
+        *registry.mirrors*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] legacy registry.mirrors removed (互斥)" >&2
+            return 1 ;;
+    esac
     assert_contains "image_decryption" "$(cat "$cfg")" "other plugin sections preserved"
 }
 
-t_enable_containerd_certs_d_adds_missing_config_path() {
+@test "t_enable_containerd_certs_d_adds_missing_config_path" {
     local cfg="$TMP_DIR/config-no-path.toml" certs="$TMP_DIR/certs2.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -274,7 +278,7 @@ EOF
     assert_contains "config_path = \"$certs\"" "$(cat "$cfg")" "config_path added"
 }
 
-t_migrate_containerd_mirrors_to_certs_d() {
+@test "t_migrate_containerd_mirrors_to_certs_d" {
     local cfg="$TMP_DIR/config-v2.toml" certs="$TMP_DIR/migrate-certs.d"
     cat > "$cfg" <<'EOF'
 version = 2
@@ -297,7 +301,7 @@ EOF
     assert_eq 'server = "https://custom"' "$(cat "$f2")" "existing hosts.toml preserved"
 }
 
-t_migrate_containerd_mirrors_multiline_and_tls() {
+@test "t_migrate_containerd_mirrors_multiline_and_tls" {
     local cfg="$TMP_DIR/config-multiline.toml" certs="$TMP_DIR/multiline-certs.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -318,7 +322,7 @@ EOF
     assert_contains '# generated by setup-registry-client.sh' "$(cat "$f")" "统一生成标记"
 }
 
-t_migrate_containerd_mirrors_does_not_silently_drop_unparseable() {
+@test "t_migrate_containerd_mirrors_does_not_silently_drop_unparseable" {
     local cfg="$TMP_DIR/config-bad-mirror.toml" certs="$TMP_DIR/bad-certs.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -330,7 +334,7 @@ EOF
     assert_contains "no endpoint could be parsed" "$ERR" "explains unparseable mirror config"
 }
 
-t_enable_containerd_certs_d_keeps_existing_registry_section() {
+@test "t_enable_containerd_certs_d_keeps_existing_registry_section" {
     local cfg="$TMP_DIR/config-existing-registry.toml" certs="$TMP_DIR/certs3.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -344,7 +348,7 @@ EOF
     assert_contains "drain = false" "$(cat "$cfg")" "existing registry keys preserved"
 }
 
-t_write_certs_d_hosts_incremental() {
+@test "t_write_certs_d_hosts_incremental" {
     local certs="$TMP_DIR/write-certs.d"
     run_fn write_certs_d_hosts "$certs" "docker.io" "https://registry-1.docker.io" \
         "https://docker.1ms.run" "https://docker.1ms.run"
@@ -355,11 +359,11 @@ t_write_certs_d_hosts_incremental() {
     assert_contains 'server = "https://registry-1.docker.io"' "$(cat "$f")" "server field"
     run_fn write_certs_d_hosts "$certs" "docker.io" "https://registry-1.docker.io" "https://other"
     assert_contains "already exists" "$OUT" "existing hosts.toml kept"
-    if grep -q 'https://other' "$f"; then
-        assert_eq "未覆盖" "被覆盖" "existing hosts.toml must not be overwritten"
-    else
-        assert_eq "未覆盖" "未覆盖" "existing hosts.toml kept intact"
-    fi
+    case "$(cat "$f")" in
+        *'https://other'*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] existing hosts.toml must not be overwritten" >&2
+            return 1 ;;
+    esac
 }
 
 # ---------- precheck: init 前的只读环境预检 ----------
@@ -472,7 +476,7 @@ EOF
 
 PRECHECK_FAKE_CMDS="kubeadm kubectl containerd crictl ctr systemctl getenforce timedatectl sysctl swapon"
 
-t_precheck_passes_with_required_env() {
+@test "t_precheck_passes_with_required_env" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -491,7 +495,7 @@ t_precheck_passes_with_required_env() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_fails_on_missing_pause_and_registry() {
+@test "t_precheck_fails_on_missing_pause_and_registry" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -509,7 +513,7 @@ t_precheck_fails_on_missing_pause_and_registry() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_fails_on_image_manifest_error() {
+@test "t_precheck_fails_on_image_manifest_error" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -526,7 +530,7 @@ t_precheck_fails_on_image_manifest_error() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_checks_containerd_proxy_dropin() {
+@test "t_precheck_checks_containerd_proxy_dropin" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub apt-config <<'EOF'
 #!/usr/bin/env bash
@@ -555,7 +559,7 @@ EOF
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_checks_certs_d_and_config_path() {
+@test "t_precheck_checks_certs_d_and_config_path" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -575,7 +579,7 @@ t_precheck_checks_certs_d_and_config_path() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_fails_on_missing_dockerio_mirror() {
+@test "t_precheck_fails_on_missing_dockerio_mirror" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -593,7 +597,7 @@ t_precheck_fails_on_missing_dockerio_mirror() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_reports_active_cluster_without_fail() {
+@test "t_precheck_reports_active_cluster_without_fail" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -614,7 +618,7 @@ t_precheck_reports_active_cluster_without_fail() {
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_precheck_fails_on_stale_cluster_state() {
+@test "t_precheck_fails_on_stale_cluster_state" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_precheck_tools
     write_precheck_config
@@ -640,7 +644,7 @@ EOF
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_init_refuses_existing_control_plane() {
+@test "t_init_refuses_existing_control_plane" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub id <<'EOF'
 #!/usr/bin/env bash
@@ -660,7 +664,7 @@ EOF
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_containerd_install_and_config_require_install() {
+@test "t_containerd_install_and_config_require_install" {
     stub id <<'EOF'
 #!/usr/bin/env bash
 echo 0
@@ -679,7 +683,7 @@ EOF
     assert_contains "containerd-install" "$ERR" "names the install action"
 }
 
-t_prepull_pause_reports_real_pull_error() {
+@test "t_prepull_pause_reports_real_pull_error" {
     # 预拉失败的报错不能吞：[warn] 必须带出 ctr 真实报错与依赖链提示。
     # 另一条关键回归：ctr 是独立进程（拉取走客户端自己的环境，不吃 daemon drop-in），
     # 脚本必须从 /etc/environment 现读代理注入 ctr 命令——旧版 do_runtime 有这一步，
@@ -725,11 +729,10 @@ EOF
         run_fn prepull_pause_image "registry.k8s.io/pause:3.10.2" \
         "registry.aliyuncs.com/google_containers/pause:3.10.2"
     assert_contains "[ok] pause pre-pulled and tagged: registry.k8s.io/pause:3.10.2" "$OUT" "成功时 [ok] 带 ref"
-    if echo "$OUT" | grep -q 'warn'; then
-        assert_eq "无 warn" "有 warn" "成功路径不应出 warn"
-    else
-        assert_eq "无 warn" "无 warn" "成功路径不应出 warn"
-    fi
+    case "$OUT" in
+        *warn*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] 成功路径不应出 warn" >&2
+            return 1 ;;
+    esac
 }
 
-finish

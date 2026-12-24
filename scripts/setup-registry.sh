@@ -103,8 +103,8 @@ ensure_no_container() {
 
 wait_registry() {
   # --noproxy '*'：机器配了 http_proxy 时，localhost 也可能被代理劫持成 502
-  local url="$1" i
-  for i in $(seq 1 10); do
+  local url="$1"
+  for _ in $(seq 1 10); do
     code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 3 "$url" 2>/dev/null || true)"
     [ "$code" = "200" ] && return 0
     sleep 1
@@ -229,8 +229,10 @@ deploy_harbor() {
   tar -xzf "$pkg" -C "$workdir" || { err "安装包解压失败"; exit 1; }
   [ -f "$workdir/harbor/install.sh" ] || { err "解压后未见 harbor/install.sh，安装包不完整？"; exit 1; }
 
-  local admin_pw="${HARBOR_ADMIN_PASSWORD:-$(gen_random)}"
-  local db_pw="$(gen_random)"
+  local admin_pw
+  admin_pw="${HARBOR_ADMIN_PASSWORD:-$(gen_random)}"
+  local db_pw
+  db_pw="$(gen_random)"
 
   if [ -f "$workdir/harbor/harbor.yml" ]; then
     warn "harbor.yml 已存在（可能是上次的配置），沿用不覆盖；如需重配请删除后重跑"
@@ -254,9 +256,9 @@ EOF
   if ./install.sh; then
     ok "Harbor 安装完成: http://${HARBOR_HOST}:${HARBOR_HTTP_PORT}"
   else
-    err "install.sh 失败，看上方输出与 ${workdir}/harbor/common/logs"; cd - >/dev/null; exit 1
+    err "install.sh 失败，看上方输出与 ${workdir}/harbor/common/logs"; cd - >/dev/null || true; exit 1
   fi
-  cd - >/dev/null
+  cd - >/dev/null || return 1
 
   echo ""
   echo "接下来："

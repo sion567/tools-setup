@@ -16,7 +16,6 @@ fi
 # 版本: v1.0.0
 # ============================================================
 
-VERSION="v1.0.0"
 RUN_DIR="$(pwd)"
 THRESHOLD="${1:-10}"
 REPORT="${RUN_DIR}/image-health-$(date +%Y%m%d-%H%M%S).csv"

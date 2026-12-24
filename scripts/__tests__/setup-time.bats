@@ -172,6 +172,8 @@ EOF
 echo "$*" >> "$TMP_DIR/apt.log"
 exit 0
 EOF
+# 限制 command -v 只看 FAKE_CMDS，供被测脚本读取
+# shellcheck disable=SC2034
     FAKE_ONLY=1
     FAKE_CMDS="apt-get systemctl timedatectl chronyc"
     run_fn install_chrony

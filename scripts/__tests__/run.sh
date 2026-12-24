@@ -5,15 +5,15 @@
 #   bash scripts/__tests__/run.sh          # 全部（并行跑，按文件名顺序输出结果）
 #   bash scripts/__tests__/run.sh kvm      # 只跑文件名含 kvm 的（串行，输出即时可见）
 #
-# 套件有两种形态：
-#   *.bash —— 旧自研 harness（lib.sh + t_* + finish，输出用例级 TAP）
-#   *.bats —— Bats 试点（bats-helper.sh 复用桩与 run_fn，输出 Bats TAP）
-# .bats 需要 bats（WSL 下 apt 安装，当前基线 1.11.1）；Git Bash 没装 bats 时只能跑 *.bash。
+# 套件按后缀分派：
+#   *.bats —— Bats（bats-helper.sh 复用 lib.sh 的桩与 run_fn，输出 Bats TAP）
+#   *.bash —— 旧自研 harness（lib.sh + t_* + finish，输出用例级 TAP；当前已全部迁完）
+# .bats 需要 bats（WSL 下 apt 安装，当前基线 1.11.1）；Git Bash 未装 bats 时无法运行套件。
 # 每个测试文件在独立进程里跑，互不影响；任一失败则退出码非 0。
 # 这些测试不碰系统、不联网：系统命令全部由桩替代（见 lib.sh）。
 #
-# 全量以 WSL 为基线（约十几秒）；Windows Git Bash 的进程创建很贵，全量分钟级，
-# 只适合单套件快速反馈。各套件使用各自的 TMP_DIR/stub 目录（per-process mktemp），
+# 全量以 WSL 为基线（13 套 Bats / 210 用例，约 20 秒）；Windows Git Bash 的进程创建很贵，
+# 且未装 bats 时只能跑零个套件。各套件使用各自的 TMP_DIR/stub 目录（per-process mktemp），
 # 彼此无共享状态，可以安全并行；结果按文件名顺序汇总输出，与串行一致。
 # ============================================================
 cd "$(dirname "$0")" || exit 1

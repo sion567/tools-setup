@@ -7,6 +7,8 @@ source "$BATS_TEST_DIRNAME/bats-helper.sh"
 bats_load_script k8s-ops.sh
 
 export FAKE_DNF_VERSION
+# 假 command -v 查询表，供被测脚本读取
+# shellcheck disable=SC2034
 FAKE_CMDS="dnf"
 PKG=dnf
 
@@ -43,11 +45,12 @@ EOF
 }
 
 @test "t_dnf_excl_yum_on_dnf4" {
+# 被测 dnf_excl 读取的全局变量
+# shellcheck disable=SC2034
     PKG=yum
     FAKE_DNF_VERSION="4.20.0"
     run_fn dnf_excl
     assert_eq "--disableexcludes=kubernetes" "$OUT" "yum alias on dnf4 keeps dnf4 flag"
-    PKG=dnf
 }
 
 # ---------- 控制面兼跑业务 workload-on / workload-off ----------
@@ -55,7 +58,6 @@ EOF
 # kubectl 按参数分派：jsonpath 查询回 FAKE_TAINTS，taint 写日志
 
 stub_workload_env() {
-    FAKE_CMDS="dnf kubectl"
     stub id <<'EOF'
 #!/usr/bin/env bash
 echo "0"

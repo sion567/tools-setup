@@ -10,26 +10,17 @@
   （`images.txt` 由 `gen-images.sh` / GUI 现场生成，不入库）；目录内只有 `__tests__/` 一个子目录。
 - `scripts/setup-deb.sh` / `scripts/setup-rhel.sh` / `scripts/kvm-setup.sh`：**生成物，勿手改**。
   源片段在 `tools/script-src/`（`common.sh` + 家族片段 + 模板），改完跑 `bash tools/gen-setup.sh`，
-  再重建 GUI 才算交付；`scripts/__tests__/gen-parity.bash` 逐字节比对生成物与重新生成结果，手改产物当场红。
+  再重建 GUI 才算交付；`scripts/__tests__/gen-parity.bats` 逐字节比对生成物与重新生成结果，手改产物当场红。
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：无系统依赖的桩测试（`lib.sh` + `run.sh`），13 套（10 套旧 harness + 3 套 Bats 试点
-  `setup-time.bats`/`k8s-ops.bats`/`net-guard.bats`），共 204 个用例 / 1027 条断言（旧 harness 12 套基线
-  863 条断言 + `gen-parity` 164 条；Bats 3 套 60 条）。旧 harness 的 `finish()` 按用例输出 TAP 风格
-  `ok N - t_xxx` / `not ok N - t_xxx`，用例失败/零断言都会判红。
-  Bats 套件用 `bats-helper.sh` 复用 `lib.sh` 的桩/桩目录/`command -v` 假查询表与 `run_fn`，断言改为
-  返回非零（`@test` 失败即判红）；每个 `@test` 独立进程 + 独立 `TMP_DIR`，`teardown()` 清理。
-  `run.sh` 按后缀分派：`*.bash` 用 `bash`，`*.bats` 用 `bats --formatter tap`；`.bats` 需要 WSL/Linux
-  里的 bats（当前基线 1.11.1），Git Bash 未装 bats 时只能跑 `*.bash`。
-  lib.sh 装了**全局 no-op sleep 桩**（verify_containerd_cri 失败重试 ×10、restart_services 等
-  在测试里没有等待价值；个别用例要真 sleep 时在套件内覆盖，注意 `exec sleep` 必须写绝对
-  路径——桩目录在 PATH 首位，裸 `sleep` 会递归回桩自己）。run.sh 无参数时**并行**跑全部
-  套件、按文件名顺序汇总，带过滤参数时串行执行。**全量回归基线以 WSL（Ubuntu/Debian）结果为准**
-  （全量约 6 秒），Git Bash 只做 `*.bash` 单套件快速反馈；
-  ShellCheck 基线与 Bats 迁移节奏见 `docs/测试基线升级与Bats迁移计划.md`。
-  其中 `net-guard.bats` 保证 `setup-ip.sh` 与 `kvm-setup.sh` 的 11 个『确认/回滚』兜底原语逐字一致，
-  改了一边忘另一边当场红（与 deb/rhel 两份装机脚本无关）。
+- `scripts/__tests__/`：13 套 Bats 桩测试（`*.bats`，210 用例，不碰系统、不联网）。
+  入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
+  公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
+  `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
+  Git Bash 未装 bats 时无法运行。`run.sh` 仍兼容旧 `*.bash` 分派，但套件已全部迁完。
+  其中 `net-guard.bats` 保证 `setup-ip.sh` 与 `kvm-setup.sh` 的 11 个『确认/回滚』原语逐字一致；
+  编写细节与踩坑见 `scripts/__tests__/bats-helper.sh` 与 `docs/测试基线升级与Bats迁移计划.md`。
 - `docs/脚本升级日程与版本兼容台账.md`：上游版本兼容面、踩坑记录、升级清单。
   升级/踩新坑后回填；功能规划看 `docs/ROADMAP.md`。
 
@@ -40,16 +31,15 @@
   会触发 141 中止脚本。用 `grep -m1`，或让 `awk` 读完全部输入在 `END` 输出。
 - 长耗时命令（apt/dnf/大下载）不要静默 `>/dev/null 2>&1`：GUI 有 180s 无输出看门狗，
   用 `run_with_heartbeat` / `apt_install` 并打进度/心跳。
-- 新逻辑要加 `t_<name>` 桩测试到对应 `scripts/__tests__/*.bash`（新套件优先用 `.bats` +
-  `bats-helper.sh` 的 `@test`，旧套件按 on-touch 迁移），测试数据放 `$TMP_DIR`，
-  外部命令用 `stub` 替换，不要碰真实系统或联网。
+- 新逻辑在对应 `scripts/__tests__/*.bats` 加 `@test "t_<name>"`（复用 `bats-helper.sh`），
+  数据放 `$TMP_DIR`、外部命令用 `stub`，不碰真实系统/联网；断言失败必须返回非零
+  （`if <cond>; then echo "  FAIL [...]" >&2; return 1; fi`），不累加 `PASS`/`FAIL`。
 - 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
-  ShellCheck 门禁跑 `bash tools/shellcheck.sh`（`--full` 看全部基线报告，需在 WSL/Linux，本机 Git Bash 未装）；
-  WSL 全量回归（基准口径，约 6 秒）：
+  交付前跑 `bash tools/shellcheck.sh`（基线 0 error / 0 warning，新增告警为回归）与 WSL 全量：
   `wsl -d Debian -- bash -lc 'cd /mnt/e/workspace/tools-setup && bash scripts/__tests__/run.sh'`
-  （发行版/路径按本机调整；Git Bash 全量约 3 分钟，仅作单套件快速反馈）。
-  涉及 GUI 逻辑再跑 Rust 测试（改脚本时记得脚本是内嵌的，要重建 GUI 才算交付）。
-- 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试会 `load_script`）。
+  （ShellCheck/bats 需 WSL/Linux，路径按本机调整）。涉及 GUI 逻辑再跑 Rust 测试；
+  改脚本记得脚本内嵌 exe，要重建 GUI 才算交付。
+- 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试用 `bats_load_script` 加载）。
 - 改脚本前先按下面「修改脚本的标准流程」判断改 `tools/script-src/` 还是直接改 `scripts/`。
 - 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。
 
@@ -72,7 +62,7 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 ```
 
 - `setup-gui/build.rs` 在每次编译前自动调用 `tools/gen-setup.sh`（可用 `SKIP_GEN_SETUP=1` 跳过，找不到 bash 时设 `GIT_BASH` 指向 `bash.exe`）；产物内容无变化时生成器不覆盖文件，避免无谓 mtime 变化。
-- 新增顶层变量要同步更新 `scripts/__tests__/gen-parity.bash` 的固定名单与静态检查；改 `VERSION` 要同步 `setup-gui/src/scripts.rs:374` 的版本断言。
+- 新增顶层变量要同步更新 `scripts/__tests__/gen-parity.bats` 的固定名单与静态检查；改 `VERSION` 要同步 `setup-gui/src/scripts.rs:374` 的版本断言。
 - `tools/gen-setup.sh` 自身的改动同样要跑 `gen-parity`（套件内含只操作临时副本的破坏性负向用例）。
 - 离线直接拷 `scripts/` 目录不需要 `tools/`，但脚本都得保持 LF（根 `.gitattributes` 强制，生成器也会去 `\r` 并补末尾换行；唯一例外是 `*.bat` 用 CRLF 供 cmd.exe 解析）。
 

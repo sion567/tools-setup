@@ -62,6 +62,8 @@ use_env_proxy() {
 
 # precheck 的下载代理来源：/etc/environment 里的代理（与 use_env_proxy 同源）
 precheck_load_proxy() {
+# 跨片段变量：common.sh 的 precheck 读取
+# shellcheck disable=SC2034
     PRECHECK_PROXY=$(env_proxy || true)
 }
 
@@ -116,7 +118,7 @@ pick_mirror() {
 
 # ---------- mirror: 基础仓库换源 ----------
 do_mirror() {
-    need_root "$@"
+    need_root
     detect_distro
     local arg="${1:-}"
     pick_mirror "$arg"
@@ -141,7 +143,8 @@ do_mirror() {
             ;;
     esac
 
-    local bdir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
+    local bdir
+    bdir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$bdir"
     cp -a /etc/yum.repos.d "$bdir/" 2>/dev/null || true
     [ -d /usr/share/dnf5/repos.d ] && cp -a /usr/share/dnf5/repos.d "$bdir/" 2>/dev/null || true
@@ -210,7 +213,7 @@ docker_ce_repo_url() {
 
 # ---------- docker ----------
 do_docker() {
-    need_root "$@"
+    need_root
     detect_distro
     local arg="" test=0
     while [ $# -gt 0 ]; do
@@ -293,7 +296,7 @@ EOF
 }
 
 do_k8s() {
-    need_root "$@"
+    need_root
     detect_distro
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
@@ -308,7 +311,7 @@ do_k8s() {
 
     "$(PKG)" makecache
     # exclude 已写在 repo 文件里，装卸都必须显式绕过（dnf5 走 setopt 等价配置）
-    "$(PKG)" install -y kubelet kubeadm kubectl $(excl_flags)
+    "$(PKG)" install -y kubelet kubeadm kubectl "$(excl_flags)"
     # cri-tools（crictl）：节点上排障第一工具（看 kubelet 管理的容器/静态 Pod）
     "$(PKG)" install -y cri-tools
     systemctl enable kubelet
@@ -320,7 +323,7 @@ do_k8s() {
 
 # ---------- index-update: 只刷新软件源索引（高频轻操作，不做升级） ----------
 do_index_update() {
-    need_root "$@"
+    need_root
     detect_distro
     echo "Refreshing package index (dnf makecache) ..."
     "$(PKG)" makecache
@@ -331,7 +334,7 @@ do_index_update() {
 
 # ---------- update: 系统软件包更新（不含内核） ----------
 do_update() {
-    need_root "$@"
+    need_root
     detect_distro
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
     "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
@@ -342,7 +345,7 @@ do_update() {
 
 # ---------- kernel-update: 更新内核（单独、计划内；需重启生效） ----------
 do_kernel_update() {
-    need_root "$@"
+    need_root
     detect_distro
     echo "Updating kernel packages ..."
     pkg_upgrade -y 'kernel*'
@@ -354,7 +357,7 @@ do_kernel_update() {
 
 # ---------- docker-update: 更新 Docker CE 到最新 ----------
 do_docker_update() {
-    need_root "$@"
+    need_root
     detect_distro
     echo "Upgrading Docker CE packages to latest ..."
     pkg_upgrade -y docker-ce docker-ce-cli containerd.io \
@@ -367,7 +370,7 @@ do_docker_update() {
 
 # ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
 do_k8s_update() {
-    need_root "$@"
+    need_root
     detect_distro
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
@@ -382,7 +385,7 @@ do_k8s_update() {
 
     "$(PKG)" makecache
     # exclude 同安装：升级必须显式绕过（dnf5 走 setopt + upgrade 子命令）
-    pkg_upgrade -y kubelet kubeadm kubectl $(excl_flags)
+    pkg_upgrade -y kubelet kubeadm kubectl "$(excl_flags)"
     systemctl enable kubelet
 
     echo ""
@@ -435,7 +438,7 @@ ensure_containerd() {
 
 # ---------- containerd-install: 只负责安装/升级 containerd >= 1.7 ----------
 do_containerd_install() {
-    need_root "$@"
+    need_root
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "[ERROR] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
     fi
@@ -445,7 +448,7 @@ do_containerd_install() {
 
 # ---------- containerd-config: containerd 配置（certs.d 机制；不负责安装、代理 drop-in、镜像源） ----------
 do_containerd_config() {
-    need_root "$@"
+    need_root
     detect_distro
     command -v containerd >/dev/null 2>&1 \
         || die "containerd not found - run 'containerd-install' first"
@@ -454,7 +457,8 @@ do_containerd_config() {
 
     local cfg="/etc/containerd/config.toml"
     local certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
-    local backup_dir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
+    local backup_dir
+    backup_dir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
     [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
 
@@ -530,7 +534,7 @@ disable_swap_permanent() {
 
 # ---------- init: 初始化控制平面 ----------
 do_init() {
-    need_root "$@"
+    need_root
     local k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
     if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
         die "existing control-plane state found in $k8s_etc - refusing to init (if a cluster is already running, skip init; only run 'sudo bash $0 reset -y' if you intend to destroy and re-init)"
@@ -641,8 +645,10 @@ cni_binaries() {
     return 0
 }
 
+# 支持可选的 flannel|calico 与 -c CIDR 参数（GUI/手动调用可覆盖默认）
+# shellcheck disable=SC2120
 do_cni() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubectl >/dev/null 2>&1 || die "kubectl not found - run: sudo bash $0 k8s"
     local plugin="flannel" cidr=""
@@ -745,7 +751,7 @@ do_cni() {
 
 # ---------- join / status / reset ----------
 do_join() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     echo "Run this ON EACH WORKER node (workers need: mirror + k8s + containerd-install + containerd-config; docker optional):"
@@ -760,7 +766,7 @@ do_status() {
 }
 
 do_reset() {
-    need_root "$@"
+    need_root
     export_kube_noproxy
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     local assume=0

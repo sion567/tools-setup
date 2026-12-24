@@ -1,13 +1,16 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # setup-rhel.sh 的单元测试：dnf 代际识别（dnf4/dnf5）、仓库 URL 布局、containerd 补齐。
 # 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-rhel
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script setup-rhel.sh
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script setup-rhel.sh
 
 export FAKE_DNF_VERSION
 FAKE_ONLY=1
 FAKE_CMDS="dnf"
 # FAKE_ONLY 清空时让 command -v 只看桩目录，不暴露宿主机的真实 containerd/dnf
+# 限制 command -v 只看桩目录，供被测脚本读取
+# shellcheck disable=SC2034
 FAKE_STUBS_ONLY=1
 
 stub_dnf_version() {
@@ -20,31 +23,31 @@ stub_dnf_version
 
 # ---------- dnf 代际检测 ----------
 
-t_dnf_major_dnf4() {
+@test "t_dnf_major_dnf4" {
     FAKE_DNF_VERSION="4.20.0"
     run_fn dnf_major
     assert_eq 4 "$OUT" "dnf4 bare version -> 4"
 }
 
-t_dnf_major_dnf5() {
+@test "t_dnf_major_dnf5" {
     FAKE_DNF_VERSION="dnf5 version 5.4.3.0"
     run_fn dnf_major
     assert_eq 5 "$OUT" "dnf5 banner -> 5"
 }
 
-t_dnf_major_dnf5_localized() {
+@test "t_dnf_major_dnf5_localized" {
     FAKE_DNF_VERSION="dnf5 Version 5.4.3.0"
     run_fn dnf_major
     assert_eq 5 "$OUT" "localized banner -> 5"
 }
 
-t_dnf_major_unparseable() {
+@test "t_dnf_major_unparseable" {
     FAKE_DNF_VERSION="unknown"
     run_fn dnf_major
     assert_eq 4 "$OUT" "unparseable -> conservative dnf4"
 }
 
-t_excl_flags_by_generation() {
+@test "t_excl_flags_by_generation" {
     FAKE_DNF_VERSION="4.20.0"
     run_fn excl_flags
     assert_eq "--disableexcludes=kubernetes" "$OUT" "dnf4 uses disableexcludes"
@@ -55,13 +58,15 @@ t_excl_flags_by_generation() {
 
 # ---------- docker-ce repo URL ----------
 
-t_docker_repo_url_layout() {
+@test "t_docker_repo_url_layout" {
     DIST="rocky" MIRROR=""
     run_fn docker_ce_repo_url
     assert_eq "https://download.docker.com/linux/centos/docker-ce.repo" "$OUT" "official rhel layout"
     DIST="fedora" MIRROR="mirrors.aliyun.com"
     run_fn docker_ce_repo_url
     assert_eq "https://mirrors.aliyun.com/docker-ce/linux/fedora/docker-ce.repo" "$OUT" "mirror fedora layout"
+# 被测 docker_ce_repo_url 读取的全局变量
+# shellcheck disable=SC2034
     DIST="fedora" MIRROR="download.docker.com"
     run_fn docker_ce_repo_url
     assert_eq "https://download.docker.com/linux/fedora/docker-ce.repo" "$OUT" "GUI official special case"
@@ -69,7 +74,7 @@ t_docker_repo_url_layout() {
 
 # ---------- containerd 补齐 ----------
 
-t_ensure_containerd_installs_from_distro() {
+@test "t_ensure_containerd_installs_from_distro" {
     FAKE_ONLY=""
     rm -f "$STUB_DIR/containerd"
     stub dnf <<'EOF'
@@ -87,7 +92,7 @@ EOF
     stub_dnf_version
 }
 
-t_containerd_version_ok_boundaries() {
+@test "t_containerd_version_ok_boundaries" {
     local saved_fake_only="$FAKE_ONLY"
     FAKE_ONLY=""
     printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v1.5.11 abc"\n' > "$STUB_DIR/containerd"
@@ -107,7 +112,7 @@ t_containerd_version_ok_boundaries() {
     FAKE_ONLY="$saved_fake_only"
 }
 
-t_ensure_containerd_noop_when_present() {
+@test "t_ensure_containerd_noop_when_present" {
     FAKE_ONLY=""
     printf '#!/usr/bin/env bash\necho "containerd github.com/containerd/containerd/v2 v2.1.4 abc"\n' > "$STUB_DIR/containerd"
     chmod +x "$STUB_DIR/containerd"
@@ -117,7 +122,7 @@ t_ensure_containerd_noop_when_present() {
     rm -f "$STUB_DIR/containerd"
 }
 
-t_enable_containerd_certs_d() {
+@test "t_enable_containerd_certs_d" {
     local cfg="$TMP_DIR/config.toml" certs="$TMP_DIR/certs.d"
     cat > "$cfg" <<'EOF'
 version = 3
@@ -131,11 +136,11 @@ EOF
     run_fn enable_containerd_certs_d "$cfg" "$certs"
     assert_eq 0 "$RC" "enable certs.d rc 0"
     assert_contains "config_path = \"$certs\"" "$(cat "$cfg")" "config_path points to certs.d"
-    if grep -q 'registry.mirrors' "$cfg"; then
-        assert_eq "旧式已清" "旧式残留" "legacy registry.mirrors removed"
-    else
-        assert_eq "旧式已清" "旧式已清" "legacy registry.mirrors removed"
-    fi
+    case "$(cat "$cfg")" in
+        *registry.mirrors*)
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] legacy registry.mirrors removed" >&2
+            return 1 ;;
+    esac
 }
 
 # ---------- 节点准备：set_hostname / disable_swap_permanent / node-prep ----------
@@ -159,20 +164,20 @@ echo "hostnamectl $*" >> "$TMP_DIR/hostnamectl.log"
 EOF
 }
 
-t_set_hostname_empty_is_noop() {
+@test "t_set_hostname_empty_is_noop" {
     stub_host_tools
     run_fn set_hostname ""
     assert_eq 0 "$RC" "空参数直接返回"
     assert_eq "" "$OUT" "空参数无输出"
 }
 
-t_set_hostname_idempotent_when_same() {
+@test "t_set_hostname_idempotent_when_same" {
     stub_host_tools
     FAKE_HOSTNAME=worker1 run_fn set_hostname worker1
     assert_contains "unchanged" "$OUT" "同名时跳过（幂等）"
 }
 
-t_set_hostname_sets_name() {
+@test "t_set_hostname_sets_name" {
     stub_host_tools
     FAKE_HOSTNAME=localhost run_fn set_hostname worker1
     assert_contains "hostname set to 'worker1'" "$OUT" "正常改名"
@@ -180,14 +185,14 @@ t_set_hostname_sets_name() {
     rm -f "$TMP_DIR/hostnamectl.log"
 }
 
-t_set_hostname_rejects_invalid() {
+@test "t_set_hostname_rejects_invalid" {
     stub_host_tools
     run_fn set_hostname "Bad_Name"
     assert_eq 1 "$RC" "非法主机名退出非 0"
     assert_contains "lowercase DNS name" "$ERR" "非法主机名给出原因"
 }
 
-t_disable_swap_permanent_already_off() {
+@test "t_disable_swap_permanent_already_off" {
     stub swapon <<'EOF'
 #!/usr/bin/env bash
 echo ""
@@ -197,7 +202,7 @@ EOF
     assert_contains "swap already off" "$OUT" "swap 未开时幂等返回"
 }
 
-t_node_prep_disable_swap_flag() {
+@test "t_node_prep_disable_swap_flag" {
     stub_root_id
     stub_host_tools
     export CNI_BIN_DIR="$TMP_DIR/cni-bin"
@@ -211,7 +216,7 @@ EOF
     assert_contains "kernel prep" "$OUT" "内核前置已应用"
 }
 
-t_node_prep_no_args_leaves_swap_alone() {
+@test "t_node_prep_no_args_leaves_swap_alone" {
     stub_root_id
     stub_host_tools
     export CNI_BIN_DIR="$TMP_DIR/cni-bin"
@@ -226,13 +231,12 @@ EOF
     # 无旗标不应处理 swap（GUI 里由勾选框决定）
     case "$OUT" in
         *"swap already off"*|*"swap disabled"*)
-            FAIL=$((FAIL + 1))
-            echo "  FAIL [$CURRENT] 无旗标不应处理 swap" >&2 ;;
-        *) PASS=$((PASS + 1)) ;;
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] 无旗标不应处理 swap" >&2
+            return 1 ;;
     esac
 }
 
-t_node_prep_rejects_unknown_option() {
+@test "t_node_prep_rejects_unknown_option" {
     stub_root_id
     stub_host_tools
     run_fn do_node_prep --bogus
@@ -317,7 +321,7 @@ echo "1"
 EOF
 }
 
-t_precheck_rhel_uses_env_proxy_and_checks_dropin() {
+@test "t_precheck_rhel_uses_env_proxy_and_checks_dropin" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub_rhel_precheck_tools
     local certs="$TMP_DIR/containerd-certs.d"
@@ -353,7 +357,9 @@ EOF
     FAKE_CMDS="$saved_fake_cmds"
 }
 
-t_prepull_pause_reports_real_pull_error() {
+@test "t_prepull_pause_reports_real_pull_error" {
+    # 依赖 ctr 桩：Bats 每用例独立进程，不再继承旧 harness 前面用例泄漏的 FAKE_ONLY=""
+    FAKE_ONLY=""
     # 预拉失败的报错不能吞：[warn] 必须带出 ctr 真实报错与依赖链提示。
     # 另一条关键回归：ctr 是独立进程（拉取走客户端自己的环境，不吃 daemon drop-in），
     # 脚本必须从 /etc/environment 现读代理注入 ctr 命令——旧版 do_runtime 有这一步，
@@ -399,14 +405,12 @@ EOF
         run_fn prepull_pause_image "registry.k8s.io/pause:3.10.2" \
         "registry.aliyuncs.com/google_containers/pause:3.10.2"
     assert_contains "[ok] pause pre-pulled and tagged: registry.k8s.io/pause:3.10.2" "$OUT" "成功时 [ok] 带 ref"
-    if echo "$OUT" | grep -q 'warn'; then
-        assert_eq "无 warn" "有 warn" "成功路径不应出 warn"
-    else
-        assert_eq "无 warn" "无 warn" "成功路径不应出 warn"
-    fi
+    case "$OUT" in
+        *warn*) echo "  FAIL [$BATS_TEST_DESCRIPTION] 成功路径不应出 warn" >&2; return 1 ;;
+    esac
 }
 
-t_rhel_init_refuses_existing_control_plane() {
+@test "t_rhel_init_refuses_existing_control_plane" {
     local saved_fake_only="$FAKE_ONLY" saved_fake_cmds="$FAKE_CMDS"
     stub id <<'EOF'
 #!/usr/bin/env bash
@@ -425,5 +429,3 @@ EOF
     FAKE_ONLY="$saved_fake_only"
     FAKE_CMDS="$saved_fake_cmds"
 }
-
-finish

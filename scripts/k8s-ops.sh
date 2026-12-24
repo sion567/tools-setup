@@ -76,6 +76,8 @@ on_error() {
 }
 trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
 
+# 可选参数仅用于失败提示里回显命令；主流程不传参
+# shellcheck disable=SC2120
 need_root() {
     [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"
 }
@@ -216,7 +218,7 @@ install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
             apt-mark hold kubelet kubeadm kubectl >/dev/null 2>&1 || true
             ;;
         dnf|yum)
-            "$PKG" install -y $(dnf_excl) $pkgs
+            "$PKG" install -y "$(dnf_excl)" $pkgs
             ;;
     esac
 }
@@ -278,7 +280,7 @@ do_status() {
 # drain / uncordon —— 节点维护
 # ============================================================
 do_drain() {
-    need_root "$@"
+    need_root
     setup_kube
     local node="" force=0
     while [ $# -gt 0 ]; do
@@ -302,13 +304,15 @@ do_drain() {
     fi
 
     confirm_word drain "drain evicts all non-DaemonSet pods from '$node' (workloads move to other nodes)"
-    kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data $([ "$force" = "1" ] && echo --force)
+    local drain_opts=(--ignore-daemonsets --delete-emptydir-data)
+    if [ "$force" = "1" ]; then drain_opts+=(--force); fi
+    kubectl drain "$node" "${drain_opts[@]}"
     echo "[ok] node '$node' drained"
     echo "[STATUS] changed"
 }
 
 do_uncordon() {
-    need_root "$@"
+    need_root
     setup_kube
     local node=""
     while [ $# -gt 0 ]; do
@@ -346,7 +350,7 @@ taint_keys() { # 输出本节点全部污点键（空格分隔）
 }
 
 do_workload_on() {
-    need_root "$@"
+    need_root
     setup_kube
     local node; node=$(current_node)
     kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
@@ -364,7 +368,7 @@ do_workload_on() {
 }
 
 do_workload_off() {
-    need_root "$@"
+    need_root
     setup_kube
     local node; node=$(current_node)
     kubectl get node "$node" >/dev/null 2>&1 || die "node '$node' not found"
@@ -391,7 +395,7 @@ smoke_cleanup() {
 }
 
 do_smoke_test() {
-    need_root "$@"
+    need_root
     setup_kube
     smoke_cleanup   # 清理上次运行可能的残留（幂等：强杀/超时的运行清不干净）
     echo "=== K8s 冒烟测试：调度 / Service / DNS ==="
@@ -480,7 +484,7 @@ do_smoke_test() {
 # 凭据: admin.conf 或 KUBECONFIG（与 drain/uncordon 同口径）
 # ============================================================
 do_pods() {
-    need_root "$@"
+    need_root
     setup_kube
     local ns=""
     while [ $# -gt 0 ]; do
@@ -499,7 +503,7 @@ do_pods() {
 }
 
 do_describe() {
-    need_root "$@"
+    need_root
     setup_kube
     local type="" name="" ns=""
     while [ $# -gt 0 ]; do
@@ -523,7 +527,7 @@ do_describe() {
 }
 
 do_logs() {
-    need_root "$@"
+    need_root
     setup_kube
     local pod="" ns="" ctr="" tail=200 previous=0
     while [ $# -gt 0 ]; do
@@ -551,7 +555,7 @@ do_logs() {
 }
 
 do_delete() {
-    need_root "$@"
+    need_root
     setup_kube
     local type="" name="" ns=""
     while [ $# -gt 0 ]; do
@@ -580,7 +584,7 @@ do_delete() {
 # etcd 备份 / 校验 / 恢复（仅控制面）
 # ============================================================
 do_etcd_backup() {
-    need_root "$@"
+    need_root
     need_control_plane
     local dir="$BACKUP_DIR_DEFAULT" keep=$KEEP_DEFAULT
     while [ $# -gt 0 ]; do
@@ -622,7 +626,7 @@ do_etcd_backup() {
 }
 
 do_etcd_verify() {
-    need_root "$@"
+    need_root
     need_control_plane
     local file=""
     while [ $# -gt 0 ]; do
@@ -646,7 +650,7 @@ do_etcd_verify() {
 }
 
 do_etcd_restore() {
-    need_root "$@"
+    need_root
     need_control_plane
     local file="" force=0
     while [ $# -gt 0 ]; do
@@ -687,8 +691,8 @@ this procedure."
     systemctl stop kubelet
     mkdir -p "$mdir"
     mv /etc/kubernetes/manifests/*.yaml "$mdir"/
-    local i running=1
-    for i in $(seq 1 30); do
+    local running=1
+    for _ in $(seq 1 30); do
         if ! pgrep -x kube-apiserver >/dev/null 2>&1 && ! pgrep -x etcd >/dev/null 2>&1; then
             running=0; break
         fi
@@ -736,7 +740,7 @@ this procedure."
     systemctl start kubelet
 
     local ok=0
-    for i in $(seq 1 24); do
+    for _ in $(seq 1 24); do
         if kubectl get nodes >/dev/null 2>&1; then ok=1; break; fi
         sleep 5
     done
@@ -758,7 +762,7 @@ this procedure."
 # 证书（仅控制面；kubeadm 默认一年期，到期 apiserver 整体趴窝）
 # ============================================================
 do_certs_check() {
-    need_root "$@"
+    need_root
     need_control_plane
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     kubeadm certs check-expiration
@@ -767,10 +771,9 @@ do_certs_check() {
 }
 
 do_certs_renew() {
-    need_root "$@"
+    need_root
     need_control_plane
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
-    local i
     while [ $# -gt 0 ]; do
         case $1 in
             -y) ASSUME=1 ;;
@@ -780,14 +783,15 @@ do_certs_renew() {
     done
     confirm_word renew "all kubeadm certificates will be renewed and the control plane restarted (brief outage)"
 
-    local bak="/etc/kubernetes/pki.bak-$(date +%Y%m%d-%H%M%S)"
+    local bak
+    bak="/etc/kubernetes/pki.bak-$(date +%Y%m%d-%H%M%S)"
     cp -a /etc/kubernetes/pki "$bak"
     echo "[ok] pki backed up to $bak"
 
     kubeadm certs renew all
     echo "Restarting kubelet (static pods pick up renewed certs) ..."
     systemctl restart kubelet
-    for i in $(seq 1 24); do
+    for _ in $(seq 1 24); do
         if kubectl get nodes >/dev/null 2>&1; then break; fi
         sleep 5
     done
@@ -800,7 +804,7 @@ do_certs_renew() {
 # 升级（kubeadm 官方流程: 先装新 kubeadm -> apply/node -> 再装 kubelet/kubectl）
 # ============================================================
 do_upgrade_plan() {
-    need_root "$@"
+    need_root
     need_control_plane
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     detect_pkg
@@ -834,7 +838,7 @@ resolve_upgrade_target() { # $1=series(可能为空) -> 设置全局 UP/FULL/CUR
 }
 
 do_upgrade_control() {
-    need_root "$@"
+    need_root
     need_control_plane
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     detect_pkg
@@ -867,7 +871,7 @@ do_upgrade_control() {
 }
 
 do_upgrade_node() {
-    need_root "$@"
+    need_root
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     detect_pkg
     local series="" drain=0

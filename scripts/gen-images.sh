@@ -14,7 +14,6 @@ fi
 #     本地无镜像/只有 dangling 时不再因 pipefail + grep 退出码 1 误报"执行失败"
 # ============================================================
 set -uo pipefail
-VERSION="v2.1.0"
 
 OUTPUT="${1:-images.txt}"
 RUN_DIR="$(pwd)"

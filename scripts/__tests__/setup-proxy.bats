@@ -1,9 +1,10 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # setup-proxy.sh 的单元测试：apply 的家族自适应（deb 写 apt / rhel 写 dnf.conf）、
 # 全局环境变量、幂等与既有配置保留。
 # 全部走桩 + 临时路径覆盖，不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-proxy
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-load_script setup-proxy.sh
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script setup-proxy.sh
 
 need_root() { [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"; }
 
@@ -13,6 +14,8 @@ DNF_CONF="$TMP_DIR/dnf/dnf.conf"
 ENV_FILE="$TMP_DIR/environment"
 DOCKER_CONF="$TMP_DIR/docker/proxy.conf"
 CONTAINERD_CONF="$TMP_DIR/containerd/proxy.conf"
+# 被测 do_apply 读取的备份目录，指到临时区
+# shellcheck disable=SC2034
 BACKUP_DIR="$TMP_DIR/proxy-backup"
 
 stub_root() {
@@ -22,7 +25,18 @@ echo "0"
 EOF
 }
 
-t_apply_deb_system_writes_apt_skips_dnf() {
+stub_systemctl_sleep() {
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+}
+
+@test "t_apply_deb_system_writes_apt_skips_dnf" {
     stub_root
     rm -f "$APT_CONF" "$DNF_CONF" "$ENV_FILE"
     FAKE_CMDS="apt-get" FAKE_ONLY=1 run_fn do_apply
@@ -35,10 +49,10 @@ t_apply_deb_system_writes_apt_skips_dnf() {
     assert_contains "not a dnf system" "$OUT" "非 dnf 系跳过 dnf 配置"
     assert_eq "不存在" "$([ -f "$CONTAINERD_CONF" ] && echo 存在 || echo 不存在)" "apply 不预埋 containerd 代理 drop-in"
     assert_eq "不存在" "$([ -f "$DOCKER_CONF" ] && echo 存在 || echo 不存在)" "apply 不预埋 docker 代理 drop-in"
-    [ -f "$DNF_CONF" ] && { FAIL=$((FAIL + 1)); echo "  FAIL [$CURRENT] deb 系不应创建 dnf.conf"; } || PASS=$((PASS + 1))
+    [ ! -f "$DNF_CONF" ] || { echo "  FAIL [$BATS_TEST_DESCRIPTION] deb 系不应创建 dnf.conf" >&2; return 1; }
 }
 
-t_apply_dnf_system_writes_dnf_skips_apt() {
+@test "t_apply_dnf_system_writes_dnf_skips_apt" {
     stub_root
     rm -f "$APT_CONF" "$DNF_CONF" "$ENV_FILE"
     FAKE_CMDS="dnf" FAKE_ONLY=1 run_fn do_apply
@@ -46,10 +60,10 @@ t_apply_dnf_system_writes_dnf_skips_apt() {
     assert_contains "proxy=" "$(cat "$DNF_CONF")" "写入 dnf 代理"
     assert_contains "not a deb system" "$OUT" "非 deb 系跳过 apt 配置"
     assert_contains "https_proxy=" "$(cat "$ENV_FILE")" "写入全局环境变量"
-    [ -f "$APT_CONF" ] && { FAIL=$((FAIL + 1)); echo "  FAIL [$CURRENT] rhel 系不应创建 apt 配置"; } || PASS=$((PASS + 1))
+    [ ! -f "$APT_CONF" ] || { echo "  FAIL [$BATS_TEST_DESCRIPTION] rhel 系不应创建 apt 配置" >&2; return 1; }
 }
 
-t_apply_dnf_idempotent_and_preserves_main_settings() {
+@test "t_apply_dnf_idempotent_and_preserves_main_settings" {
     stub_root
     rm -f "$APT_CONF" "$DNF_CONF" "$ENV_FILE"
     FAKE_CMDS="dnf" FAKE_ONLY=1 run_fn do_apply
@@ -65,7 +79,7 @@ t_apply_dnf_idempotent_and_preserves_main_settings() {
     assert_contains "http://" "$(grep '^[ \t]*proxy[ \t]*=' "$DNF_CONF")" "proxy 指向本脚本代理"
 }
 
-t_apply_dnf_conf_absent_creates_main() {
+@test "t_apply_dnf_conf_absent_creates_main" {
     stub_root
     rm -f "$APT_CONF" "$DNF_CONF" "$ENV_FILE"
     FAKE_CMDS="dnf" FAKE_ONLY=1 run_fn do_apply
@@ -74,16 +88,9 @@ t_apply_dnf_conf_absent_creates_main() {
     assert_contains "proxy=" "$(cat "$DNF_CONF")" "段头后写入 proxy"
 }
 
-t_containerd_action_writes_dropin_only_when_installed() {
+@test "t_containerd_action_writes_dropin_only_when_installed" {
     stub_root
-    stub systemctl <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    stub sleep <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
+    stub_systemctl_sleep
     rm -f "$CONTAINERD_CONF"
     FAKE_ONLY=1 run_fn do_containerd
     assert_eq 0 "$RC" "containerd 未装时提示后 rc 0"
@@ -94,16 +101,9 @@ EOF
     assert_contains "EnvironmentFile=-/etc/environment" "$(cat "$CONTAINERD_CONF")" "写入 containerd drop-in"
 }
 
-t_containerd_action_warns_without_apply() {
+@test "t_containerd_action_warns_without_apply" {
     stub_root
-    stub systemctl <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    stub sleep <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
+    stub_systemctl_sleep
     rm -f "$CONTAINERD_CONF" "$ENV_FILE"
     FAKE_CMDS="containerd" FAKE_ONLY=1 run_fn do_containerd
     assert_eq 0 "$RC" "containerd 动作 rc 0"
@@ -111,38 +111,22 @@ EOF
     printf 'http_proxy="http://puser:Password123%%21@proxy:8888"\nhttps_proxy="http://puser:Password123%%21@proxy:8888"\n' > "$ENV_FILE"
     FAKE_CMDS="containerd" FAKE_ONLY=1 run_fn do_containerd
     assert_eq 0 "$RC" "apply 已配时 containerd 动作 rc 0"
-    if echo "$OUT" | grep -q 'has no proxy config yet'; then
-        assert_eq "无告警" "仍有告警" "apply 已配时 containerd 不告警"
-    else
-        assert_eq "无告警" "无告警" "apply 已配时 containerd 不告警"
-    fi
+    case "$OUT" in
+        *'has no proxy config yet'*) echo "  FAIL [$BATS_TEST_DESCRIPTION] apply 已配时 containerd 仍告警" >&2; return 1 ;;
+    esac
 }
 
-t_main_dispatches_containerd_action() {
+@test "t_main_dispatches_containerd_action" {
     stub_root
-    stub systemctl <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    stub sleep <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
+    stub_systemctl_sleep
     FAKE_CMDS="containerd" FAKE_ONLY=1 run_fn main containerd
     assert_eq 0 "$RC" "main containerd 动作 rc 0"
     assert_contains "containerd daemon proxy" "$OUT" "main 分派到 do_containerd"
 }
 
-t_docker_action_uses_environment_file() {
+@test "t_docker_action_uses_environment_file" {
     stub_root
-    stub systemctl <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
-    stub sleep <<'EOF'
-#!/usr/bin/env bash
-exit 0
-EOF
+    stub_systemctl_sleep
     stub docker <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -155,14 +139,12 @@ EOF
     printf 'http_proxy="http://puser:Password123%%21@proxy:8888"\nhttps_proxy="http://puser:Password123%%21@proxy:8888"\n' > "$ENV_FILE"
     FAKE_CMDS="docker" FAKE_ONLY=1 run_fn do_docker
     assert_eq 0 "$RC" "apply 已配时 docker 动作 rc 0"
-    if echo "$OUT" | grep -q 'has no proxy config yet'; then
-        assert_eq "无告警" "仍有告警" "apply 已配时不告警"
-    else
-        assert_eq "无告警" "无告警" "apply 已配时不告警"
-    fi
+    case "$OUT" in
+        *'has no proxy config yet'*) echo "  FAIL [$BATS_TEST_DESCRIPTION] apply 已配时仍告警" >&2; return 1 ;;
+    esac
 }
 
-t_show_masks_docker_proxy_password() {
+@test "t_show_masks_docker_proxy_password" {
     mkdir -p "$(dirname "$DOCKER_CONF")"
     cat > "$DOCKER_CONF" <<'EOF'
 [Service]
@@ -170,13 +152,9 @@ Environment="HTTP_PROXY=http://puser:Password123%21@192.168.40.198:8888"
 EOF
     run_fn do_show
     assert_eq 0 "$RC" "show rc 0"
-    if echo "$OUT" | grep -q 'Password123'; then
-        assert_eq "已脱敏" "明文泄露" "show 应脱敏 Docker drop-in 里的密码"
-    else
-        assert_eq "已脱敏" "已脱敏" "show 应脱敏 Docker drop-in 里的密码"
-    fi
+    case "$OUT" in
+        *Password123*) echo "  FAIL [$BATS_TEST_DESCRIPTION] show 应脱敏 Docker drop-in 里的密码" >&2; return 1 ;;
+    esac
     assert_contains 'puser:***@' "$OUT" "保留用户名并替换密码"
     rm -f "$DOCKER_CONF"
 }
-
-finish

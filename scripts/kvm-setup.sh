@@ -86,6 +86,8 @@ fi
 # ---------- 默认参数 ----------
 # GUI 上传脚本的远端目录（与 setup-gui/src/scripts.rs 的 APP_DIR 保持一致）
 APP_DIR=".config/linux-setup-gui"
+# 跨片段常量：kvm-actions.sh 读取
+# shellcheck disable=SC2034
 DEFAULT_OS_VARIANT="ubuntu24.04"
 # os-variant 不决定装什么系统（装什么由 --iso/--cloud 镜像决定），
 # 只影响 libvirt 为客户机选择的优化虚拟硬件。传错/传旧问题不大；
@@ -638,6 +640,8 @@ do_osdb_update() {
     fi
 }
 
+# 跨片段常量：kvm-actions.sh / GUI 读取
+# shellcheck disable=SC2034
 VM_DIR="/var/lib/libvirt/images"
 
 TS=$(date +%Y%m%d-%H%M%S)
@@ -884,10 +888,20 @@ RESULT_END="---RESULT-END---"
 #      ---BRIDGES---  每行一个宿主机网桥名（inventory）
 #      ---OSIDS---    每行一个常用 os-variant 短 ID（oslist）
 #      ---END---      收尾标记: 缺了它说明输出被截断（SSH 半路断开等），解析方应丢弃整份
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 INV_BEGIN="---VMINV---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 STORAGE_BEGIN="---STORAGE---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 BRIDGES_BEGIN="---BRIDGES---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 OSIDS_BEGIN="---OSIDS---"
+# 结果块分隔符常量：GUI 侧按名解析
+# shellcheck disable=SC2034
 SECTIONS_END="---END---"
 # 网桥从 sysfs 直读（/sys/class/net/<名>/bridge 存在即网桥），不依赖 virsh；
 # 测试里会把它指到临时目录
@@ -1064,7 +1078,7 @@ net_guard_apply() {
 # 确认保留新配置: 取消回滚。给 GUI/另一条 SSH 会话用（`kvm-setup.sh net-confirm`）。
 # 第一行 guard=... 给机器读: confirmed / not-ready / rolled-back / none
 net_confirm_cmd() {
-    need_root "$@"
+    need_root
     local state=""
     [ -f "$NET_GUARD_DIR/state" ] && state=$(cat "$NET_GUARD_DIR/state" 2>/dev/null)
     if [ -f "$NET_GUARD_DIR/done" ]; then
@@ -1090,7 +1104,7 @@ net_confirm_cmd() {
 
 # 立即回滚，不等定时器: 变更明确失败了、而会话还在的时候用
 net_rollback_cmd() {
-    need_root "$@"
+    need_root
     if [ -f "$NET_GUARD_DIR/done" ]; then
         echo "guard=rolled-back"
         return 0
@@ -1544,6 +1558,8 @@ do_bridge() {
     need_root "$@"
     local iface="" br="br0"
     while [ $# -gt 0 ]; do
+        # 跨片段变量：kvm-netguard.sh 读取 NET_GUARD
+        # shellcheck disable=SC2034
         case $1 in
             -i) iface=$2; shift 2 ;;
             -b) br=$2; shift 2 ;;
@@ -1791,6 +1807,8 @@ do_unbridge() {
     need_root "$@"
     local br="br0"
     while [ $# -gt 0 ]; do
+        # 跨片段变量：kvm-netguard.sh 读取 NET_GUARD
+        # shellcheck disable=SC2034
         case $1 in
             -b) br=$2; shift 2 ;;
             --rollback)

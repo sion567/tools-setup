@@ -172,6 +172,8 @@ do_bridge() {
     need_root "$@"
     local iface="" br="br0"
     while [ $# -gt 0 ]; do
+        # 跨片段变量：kvm-netguard.sh 读取 NET_GUARD
+        # shellcheck disable=SC2034
         case $1 in
             -i) iface=$2; shift 2 ;;
             -b) br=$2; shift 2 ;;
@@ -419,6 +421,8 @@ do_unbridge() {
     need_root "$@"
     local br="br0"
     while [ $# -gt 0 ]; do
+        # 跨片段变量：kvm-netguard.sh 读取 NET_GUARD
+        # shellcheck disable=SC2034
         case $1 in
             -b) br=$2; shift 2 ;;
             --rollback)

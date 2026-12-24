@@ -1,6 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/env bats
 # ============================================================
-# gen-parity.bash —— 生成物一致性与生成器防呆测试
+# gen-parity.bats —— 生成物一致性与生成器防呆测试
 #
 # 测的是交付物（scripts/ 下生成后的脚本）与生成器本身：
 #   * 重新生成到临时目录，与仓库产物逐字节比对；连跑两次结果相同
@@ -8,9 +8,10 @@
 #   * README 轻量检查、片段静态检查、生成器负向用例（只操作临时副本）
 # 模板存在即视为已启用目标，A1 覆盖 deb/rhel，A2 自动覆盖三个。
 # ============================================================
-source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Bats 执行时 BASH_SOURCE[0] 不是本文件，用 BATS_TEST_DIRNAME 定位仓库根
+ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 SRC="$ROOT/tools/script-src"
 GEN="$ROOT/tools/gen-setup.sh"
 SCRIPTS="$ROOT/scripts"
@@ -42,45 +43,52 @@ count_new_funcs() { # 排除 shell 环境继承的导出函数（沙箱可能导
     bash -c 'before=$(declare -F | awk "{print \$3}" | sort); source "$1"; declare -F | awk "{print \$3}" | sort | comm -13 <(printf "%s\n" "$before") - | wc -l' _ "$1"
 }
 
+# 断言命令退出码为 0：用 || rc=$? 吞掉预期非零，避免触发 Bats 的 errexit
+assert_rc0() { # $1=说明 其余=命令
+    local msg="$1" rc=0
+    shift
+    "$@" || rc=$?
+    assert_eq 0 "$rc" "$msg"
+}
+
 # ------------------------------------------------------------
-t_gen_parity() {
-    local out1="$TMP_DIR/gen1" out2="$TMP_DIR/gen2" t prod
-    bash "$GEN" --out "$out1" >/dev/null 2>"$TMP_DIR/gen.err"
-    assert_eq 0 "$?" "generator succeeds (stderr: $(cat "$TMP_DIR/gen.err"))"
-    bash "$GEN" --out "$out2" >/dev/null 2>"$TMP_DIR/gen2.err"
-    assert_eq 0 "$?" "second generator run succeeds"
+@test "t_gen_parity" {
+    local out1="$TMP_DIR/gen1" out2="$TMP_DIR/gen2" t prod rc=0
+    bash "$GEN" --out "$out1" >/dev/null 2>"$TMP_DIR/gen.err" || rc=$?
+    assert_eq 0 "$rc" "generator succeeds (stderr: $(cat "$TMP_DIR/gen.err"))"
+    assert_rc0 "second generator run succeeds" bash "$GEN" --out "$out2"
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
-        cmp -s "$SCRIPTS/$prod" "$out1/$prod"
-        assert_eq 0 "$?" "$prod matches committed product byte-for-byte"
-        cmp -s "$out1/$prod" "$out2/$prod"
-        assert_eq 0 "$?" "$prod is deterministic across two runs"
+        assert_rc0 "$prod matches committed product byte-for-byte" cmp -s "$SCRIPTS/$prod" "$out1/$prod"
+        assert_rc0 "$prod is deterministic across two runs" cmp -s "$out1/$prod" "$out2/$prod"
     done
     # 未启用的目标不生成、不触碰
     [ -f "$SRC/template-kvm.tpl" ] || {
-        [ ! -e "$out1/$PRODUCT_OF_KVM" ]
-        assert_eq 0 "$?" "disabled target kvm is not generated"
+        assert_rc0 "disabled target kvm is not generated" test ! -e "$out1/$PRODUCT_OF_KVM"
     }
 }
 
-t_syntax_and_clean_bytes() {
+@test "t_syntax_and_clean_bytes" {
     local t prod f
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
-        bash -n "$SCRIPTS/$prod" 2>/dev/null
-        assert_eq 0 "$?" "$prod passes bash -n"
-        ! grep -q '@@' "$SCRIPTS/$prod"
-        assert_eq 0 "$?" "$prod has no leftover @@ marker"
+        assert_rc0 "$prod passes bash -n" bash -n "$SCRIPTS/$prod"
+        if grep -q '@@' "$SCRIPTS/$prod"; then
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] $prod has no leftover @@ marker" >&2
+            return 1
+        fi
     done
     for f in "$SRC"/* "$SCRIPTS"/*.sh "$SCRIPTS/README.md"; do
         [ -f "$f" ] || continue
-        ! grep -q $'\r' "$f"
-        assert_eq 0 "$?" "LF only: $(basename "$f")"
+        if grep -q $'\r' "$f"; then
+            echo "  FAIL [$BATS_TEST_DESCRIPTION] LF only: $(basename "$f")" >&2
+            return 1
+        fi
     done
 }
 
-t_functions() {
-    local t prod expected_list actual_list frag_list dup
+@test "t_functions" {
+    local t prod expected_list actual_list frag_files dup
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         func_names "$SCRIPTS/$prod" | sort > "$TMP_DIR/fn-$t.txt"
@@ -91,13 +99,12 @@ t_functions() {
         assert_eq "" "$dup" "$prod has no duplicate function definitions"
         # 片段里的函数集合完整出现在产物中，且产物函数全部来自片段
         if [ "$t" = deb ] || [ "$t" = rhel ]; then
-            frag_list="$SRC/common.sh $SRC/$t.sh"
+            frag_files=("$SRC/common.sh" "$SRC/$t.sh")
         else
-            frag_list="$SRC"/kvm-*.sh
+            frag_files=("$SRC"/kvm-*.sh)
         fi
-        cat $frag_list | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{.*/\1/p' | sort > "$TMP_DIR/frag-fn-$t.txt"
-        cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
-        assert_eq 0 "$?" "$prod function set == fragment function set"
+        cat "${frag_files[@]}" | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{.*/\1/p' | sort > "$TMP_DIR/frag-fn-$t.txt"
+        assert_rc0 "$prod function set == fragment function set" cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
     assert_eq 46 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 46 functions"
@@ -107,7 +114,7 @@ t_functions() {
     fi
 }
 
-t_top_level() {
+@test "t_top_level" {
     local t prod vars v state trap_out ts_val backup_ok var_ok
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
@@ -154,37 +161,35 @@ t_top_level() {
             esac
         done <<< "$state"
         assert_eq "$EXPECTED_TRAP" "$trap_out" "$prod keeps ERR trap"
-        bash -c 'DEBUG=1 source "$1"; [[ $- == *x* ]]' _ "$SCRIPTS/$prod" 2>/dev/null
-        assert_eq 0 "$?" "$prod DEBUG=1 enables xtrace"
+        assert_rc0 "$prod DEBUG=1 enables xtrace" bash -c 'DEBUG=1 source "$1"; [[ $- == *x* ]]' _ "$SCRIPTS/$prod" 2>/dev/null
         # TS / BACKUP_DIR 时间戳归一化：kvm 每次 source 都执行 date
         if [ "$t" = kvm ] && [ -f "$SRC/template-kvm.tpl" ]; then
-            [[ "$ts_val" =~ ^[0-9]{8}-[0-9]{6}$ ]]
-            assert_eq 0 "$?" "kvm TS is a normalized timestamp"
+            assert_eq 0 "$([[ "$ts_val" =~ ^[0-9]{8}-[0-9]{6}$ ]] && echo 0 || echo 1)" "kvm TS is a normalized timestamp"
             assert_eq 1 "$backup_ok" "kvm BACKUP_DIR derives from TS"
         fi
     done
 }
 
-t_readme() {
+@test "t_readme" {
     local md="$SCRIPTS/README.md" name f
-    ! grep -q $'\r' "$md"
-    assert_eq 0 "$?" "scripts/README.md has no CR"
+    if grep -q $'\r' "$md"; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] scripts/README.md has no CR" >&2
+        return 1
+    fi
     for name in $ALL_SCRIPTS; do
-        grep -qF "$name" "$md"
-        assert_eq 0 "$?" "README mentions $name"
-        [ -f "$SCRIPTS/$name" ]
-        assert_eq 0 "$?" "script file exists: $name"
+        assert_rc0 "README mentions $name" grep -qF "$name" "$md"
+        assert_rc0 "script file exists: $name" test -f "$SCRIPTS/$name"
     done
-    [ -f "$SCRIPTS/images.txt.example" ]
-    assert_eq 0 "$?" "images.txt.example exists"
-    [ ! -e "$SCRIPTS/images.txt" ]
-    assert_eq 0 "$?" "images.txt is not committed"
+    assert_rc0 "images.txt.example exists" test -f "$SCRIPTS/images.txt.example"
+    assert_rc0 "images.txt is not committed" test ! -e "$SCRIPTS/images.txt"
 }
 
-t_static_fragments() {
+@test "t_static_fragments" {
     local f count
-    ! grep -qE '\b(apt|apt-get|dnf|yum)\b' "$SRC/common.sh"
-    assert_eq 0 "$?" "common.sh has no apt/dnf/yum commands"
+    if grep -qE '\b(apt|apt-get|dnf|yum)\b' "$SRC/common.sh"; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] common.sh has no apt/dnf/yum commands" >&2
+        return 1
+    fi
     for f in "$SRC"/template-*.tpl; do
         count="$(grep -c '^VERSION=' "$f" || true)"
         assert_eq 1 "$count" "VERSION defined once in $(basename "$f")"
@@ -203,12 +208,11 @@ t_static_fragments() {
         assert_eq 13 "$(wc -l < "$TMP_DIR/ng-fn.txt")" "kvm-netguard.sh has 13 functions (11 parity-checked + 2 kvm-specific)"
         cat "$SRC"/kvm-common.sh "$SRC"/kvm-image-os.sh "$SRC"/kvm-inventory.sh "$SRC"/kvm-actions.sh \
             | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{.*/\1/p' | sort > "$TMP_DIR/other-fn.txt"
-        [ "$(comm -12 "$TMP_DIR/ng-fn.txt" "$TMP_DIR/other-fn.txt")" = "" ]
-        assert_eq 0 "$?" "kvm-netguard.sh shares no function name with other fragments"
+        assert_rc0 "kvm-netguard.sh shares no function name with other fragments" test "$(comm -12 "$TMP_DIR/ng-fn.txt" "$TMP_DIR/other-fn.txt")" = ""
     fi
 }
 
-t_generator_guards() {
+@test "t_generator_guards" {
     local work="$TMP_DIR/guard-tools" out="$TMP_DIR/guard-out"
     local rc prod
     cp -R "$ROOT/tools" "$work"
@@ -218,10 +222,12 @@ t_generator_guards() {
 
     # 删掉片段：必须非零退出，且输出目录里的旧产物原样不动
     rm -f "$work/script-src/deb.sh"
-    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1
-    rc=$?
-    [ "$rc" -ne 0 ]
-    assert_eq 0 "$?" "missing fragment causes non-zero exit"
+    rc=0
+    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] missing fragment causes non-zero exit" >&2
+        return 1
+    fi
     assert_eq "PLACEHOLDER" "$(cat "$out/$prod")" "missing fragment does not write partial product"
 
     # 恢复副本，改坏 deb 尾换行 / rhel CRLF：一次生成两个目标，各自都补齐换行并去 \r
@@ -229,27 +235,26 @@ t_generator_guards() {
     printf '%s' "$(cat "$work/script-src/deb.sh")" > "$work/script-src/deb.sh.tmp"
     mv "$work/script-src/deb.sh.tmp" "$work/script-src/deb.sh"
     sed -i 's/$/\r/' "$work/script-src/rhel.sh"
-    bash "$work/gen-setup.sh" deb rhel --out "$out" >/dev/null 2>&1
-    assert_eq 0 "$?" "generator succeeds with missing trailing newline / CRLF fragments"
-    cmp -s "$SCRIPTS/$prod" "$out/$prod"
-    assert_eq 0 "$?" "missing trailing newline does not glue lines"
-    cmp -s "$SCRIPTS/$PRODUCT_OF_RHEL" "$out/$PRODUCT_OF_RHEL"
-    assert_eq 0 "$?" "CRLF fragment does not leak CR into product"
+    assert_rc0 "generator succeeds with missing trailing newline / CRLF fragments" bash "$work/gen-setup.sh" deb rhel --out "$out"
+    assert_rc0 "missing trailing newline does not glue lines" cmp -s "$SCRIPTS/$prod" "$out/$prod"
+    assert_rc0 "CRLF fragment does not leak CR into product" cmp -s "$SCRIPTS/$PRODUCT_OF_RHEL" "$out/$PRODUCT_OF_RHEL"
 
     # 占位符拼错：非零退出
     sed -i 's/^@@DEB@@$/@@DEB_TYPO@@/' "$work/script-src/template-deb.tpl"
-    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1
-    rc=$?
-    [ "$rc" -ne 0 ]
-    assert_eq 0 "$?" "misspelled placeholder causes non-zero exit"
+    rc=0
+    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] misspelled placeholder causes non-zero exit" >&2
+        return 1
+    fi
 
     # 占位符不独占一行：非零退出
     cp "$SRC/template-deb.tpl" "$work/script-src/template-deb.tpl"
     sed -i 's/^@@DEB@@$/prefix @@DEB@@/' "$work/script-src/template-deb.tpl"
-    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1
-    rc=$?
-    [ "$rc" -ne 0 ]
-    assert_eq 0 "$?" "inline placeholder causes non-zero exit"
+    rc=0
+    bash "$work/gen-setup.sh" deb --out "$out" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] inline placeholder causes non-zero exit" >&2
+        return 1
+    fi
 }
-
-finish

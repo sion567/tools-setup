@@ -2,6 +2,8 @@
 # ---------- 默认参数 ----------
 # GUI 上传脚本的远端目录（与 setup-gui/src/scripts.rs 的 APP_DIR 保持一致）
 APP_DIR=".config/linux-setup-gui"
+# 跨片段常量：kvm-actions.sh 读取
+# shellcheck disable=SC2034
 DEFAULT_OS_VARIANT="ubuntu24.04"
 # os-variant 不决定装什么系统（装什么由 --iso/--cloud 镜像决定），
 # 只影响 libvirt 为客户机选择的优化虚拟硬件。传错/传旧问题不大；
