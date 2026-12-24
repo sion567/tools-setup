@@ -1021,6 +1021,32 @@ impl App {
         step_ids: Vec<String>,
         fail_stop: bool,
     ) {
+        // 入队前预检参数：必填项缺失的步骤（如「设置私服接入」未填私服地址）
+        // 不能等到队列轮到它时才失败——那样前面的步骤跑完、队列被静默截断，
+        // 后面勾选的步骤（如「设置公共加速器」）也不会执行。
+        if let Some(m) = self.state.machine(machine_id).cloned() {
+            let settings = self.state.settings.clone();
+            for sid in &step_ids {
+                let Some(step) = self.registry.iter().find(|s| s.id == *sid).cloned() else {
+                    continue;
+                };
+                if step.native {
+                    continue;
+                }
+                let mut probe = m.clone();
+                crate::steps::ensure_params(&mut probe, &step.id, &self.registry, &settings);
+                let params = probe.params.get(&step.id).cloned().unwrap_or_default();
+                if let Err(e) = builtin::command_for(&step, &params, m.distro.as_ref()) {
+                    let msg = format!(
+                        "连跑未开始：步骤「{}」参数不完整（{}）；请补全参数或取消勾选后再试",
+                        step.title, e
+                    );
+                    self.toast(msg.clone());
+                    self.push_log(machine_id, &format!("[ERROR] {msg}\n"));
+                    return;
+                }
+            }
+        }
         // 无显式批次时自动归入 single 批次（调用方可用 begin/end_batch 显式包裹）
         if self.batch_ctx.is_none() {
             self.begin_batch("single");

@@ -194,7 +194,7 @@ nmcli 桥接的 DHCP 分支。
 等服务真正同步并当场验证（`chronyc tracking` 的 Stratum/Leap）；大偏差机器平滑追时
 （`makestep 1.0 3`），追不上不算失败但 WARN 说清楚。`status` 只读巡检。
 
-GUI 侧：向导新增「时间同步 (chrony)」步骤（order 12，紧跟静态 IP）；
+GUI 侧：向导新增「时间同步 (chrony)」步骤（order 20，位于「代理接入」（order 12）之后）；
 探测命令带 `---TIME---` 段，属性面板与巡检都会显示「时间: 时区 · 已同步/未同步」——
 K8s/etcd 对时钟敏感，装集群前建议先跑本步。
 

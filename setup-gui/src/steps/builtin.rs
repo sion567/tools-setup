@@ -821,7 +821,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             id: "time-sync".into(),
             group: GROUP_BASICS.into(),
             title: "时间同步 (chrony)".into(),
-            order: 12,
+            order: 20,
             families: vec![],
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::SetupTime)),
@@ -840,6 +840,7 @@ pub fn builtin_steps() -> Vec<StepDef> {
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
             description: "装 chrony（缺才装）、配 NTP 服务器与时区，等服务真正同步并当场验证。\
+本步需能访问 NTP 服务器，建议先跑「代理接入」确保出网（离线机房可填内网 NTP）；\
 K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集群前建议先跑本步；\
 探测里「时间: 未同步」的机器就是它要修的".into(),
             native: false,
@@ -849,7 +850,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             id: "proxy".into(),
             group: GROUP_BASICS.into(),
             title: "代理接入".into(),
-            order: 20,
+            order: 12,
             families: vec![],
             roles: vec![],            script: Some(ScriptSource::Embedded(ScriptName::SetupProxy)),
             template: "bash {script} {action}".into(),
@@ -960,7 +961,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             id: "registry-private".into(),
             group: GROUP_DOCKER.into(),
             title: "设置私服接入（只改 Docker）".into(),
-            order: 42,
+            order: 43,
             families: vec![],
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
@@ -998,7 +999,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             id: "registry-accelerator".into(),
             group: GROUP_DOCKER.into(),
             title: "设置公共加速器（只改 Docker）".into(),
-            order: 43,
+            order: 42,
             families: vec![],
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
@@ -1115,7 +1116,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             id: "k8s-registry-private".into(),
             group: GROUP_K8S.into(),
             title: "设置私服接入（只改 containerd）".into(),
-            order: 61,
+            order: 62,
             families: both.clone(),
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
@@ -1150,7 +1151,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             id: "k8s-registry-accelerator".into(),
             group: GROUP_K8S.into(),
             title: "设置公共加速器（只改 containerd）".into(),
-            order: 62,
+            order: 61,
             families: both.clone(),
             roles: vec![],
             script: Some(ScriptSource::Embedded(ScriptName::BkSetupRegistryClient)),
@@ -2220,6 +2221,8 @@ mod tests {
         // 0.1 设计：Docker 卡片固定 --target docker，绝不碰 containerd
         assert!(priv_step.template.contains("--target docker"));
         assert!(accel_step.template.contains("--target docker"));
+        // 公共加速器(必做) 排在私服接入(按需) 前面，与脚本 Next 提示一致
+        assert!(accel_step.order < priv_step.order);
     }
 
     #[test]
@@ -2278,6 +2281,8 @@ mod tests {
         p.insert("restart".into(), "true".into());
         let cmd = command_for(accel_step, &p, None).unwrap();
         assert!(cmd.contains("--target containerd --mirror --restart"), "{cmd}");
+        // 必做的公共加速器排在按需的私服接入前面
+        assert!(accel_step.order < priv_step.order);
     }
 
     #[test]
@@ -2503,7 +2508,7 @@ mod tests {
     fn time_sync_params_build_cleanly() {
         use std::collections::BTreeMap;
         let step = builtin_steps().into_iter().find(|s| s.id == "time-sync").expect("time-sync registered");
-        assert_eq!(step.order, 12, "right after static-ip, before proxy");
+        assert_eq!(step.order, 20, "after proxy, before mirror");
         let mut p: BTreeMap<String, String> = BTreeMap::new();
         for param in &step.params {
             p.insert(param.key.clone(), param.default_value());

@@ -37,7 +37,7 @@
 | 密钥治理 | 原「近期项 1」。密码/VM 凭据/代理密码进系统钥匙串（Windows 凭据管理器），state.json 只留标记；密钥参数经 stdin 传给脚本（`via_stdin` + `__SECRET__<key>=`），不出现在命令行与远端 `ps`；脚本用 `---RESULT-BEGIN---` 结果块回传凭据，日志面板/任务历史/trace.log 全程脱敏 |
 | 改网络自动回滚 | setup-ip v1.2 / kvm-setup v1.17：变更前挂 N 秒自动还原的定时器（systemd-run，与后端无关），变更本体在独立于会话的子进程里跑；GUI（netguard.rs）用新 SSH 连接确认、连不上重试/等回滚，按结论回放作业收尾。脚本测试含"两份兜底原语逐字一致"的同步用例 |
 | 输出契约推广 | 原「建议 3/4」。新增 kvm-setup `inventory` 子命令（GUI 清单改跑它，`---END---` 缺失即判截断）与 oslist 的 `---OSIDS---` 块；Rust 侧不再维护内联 shell 清单命令 |
-| 时间同步 | setup-time.sh v1.0（chrony，deb/rhel 双家族，装+配+当场验证）；GUI 向导新增步骤（order 12）；探测带 `---TIME---` 段，属性面板/巡检显示「时间: 时区 · 已同步/未同步」 |
+| 时间同步 | setup-time.sh v1.0（chrony，deb/rhel 双家族，装+配+当场验证）；GUI 向导新增步骤（order 20，位于代理接入 order 12 之后）；探测带 `---TIME---` 段，属性面板/巡检显示「时间: 时区 · 已同步/未同步」 |
 | 台账导出 | 侧栏「台账」菜单：机器清单 + 探测现状导出 CSV（带 BOM，Excel 直开）/Markdown；密码永不导出 |
 | 其他 | 探测/体检驱动的步骤建议跳过；Join 编排（控制面抓 join → 下发 worker）；定时巡检 |
 
