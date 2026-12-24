@@ -27,7 +27,7 @@ fi
 #   ./setup-registry.sh remove host|cache|harbor  # 停止并删除实例（数据目录保留）
 #
 # 三个实例互不冲突，可并存：
-#   host  : 私有镜像仓库。import.sh registry / push-images.sh 把镜像推进来，
+#   host  : 私有镜像仓库。import-images.sh registry / push-images.sh 把镜像推进来，
 #           各组机器 docker pull <私服>/<镜像> 拉走
 #   cache : pull-through 缓存。客户端 registry-mirrors 指它后，docker.io 镜像
 #           不用改名即可透明缓存。注意：①registry-mirrors 只对 docker.io 生效，
@@ -158,7 +158,7 @@ deploy_host() {
   echo "接下来（本机 IP 探测为 ${host_ip}，多网卡请自行确认）："
   echo "  1. 各组机器执行: sudo bash setup-registry-client.sh ${host_ip}:${port}"
   echo "     （客户端要加 insecure-registries，脚本会自动改 /etc/docker/daemon.json）"
-  echo "  2. 推镜像: ./push-images.sh ${host_ip}:${port} 或 ./import.sh registry submissions ${host_ip}:${port}"
+  echo "  2. 推镜像: ./push-images.sh ${host_ip}:${port} 或 ./import-images.sh registry submissions ${host_ip}:${port}"
   echo "  3. 其他机器拉取: docker pull ${host_ip}:${port}/redis:7-alpine"
   echo "  4. 别忘了防火墙放行 ${port}/tcp（firewalld/ufw/云安全组）"
 }
@@ -264,7 +264,7 @@ EOF
   echo "接下来："
   echo "  1. 各组机器执行: sudo bash setup-registry-client.sh ${HARBOR_HOST}:${HARBOR_HTTP_PORT}"
   echo "  2. docker login ${HARBOR_HOST}:${HARBOR_HTTP_PORT} （admin / 上面的初始密码）"
-  echo "  3. 推镜像: ./import.sh harbor submissions ${HARBOR_HOST}:${HARBOR_HTTP_PORT}/<项目名>"
+  echo "  3. 推镜像: ./import-images.sh harbor submissions ${HARBOR_HOST}:${HARBOR_HTTP_PORT}/<项目名>"
   echo "  4. 如果 ${HARBOR_HOST} 不是真实域名，在每台机器的 /etc/hosts 里加一条解析"
   echo "  5. 想换 https：自行签发证书后改 harbor.yml 的 https 段，./install.sh 重跑"
 }

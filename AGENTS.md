@@ -14,7 +14,7 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：13 套 Bats 桩测试（`*.bats`，210 用例，不碰系统、不联网）。
+- `scripts/__tests__/`：17 套 Bats 桩测试（`*.bats`，254 用例，不碰系统、不联网）。
   入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；

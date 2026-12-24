@@ -18,7 +18,7 @@ fi
 #   镜像不传时读当前目录 images.txt 的非注释行
 #
 # 说明:
-#   - 只推本机已有的镜像，不会联网 pull（与 export.sh 行为一致，内网拉不动）
+#   - 只推本机已有的镜像，不会联网 pull（与 export-images.sh 行为一致，内网拉不动）
 #   - registry 私服镜像自身默认跳过（registry:2/registry:3，套娃没有意义）
 #   - layer 已在私服里的 push 很快（按内容寻址去重），重复跑不浪费带宽
 #   - Harbor 私服需先 docker login；推失败时看结尾提示

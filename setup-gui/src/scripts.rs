@@ -23,11 +23,11 @@ pub const K8S_OPS: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/k8s-ops.sh"));
 pub const BK_EXPORT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/export.sh"
+    "/../scripts/export-images.sh"
 ));
 pub const BK_IMPORT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../scripts/import.sh"
+    "/../scripts/import-images.sh"
 ));
 pub const BK_GEN_IMAGES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -83,8 +83,8 @@ impl ScriptName {
             ScriptName::SetupProxy => "setup-proxy.sh",
             ScriptName::KvmSetup => "kvm-setup.sh",
             ScriptName::K8sOps => "k8s-ops.sh",
-            ScriptName::BkExport => "export.sh",
-            ScriptName::BkImport => "import.sh",
+            ScriptName::BkExport => "export-images.sh",
+            ScriptName::BkImport => "import-images.sh",
             ScriptName::BkGenImages => "gen-images.sh",
             ScriptName::BkCheckImages => "check-images.sh",
             ScriptName::BkSetupRegistry => "setup-registry.sh",

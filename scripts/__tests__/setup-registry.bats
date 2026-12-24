@@ -150,3 +150,52 @@ EOF
     assert_eq 1 "$RC" "test 不可达退出码"
     assert_contains "无响应" "$OUT" "test 不可达报错"
 }
+
+# ---- harbor 部署：SC2155 拆分后的 gen_random 失败传播与安装目录 cd 兜底 ----
+
+stub_harbor_env() { # $1=openssl_rc
+    mkdir -p "$TMP_DIR/work" && cd "$TMP_DIR/work" || exit 1
+    write_docker_stub 0 0 0 ""
+    : > "harbor-offline-installer-test.tgz"
+    stub tar <<'EOF'
+#!/bin/bash
+mkdir -p harbor-installer/harbor
+printf '#!/bin/bash\necho "install.sh ran" >> "${TMP_DIR}/harbor-install.log"\nexit 0\n' \
+    > harbor-installer/harbor/install.sh
+chmod +x harbor-installer/harbor/install.sh
+exit 0
+EOF
+    stub openssl <<EOF
+#!/bin/bash
+echo "generated-random-hex"
+exit $1
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="docker openssl"
+}
+
+@test "t_deploy_harbor_success_writes_config_and_returns" {
+    stub_harbor_env 0
+    rm -f "$TMP_DIR/harbor-install.log"
+    run_fn main harbor
+    assert_eq 0 "$RC" "harbor 部署退出码"
+    local cfg="$TMP_DIR/work/harbor-installer/harbor/harbor.yml"
+    assert_contains "harbor_admin_password: generated-random-hex" "$(cat "$cfg")" "随机 admin 密码写进配置"
+    assert_contains "password: generated-random-hex" "$(cat "$cfg")" "随机 db 密码写进配置"
+    assert_contains "install.sh ran" "$(cat "$TMP_DIR/harbor-install.log")" "进入安装目录后调用了 install.sh"
+    assert_contains "Harbor 安装完成" "$OUT" "完成提示"
+}
+
+@test "t_deploy_harbor_gen_random_failure_aborts" {
+    stub_harbor_env 1
+    # run_fn 的命令替换默认禁用 errexit；用真实 bash -c 验证 SC2155 拆分后的失败传播
+    export FAKE_ONLY FAKE_CMDS
+    local rc=0
+    bash -c 'set -Eeuo pipefail; source "$1"; main harbor' _ "$SCRIPTS_DIR/setup-registry.sh" \
+        >"$TMP_DIR/harbor.out" 2>"$TMP_DIR/harbor.err" || rc=$?
+    assert_eq 1 "$rc" "gen_random 失败时 set -e 中止（不再被 local 掩盖）"
+    [ ! -f "$TMP_DIR/work/harbor-installer/harbor/harbor.yml" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 不应写出空密码配置" >&2
+        return 1
+    }
+}

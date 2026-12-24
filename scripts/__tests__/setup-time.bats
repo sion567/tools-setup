@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# setup-time.sh 的单元测试（Bats 试点）：家族判定、配置生成、时区设置、同步等待。
+# setup-time.sh 的单元测试：家族判定、配置生成、时区设置、同步等待。
 # 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh setup-time（WSL 下需已装 bats）
 
 source "$BATS_TEST_DIRNAME/bats-helper.sh"

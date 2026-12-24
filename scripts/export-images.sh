@@ -5,13 +5,16 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # Docker 镜像批量导出工具
-# 版本: v1.4.5
+# 版本: v1.5.0
 # 用法:
-#   导出: ./export.sh <组名>              # 默认纯离线：只备份本地已有，缺失项记 FAILED 跳过
-#         ALLOW_PULL=1 ./export.sh <组名> # 显式开启：本地缺失时尝试 pull 补齐（需源 registry 可达）
-#         WITH_MERGED=1 ./export.sh <组名> # 额外生成合并包；超 2G 自动切分片（默认关闭）
-#   校验: ./export.sh check [组名]
-#   ./export.sh check          <- 校验当前目录下所有组
+#   导出: ./export-images.sh <组名>              # 默认纯离线：只备份本地已有，缺失项记 FAILED 跳过
+#         ALLOW_PULL=1 ./export-images.sh <组名> # 显式开启：本地缺失时尝试 pull 补齐（需源 registry 可达）
+#         WITH_MERGED=1 ./export-images.sh <组名> # 额外生成合并包；超 2G 自动切分片（默认关闭）
+#   校验: ./export-images.sh check [组名]
+#   ./export-images.sh check          <- 校验当前目录下所有组
+# 修复说明(v1.5.0):
+#   - 脚本改名为 export-images.sh（与 gen-images/check-images/push-images/sync-images 同族）
+#   - 主流程包进 main()/run_export() 并加执行守卫：可被测试框架 source 而不误执行
 # 修复说明(v1.4.3):
 #   - "导出完成"汇总输出 zstd 压缩情况（是否安装/是否压缩成功/前后大小与节省比例），
 #     一眼确认压缩有没有生效、值不值得装
@@ -43,7 +46,7 @@ fi
 #   - 离线备份适配：本地已有直接 save，仅缺失才 pull
 # ============================================================
 
-VERSION="v1.4.5"
+VERSION="v1.5.0"
 RUN_DIR="$(pwd)"
 LOG_TARGET="$RUN_DIR/check.log"
 
@@ -223,36 +226,42 @@ do_check() {
 # ============================================================
 # 主逻辑：判断模式
 # ============================================================
-if [ "$1" = "check" ]; then
-  shift
-  do_check "$1"
-
-elif [ "$1" = "--version" ] || [ "$1" = "-v" ]; then
-  echo "export.sh $VERSION"
-  exit 0
-
-elif [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-  echo ""
-  echo "Docker 镜像批量导出工具 $VERSION"
-  echo ""
-  echo "用法:"
-  echo "  导出: $0 <组名>              # 默认纯离线，只备份本地已有镜像"
-  echo "        ALLOW_PULL=1 $0 <组名>  # 本地缺失时尝试 pull 补齐（需源 registry 可达）"
-  echo "        WITH_MERGED=1 $0 <组名> # 额外生成合并包，超 2G 自动切分片（默认关闭）"
-  echo "  校验: $0 check [组名]        # 校验已有导出文件"
-  echo "  版本: $0 --version"
-  echo ""
-  echo "示例:"
-  echo "  $0 订单组                   # 导出订单组的镜像"
-  echo "  $0 check                    # 校验当前目录所有组"
-  echo "  $0 check 订单组             # 校验指定组"
-  echo ""
-  exit 0
-fi
+main() {
+  case "${1:-}" in
+    check)
+      shift
+      do_check "${1:-}"
+      ;;
+    --version|-v)
+      echo "export-images.sh $VERSION"
+      ;;
+    --help|-h)
+      echo ""
+      echo "Docker 镜像批量导出工具 $VERSION"
+      echo ""
+      echo "用法:"
+      echo "  导出: $0 <组名>              # 默认纯离线，只备份本地已有镜像"
+      echo "        ALLOW_PULL=1 $0 <组名>  # 本地缺失时尝试 pull 补齐（需源 registry 可达）"
+      echo "        WITH_MERGED=1 $0 <组名> # 额外生成合并包，超 2G 自动切分片（默认关闭）"
+      echo "  校验: $0 check [组名]        # 校验已有导出文件"
+      echo "  版本: $0 --version"
+      echo ""
+      echo "示例:"
+      echo "  $0 订单组                   # 导出订单组的镜像"
+      echo "  $0 check                    # 校验当前目录所有组"
+      echo "  $0 check 订单组             # 校验指定组"
+      echo ""
+      ;;
+    *)
+      run_export "${1:-unknown-group}"
+      ;;
+  esac
+}
 
 # ============================================================
 # 导出模式
 # ============================================================
+run_export() {
 GROUP_NAME="${1:-unknown-group}"
 if [ "$GROUP_NAME" = "unknown-group" ]; then
   echo ""
@@ -277,11 +286,11 @@ SPLIT_CHECKSUM="${SPLIT_PREFIX}checksum.txt"
 FULL_PACKAGE="${GROUP_NAME}-full-export-${EXPORT_DATE}.tar"
 MAX_SIZE=2147483648  # 2GB
 # 默认纯离线：本地缺失的镜像不尝试 docker pull（当前环境拉不通，避免每个缺失项各卡一次超时）
-# 个别机器能访问内网/可用源时，用 ALLOW_PULL=1 ./export.sh <组名> 显式开启补拉
+# 个别机器能访问内网/可用源时，用 ALLOW_PULL=1 ./export-images.sh <组名> 显式开启补拉
 ALLOW_PULL="${ALLOW_PULL:-0}"
 # 合并包/分片默认不生成：full-export 已包含全部镜像和校验，足够交付；
 # 同数据再打一遍合并包纯属重复占用磁盘。仅当传输渠道限制单文件大小、
-# 需要把超大合并包切块时才开：WITH_MERGED=1 ./export.sh <组名>
+# 需要把超大合并包切块时才开：WITH_MERGED=1 ./export-images.sh <组名>
 WITH_MERGED="${WITH_MERGED:-0}"
 
 LOG_TARGET="$LOG_FILE"
@@ -465,7 +474,7 @@ if [ "$TAR_OUTPUT_OK" -eq 1 ]; then
     # 自描述还原说明：part 文件名不带后缀信息，拿到分片的人靠它确认来源与还原命令
     SPLIT_README="${SPLIT_PREFIX}restore.txt"
     {
-      echo "# ===== 分片还原说明（export.sh $VERSION 自动生成）====="
+      echo "# ===== 分片还原说明（export-images.sh $VERSION 自动生成）====="
       echo "# 来源文件: $SOURCE_NAME"
       echo "# 第 1 步 校验分片: sha256sum -c $SPLIT_CHECKSUM"
       if [ "$SPLIT_IS_ZSTD" -eq 1 ]; then
@@ -567,3 +576,9 @@ if [ "$FULL_PACKAGE_OK" -eq 1 ]; then
 fi
 echo ""
 log "校验已有文件可用: $0 check $GROUP_NAME"
+}
+
+# 只在直接执行时跑主流程（被测试框架 source 时不执行）
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

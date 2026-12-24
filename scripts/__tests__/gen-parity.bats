@@ -19,7 +19,7 @@ SCRIPTS="$ROOT/scripts"
 PRODUCT_OF_DEB="setup-deb.sh"
 PRODUCT_OF_RHEL="setup-rhel.sh"
 PRODUCT_OF_KVM="kvm-setup.sh"
-ALL_SCRIPTS="setup-ip.sh setup-time.sh setup-proxy.sh setup-deb.sh setup-rhel.sh kvm-setup.sh k8s-ops.sh gen-images.sh check-images.sh export.sh import.sh setup-registry.sh setup-registry-client.sh push-images.sh sync-images.sh"
+ALL_SCRIPTS="setup-ip.sh setup-time.sh setup-proxy.sh setup-deb.sh setup-rhel.sh kvm-setup.sh k8s-ops.sh gen-images.sh check-images.sh export-images.sh import-images.sh setup-registry.sh setup-registry-client.sh push-images.sh sync-images.sh"
 EXPECTED_TRAP="trap -- 'on_error \$? \"\$BASH_COMMAND\" \"\$LINENO\"' ERR"
 
 ENABLED=()

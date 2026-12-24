@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# k8s-ops.sh 的单元测试（Bats 试点）：dnf/yum 代际识别、exclude 绕过旗标、
+# k8s-ops.sh 的单元测试：dnf/yum 代际识别、exclude 绕过旗标、install_k8s_pkgs/drain 的命令拼装、
 # workload-on/off 与无集群凭据的 smoke-test 失败路径。
 # 全部走桩，不碰系统、不联网。运行: bash scripts/__tests__/run.sh k8s-ops（WSL 下需已装 bats）
 
@@ -125,4 +125,69 @@ EOF
     K8S_ADMIN_CONF="$TMP_DIR/no-admin.conf" FAKE_CMDS="dnf kubectl" FAKE_ONLY=1 run_fn do_smoke_test
     assert_eq 1 "$RC" "无集群凭据 → 清晰失败"
     assert_contains "kubectl credentials not found" "$ERR" "报错指明缺凭据"
+}
+
+# ---------- SC2046 修复后的命令拼装 ----------
+
+@test "t_install_k8s_pkgs_quotes_dnf_excl_as_single_arg" {
+    # 被测 install_k8s_pkgs / dnf_excl 读取的全局变量
+    # shellcheck disable=SC2034
+    PKG=dnf
+    FAKE_DNF_VERSION="4.20.0"
+    stub dnf <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    --version) printf '%s\n' "${FAKE_DNF_VERSION:-4.20.0}"; exit 0 ;;
+esac
+for a in "$@"; do echo "[$a]" >> "$TMP_DIR/dnf-args.log"; done
+exit 0
+EOF
+    rm -f "$TMP_DIR/dnf-args.log"
+    run_fn install_k8s_pkgs 1.38.0 kubelet kubectl
+    assert_eq 0 "$RC" "install_k8s_pkgs rc 0"
+    assert_contains "[--disableexcludes=kubernetes]" "$(cat "$TMP_DIR/dnf-args.log")" \
+        "exclude 绕过旗标作为单个参数传递"
+    assert_contains "[kubelet-1.38.0]" "$(cat "$TMP_DIR/dnf-args.log")" "包名带版本"
+    assert_contains "[kubectl-1.38.0]" "$(cat "$TMP_DIR/dnf-args.log")" "第二个包名带版本"
+    # dnf5 旗标同样不含空白，加引号不会把它变成一个带空格的怪参数
+    FAKE_DNF_VERSION="dnf5 version 5.4.3.0"
+    run_fn dnf_excl
+    case "$OUT" in
+        *[[:space:]]*) echo "  FAIL [$BATS_TEST_DESCRIPTION] dnf_excl 输出不应含空白" >&2; return 1 ;;
+    esac
+}
+
+stub_drain_env() {
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    stub hostname <<'EOF'
+#!/usr/bin/env bash
+echo node1
+EOF
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$TMP_DIR/kubectl.log"
+exit 0
+EOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+}
+
+@test "t_drain_force_flag_only_when_requested" {
+    stub_drain_env
+    rm -f "$TMP_DIR/kubectl.log"
+    ASSUME=1 run_fn do_drain node1 -y
+    assert_eq 0 "$RC" "drain rc 0"
+    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data" \
+        "$(sed -n 's/^kubectl //p' "$TMP_DIR/kubectl.log" | grep '^drain ')" \
+        "不带 --force 时没有空参数残留"
+    rm -f "$TMP_DIR/kubectl.log"
+    ASSUME=1 run_fn do_drain node1 --force -y
+    assert_eq 0 "$RC" "drain --force rc 0"
+    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data --force" \
+        "$(sed -n 's/^kubectl //p' "$TMP_DIR/kubectl.log" | grep '^drain ')" \
+        "--force 追加在末尾"
+    run_fn do_drain node1 --bogus
+    assert_eq 1 "$RC" "未知选项拒绝"
 }

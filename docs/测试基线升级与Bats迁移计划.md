@@ -21,6 +21,7 @@
 > 交付前需按 AGENTS 重建 GUI。
 >
 > 2026-12-24 进度：按 3/3/2/2 四批把剩余 10 套全部迁完，13 套 / 210 用例全为 Bats（`.bats`），
+> 随后针对 warning 收敛中的行为改动补了 4 条回归用例（现 214 用例）；
 > WSL 全量约 20 秒全绿；`AGENTS.md`、`scripts/README.md`、`bats-helper.sh`、`run.sh` 已同步清理「试点」措辞。
 > 同日完成 warning 收敛（0 warning）并修掉两处真实小 bug：`setup-ip.sh` 的 `getopts` 遗留 `-d`（SC2213）
 > 与 `kvm-setup.bats` 的 `$?` 死断言（SC2319）。本轮改了 `scripts/setup-ip.sh`、`tools/script-src/` 与重新生成的
@@ -115,6 +116,14 @@
       （`BASH_SOURCE[0]` 在 Bats 执行时不是 .bats 文件本身）；预期非零的赋值/生成器调用改 `|| rc=$?`；
       `assert_rc0` 统一包住 `assert_eq 0 "$?"` 避免 errexit 抢先中止。
       之后统一清理 `AGENTS.md`、`scripts/README.md`、`bats-helper.sh`、`run.sh` 与本文的「试点」措辞。
+- [x] warning 收敛后的行为回归补测（+4 用例 → 214）：`k8s-ops.bats` 覆盖 `install_k8s_pkgs` 的 `dnf_excl`
+      单参数传参与 `do_drain` 的 `--force` 数组拼装（有/无 `--force`、无空参数残留）；
+      `setup-registry.bats` 覆盖 `deploy_harbor` 的正常路径与 `gen_random` 失败传播（用 `bash -c set -e`
+      验证，因 `run_fn` 的命令替换默认禁用 errexit）。`setup-ip.bats` 已补 `-d` 拒绝断言。
+      原覆盖空白已补齐：`gen-images.sh` / `check-images.sh` / `export.sh` / `import.sh`
+      均包进 main() 并加 `BASH_SOURCE` 守卫（`export.sh` / `import.sh` 同时改名
+      `export-images.sh` / `import-images.sh`），新增 gen-images/check-images/export-images/import-images
+      四套 Bats（+40 用例 → 17 套 / 254 用例）。
 
 ### 3.2 日常编写注意（供 `AGENTS.md` 收敛详情）
 

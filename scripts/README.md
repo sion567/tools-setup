@@ -17,8 +17,8 @@
 | `k8s-ops.sh` | 与发行版无关的 K8s day-2 运维：巡检、Pod/日志、drain、etcd 备份恢复、证书、升级 |
 | `gen-images.sh` | 生成本机全量镜像清单 `images.txt`（供备份/推私服消费） |
 | `check-images.sh` | 预筛 containerd image store 下 `docker save` 会产出坏包的镜像 |
-| `export.sh` | 按 `images.txt` 导出镜像 tar、校验并打成完整包 |
-| `import.sh` | 校验导出包 → `docker load` →（可选）push 到 registry/Harbor |
+| `export-images.sh` | 按 `images.txt` 导出镜像 tar、校验并打成完整包 |
+| `import-images.sh` | 校验导出包 → `docker load` →（可选）push 到 registry/Harbor |
 | `setup-registry.sh` | 汇总机/服务器部署内网私服（registry 托管 / 缓存 / Harbor） |
 | `setup-registry-client.sh` | 各机器配置 daemon.json 与 containerd hosts.toml 接入私服，含 `probe` 探测 |
 | `push-images.sh` | 本机已有镜像直接打 tag + push 到私服 |
@@ -95,7 +95,7 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 bash scripts/__tests__/run.sh          # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
 ```
 
-输出为用例级 TAP 风格（`ok N t_xxx` / `not ok N t_xxx`），13 套 / 210 用例已全部迁到 Bats（`.bats`），全量回归以 WSL（Ubuntu/Debian）为准；需要 WSL/Linux 里的 bats（当前 1.11.1），Git Bash 未装 bats 时无法运行。新用例加在 `scripts/__tests__/*.bats`（`@test "t_<name>"`，复用 `bats-helper.sh`）。
+输出为用例级 TAP 风格（`ok N t_xxx` / `not ok N t_xxx`），17 套 / 254 用例已全部迁到 Bats（`.bats`），全量回归以 WSL（Ubuntu/Debian）为准；需要 WSL/Linux 里的 bats（当前 1.11.1），Git Bash 未装 bats 时无法运行。新用例加在 `scripts/__tests__/*.bats`（`@test "t_<name>"`，复用 `bats-helper.sh`）。
 ShellCheck 门禁：`bash tools/shellcheck.sh`（当前 0 error / 0 warning；`--full` 输出全量报告，需 WSL/Linux 环境）。
 桩测试不碰真实系统、不联网，外部命令由 `stub` 替代。所有脚本与 `images.txt` **必须保持 LF 换行**，不要用 Windows 记事本改完存成 CRLF，否则 Linux 上 shebang 会变成 `#!/usr/bin/env bash\r` 而报错。
 
@@ -111,8 +111,8 @@ ShellCheck 门禁：`bash tools/shellcheck.sh`（当前 0 error / 0 warning；`-
 |------|------|--------|
 | `gen-images.sh` | 生成本机**全量镜像清单** `images.txt`（含 compose/k8s 里声明但本机缺失的镜像提示） | 源机（有 docker 的各组机器） |
 | `check-images.sh` | 预筛 **blob 缺失**的镜像（CONTENT SIZE 异常小，`docker save` 必产出坏包，详见注意事项） | 源机，导出前先跑一遍 |
-| `export.sh` | 按清单导出镜像 tar → 生成校验文件 → 打成完整包 | 源机 |
-| `import.sh` | 校验各组交来的包 → `docker load` →（可选）push 到 registry/Harbor | 汇总机 |
+| `export-images.sh` | 按清单导出镜像 tar → 生成校验文件 → 打成完整包 | 源机 |
+| `import-images.sh` | 校验各组交来的包 → `docker load` →（可选）push 到 registry/Harbor | 汇总机 |
 | `setup-registry.sh` | **部署内网私服**（registry:3 托管 / registry:3 缓存 / Harbor 三选一或并存） | 汇总机/服务器 |
 | `setup-registry-client.sh` | 各机器配置 daemon.json 与 containerd hosts.toml 接入私服/加速器（insecure-registries + 可选 registry-mirrors），含 `probe` 探测 | 所有要用私服的机器 |
 | `push-images.sh` | 本机已有镜像直接打 tag + push 到私服（不走备份包） | 有镜像的任意内网机器 |
@@ -134,7 +134,7 @@ ShellCheck 门禁：`bash tools/shellcheck.sh`（当前 0 error / 0 warning；`-
 vim images.txt
 
 # 3. 导出。<组名> 用来区分来源，如 测试组、订单组、机器名
-./export.sh 测试组          # 第一次先挑 1~2 个小镜像试跑，确认流程通
+./export-images.sh 测试组          # 第一次先挑 1~2 个小镜像试跑，确认流程通
 ```
 
 跑完在当前目录生成（带日期后缀）：
@@ -151,7 +151,7 @@ vim images.txt
 复查已有导出是否完好：
 
 ```bash
-./export.sh check 测试组    # 校验指定组；不带组名则校验当前目录下所有组
+./export-images.sh check 测试组    # 校验指定组；不带组名则校验当前目录下所有组
 ```
 
 ---
@@ -173,7 +173,7 @@ cat 测试组-part-* | zstd -d | tar -xf -               # 压缩过（源机装
 > 2. 手动判别：`head -c 4 测试组-part-aa | od -An -t x1`，输出 `28 b5 2f fd` 就是 zstd 压缩流
 > 3. 源机导出完成时的控制台输出会打印对应还原命令
 >
-> 注意：import.sh 只认逐镜像 tar 和完整包，**裸分片不能直接丢进组目录**，必须先还原。
+> 注意：import-images.sh 只认逐镜像 tar 和完整包，**裸分片不能直接丢进组目录**，必须先还原。
 
 ---
 
@@ -186,10 +186,10 @@ mkdir -p submissions/测试组
 tar -xf 测试组-full-export-*.tar -C submissions/测试组
 
 # 1. 只校验，不动 docker
-./import.sh check submissions
+./import-images.sh check submissions
 
 # 2. 校验 + docker load（load 后镜像名/tag 与源机一致）
-./import.sh load-only submissions
+./import-images.sh load-only submissions
 ```
 
 两个模式都支持不传目录参数，默认 `./submissions`；都会在当前目录生成 `*-summary-*.csv` 结果表。
@@ -209,7 +209,7 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 ```
 
 - 默认镜像 **registry:3.1.4**（`REGISTRY_IMAGE` 环境变量可改）。不要再用 registry:2：2.8 已 EOL 不再收安全修复；3.1.2 之前的缓存模式还有 CVE-2026-85747。v3 对本工具的最小化用法完全兼容（默认端口 5000、存储根 `/var/lib/registry`、`REGISTRY_PROXY_REMOTEURL` 都没变），v2 存储数据可直接复用。
-- `host`：私有镜像仓库，`import.sh` / `push-images.sh` 把镜像推进去。默认数据目录 `/data/registry`（环境变量 `REGISTRY_DATA_DIR` 可改）。
+- `host`：私有镜像仓库，`import-images.sh` / `push-images.sh` 把镜像推进去。默认数据目录 `/data/registry`（环境变量 `REGISTRY_DATA_DIR` 可改）。
 - `cache`：pull-through 缓存，客户端把 `registry-mirrors` 指它后，docker.io 镜像**不用改名**即透明缓存（上游默认 `docker.1ms.run`，`REG_CACHE_UPSTREAM` 可改）。注意：①`registry-mirrors` 只对 docker.io 生效，gcr.io/quay.io 等不走缓存；②只能拉不能推，私有镜像必须用 `host` 或 Harbor。
 - `harbor`：要 UI、多组权限、垃圾回收才值得上。脚本用官方离线安装包部署（`harbor-offline-installer-*.tgz` 放当前目录或作为参数传入），自动生成最小 `harbor.yml`（http 直连，admin 密码自动生成并打印）。想换 https：自行签发证书后改 `harbor.yml` 的 https 段重跑 `./install.sh`。
 - 三个实例互不冲突可并存；`show` / `test` / `remove host|cache|harbor` 管理它们；端口、目录、上游等均可用环境变量覆盖（见脚本头注释）。
@@ -287,8 +287,8 @@ GUI 对应入口（0.1 版四张简单卡片 + 一张高级卡片）：
 ./push-images.sh 192.168.40.9:5000 redis:7-alpine       # 或指定镜像
 
 # 方式 B：各组备份包 load 后整批推（现有流程，即 7.2 备份 + 7.4 导入的组合）
-./import.sh registry submissions 192.168.40.9:5000      # registry 私服
-./import.sh harbor submissions registry.internal:80/base # Harbor（需先 docker login）
+./import-images.sh registry submissions 192.168.40.9:5000      # registry 私服
+./import-images.sh harbor submissions registry.internal:80/base # Harbor（需先 docker login）
 
 # 方式 C：skopeo 一步直推（免 insecure-registries、不重启 docker、不落盘 tar）
 ./sync-images.sh push 192.168.40.9:5000 --namespace group-a            # 按 images.txt 推入 group-a/ 前缀
@@ -296,7 +296,7 @@ GUI 对应入口（0.1 版四张简单卡片 + 一张高级卡片）：
 ./sync-images.sh pull root@192.168.40.21 --namespace machine-21        # 私服机反向收集源机全部镜像（需 ssh 免密）
 ```
 
-推送按内容寻址去重，layer 已在私服里的 push 很快，重复跑不浪费带宽。`import.sh` 优先按组目录 CSV 清单逐个推（只推状态 OK 的）；找不到 CSV 时退化成推本机全部镜像（影响大，注意确认）。
+推送按内容寻址去重，layer 已在私服里的 push 很快，重复跑不浪费带宽。`import-images.sh` 优先按组目录 CSV 清单逐个推（只推状态 OK 的）；找不到 CSV 时退化成推本机全部镜像（影响大，注意确认）。
 
 **方式 C 补充说明**：
 
@@ -320,18 +320,18 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 ```bash
 ./gen-images.sh                    # 生成 images.txt（已存在会先备份成 .bak）
 ./check-images.sh [阈值%]          # 预筛 blob 缺失镜像（默认 CONTENT<DISK*10% 判可疑，exit 2=有可疑）
-./export.sh <组名>                 # 按清单导出（默认只出 full-export，不生成合并包/分片）
-./export.sh check [组名]           # 校验已有导出
-./import.sh check [目录]           # 校验各组包
-./import.sh load-only [目录]       # 校验 + load
-./import.sh registry [目录] [URL]  # load + push 到 registry 私服
-./import.sh harbor [目录] [URL]    # load + push 到 Harbor
+./export-images.sh <组名>                 # 按清单导出（默认只出 full-export，不生成合并包/分片）
+./export-images.sh check [组名]           # 校验已有导出
+./import-images.sh check [目录]           # 校验各组包
+./import-images.sh load-only [目录]       # 校验 + load
+./import-images.sh registry [目录] [URL]  # load + push 到 registry 私服
+./import-images.sh harbor [目录] [URL]    # load + push 到 Harbor
 ./setup-registry.sh host|cache|harbor  # 部署私服（show/test/remove 管理）
 ./setup-registry-client.sh [<私服地址...>] [--mirror <地址...>] [--target docker|containerd|both] [--https|--self-signed] [--restart]
 ./push-images.sh <私服地址> [镜像...]  # 本机镜像直推私服（缺省按 images.txt）
 ./sync-images.sh push <私服地址> [镜像...|--all] [--pull-missing] [--namespace <ns>]  # skopeo 一步直推
 ./sync-images.sh pull [user@]源机 [镜像...] [--namespace <ns>]  # 私服机反向收集源机镜像（ssh 免密）
-./export.sh --help / --version     # 各脚本同支持
+./export-images.sh --help / --version     # 各脚本同支持
 ```
 
 ### 7.7 注意事项
@@ -340,8 +340,8 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 - `images.txt` 每行一个 `镜像名:标签`，`#` 开头为注释；模板见 `images.txt.example`。
 - `gen-images.sh` 只扫描**当前目录**的 `docker-compose*.yml` / `compose.yml` 声明；k8s 需本机 `kubectl` 可连通集群。
 - 同一天重跑同名组：CSV / checksum / 日志会覆盖，`<组名>-exported/` 里上次的多余 tar 不会被清理（打包不受影响，但手工拷目录时注意）。
-- 全程离线：本地已有的镜像直接 `docker save`；**本地缺失的默认不联网 pull**（当前环境拉不通，避免卡超时），直接记 FAILED 跳过。个别机器能访问内网源想顺带补拉时：`ALLOW_PULL=1 ./export.sh 组名`。
-- 合并包/分片默认不生成（full-export 交付已足够，避免同一批数据重复占一倍磁盘）；确需分片传输时 `WITH_MERGED=1 ./export.sh 组名`。实测 zstd 对镜像 tar 仅省约 1%，装不装均可。
-- **containerd image store 的 docker save 缺层 bug**（moby#49473）：新版 Docker 默认用 containerd 管理镜像，镜像间共享 layer 时 `docker save` 可能只导出元数据（tar 仅几百 KB，真实内容丢失，且这种坏包能通过 sha256 校验）。**各组机器导出前先跑 `./check-images.sh` 提前筛查**；export.sh 导出时还有体积自检兜底（输出 < 镜像本体 10% 判 FAILED 并删坏包，v1.4.5 起）；import.sh 已兼容 OCI 格式识别。中招镜像本机无法自愈（blob 已缺失/被 GC，删了重下若仍走去重路径还会复发），处置：①其他机器找 CONTENT SIZE 正常的同名镜像导出传过来 ②在用容器 `docker export` 保底（单层扁平镜像，丢元数据）③**首选 skopeo 拷成 tar 再 docker load**（绕过 pull 去重路径，最稳）：`skopeo copy --override-os linux --override-arch amd64 docker://docker.1ms.run/library/<名>:<tag> docker-archive:<名>.tar:<名>:<tag>` 然后 `docker load` 并验收 CONTENT SIZE。引擎升级只防新 pull 的坑，救不了存量。
-- 脚本和 `images.txt` 必须保持 LF 换行（仓库根已配 `.gitattributes`；export.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
+- 全程离线：本地已有的镜像直接 `docker save`；**本地缺失的默认不联网 pull**（当前环境拉不通，避免卡超时），直接记 FAILED 跳过。个别机器能访问内网源想顺带补拉时：`ALLOW_PULL=1 ./export-images.sh 组名`。
+- 合并包/分片默认不生成（full-export 交付已足够，避免同一批数据重复占一倍磁盘）；确需分片传输时 `WITH_MERGED=1 ./export-images.sh 组名`。实测 zstd 对镜像 tar 仅省约 1%，装不装均可。
+- **containerd image store 的 docker save 缺层 bug**（moby#49473）：新版 Docker 默认用 containerd 管理镜像，镜像间共享 layer 时 `docker save` 可能只导出元数据（tar 仅几百 KB，真实内容丢失，且这种坏包能通过 sha256 校验）。**各组机器导出前先跑 `./check-images.sh` 提前筛查**；export-images.sh 导出时还有体积自检兜底（输出 < 镜像本体 10% 判 FAILED 并删坏包，v1.4.5 起）；import-images.sh 已兼容 OCI 格式识别。中招镜像本机无法自愈（blob 已缺失/被 GC，删了重下若仍走去重路径还会复发），处置：①其他机器找 CONTENT SIZE 正常的同名镜像导出传过来 ②在用容器 `docker export` 保底（单层扁平镜像，丢元数据）③**首选 skopeo 拷成 tar 再 docker load**（绕过 pull 去重路径，最稳）：`skopeo copy --override-os linux --override-arch amd64 docker://docker.1ms.run/library/<名>:<tag> docker-archive:<名>.tar:<名>:<tag>` 然后 `docker load` 并验收 CONTENT SIZE。引擎升级只防新 pull 的坑，救不了存量。
+- 脚本和 `images.txt` 必须保持 LF 换行（仓库根已配 `.gitattributes`；export-images.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
 - `sync-images.sh` 的 docker-daemon 传输与 `docker save` 同受 containerd image store 缺 blob 影响（moby#49473，见上一条），直推前可先跑 `./check-images.sh` 预筛；纯 containerd（无 docker）的 K8s 节点不在它的范围内。

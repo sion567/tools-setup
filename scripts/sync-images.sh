@@ -31,7 +31,7 @@ fi
 #   - 纯 containerd（无 docker）的 K8s 节点不在本脚本范围
 #
 # 配套: 服务端 setup-registry.sh；客户端接入 setup-registry-client.sh；
-#       离线备份 export.sh / import.sh（移动硬盘流程照旧，与本脚本互补）
+#       离线备份 export-images.sh / import-images.sh（移动硬盘流程照旧，与本脚本互补）
 # ============================================================
 set -uo pipefail
 VERSION="v1.1.0"

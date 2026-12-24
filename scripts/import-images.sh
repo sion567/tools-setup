@@ -5,12 +5,15 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # Docker 镜像批量导入工具
-# 版本: v1.2.3
+# 版本: v1.3.0
 # 用途: 接收各组导出的包，校验 -> load -> push 到仓库
-#   ./import.sh check [目录]              # 只校验
-#   ./import.sh load-only [目录]          # 校验 + load
-#   ./import.sh registry [目录] [URL]     # load + push 到 registry 私服
-#   ./import.sh harbor [目录] [URL/项目]  # load + push 到 Harbor
+#   ./import-images.sh check [目录]              # 只校验
+#   ./import-images.sh load-only [目录]          # 校验 + load
+#   ./import-images.sh registry [目录] [URL]     # load + push 到 registry 私服
+#   ./import-images.sh harbor [目录] [URL/项目]  # load + push 到 Harbor
+# 修复说明(v1.3.0):
+#   - 脚本改名为 import-images.sh（与 export-images/gen-images/check-images 同族）
+#   - 主流程包进 main() 并加执行守卫：可被测试框架 source 而不误执行
 # 修复说明(v1.2.3):
 #   - registry 模式兜底推送的套娃跳过从 registry:2 扩到 registry:3（私服默认
 #     镜像升到 registry:3.1.4，见 setup-registry.sh v1.1.0）；不可达提示的
@@ -32,7 +35,7 @@ fi
 #   - docker load 成功判定匹配行首 "Loaded image"
 # ============================================================
 
-VERSION="v1.2.3"
+VERSION="v1.3.0"
 shopt -s globstar nullglob 2>/dev/null
 
 RUN_DIR="$(pwd)"
@@ -612,39 +615,46 @@ mode_harbor() {
 # ============================================================
 # 主入口
 # ============================================================
-case "$1" in
-  check)      shift; mode_check "$1" ;;
-  load-only)  shift; mode_load_only "$1" ;;
-  registry)   shift; mode_registry "$1" "$2" ;;
-  harbor)     shift; mode_harbor "$1" "$2" ;;
-  --version|-v)
-    echo "import.sh $VERSION"
-    ;;
-  --help|-h|"")
-    echo ""
-    echo "Docker 镜像批量导入工具 $VERSION"
-    echo ""
-    echo "用法:"
-    echo "  $0 check [目录]                    # 只校验文件完整性"
-    echo "  $0 load-only [目录]                # 校验 + docker load"
-    echo "  $0 registry [目录] [URL]           # load + push 到 registry 私服"
-    echo "  $0 harbor [目录] [URL/项目]        # load + push 到 Harbor"
-    echo ""
-    echo "示例:"
-    echo "  $0 check ./submissions"
-    echo "  $0 load-only ./submissions"
-    echo "  $0 registry ./submissions localhost:5000"
-    echo "  $0 harbor ./submissions registry.internal:443/base"
-    echo ""
-    echo "目录默认为 ./submissions"
-    echo "registry URL 默认为 localhost:5000"
-    echo "harbor URL 默认为 registry.internal:443/base"
-    echo ""
-    ;;
-  *)
-    err "未知模式: $1"
-    echo "用法: $0 {check|load-only|registry|harbor} [参数]"
-    echo "运行 $0 --help 查看详情"
-    exit 1
-    ;;
-esac
+main() {
+  case "${1:-}" in
+    check)      shift; mode_check "${1:-}" ;;
+    load-only)  shift; mode_load_only "${1:-}" ;;
+    registry)   shift; mode_registry "${1:-}" "${2:-}" ;;
+    harbor)     shift; mode_harbor "${1:-}" "${2:-}" ;;
+    --version|-v)
+      echo "import-images.sh $VERSION"
+      ;;
+    --help|-h|"")
+      echo ""
+      echo "Docker 镜像批量导入工具 $VERSION"
+      echo ""
+      echo "用法:"
+      echo "  $0 check [目录]                    # 只校验文件完整性"
+      echo "  $0 load-only [目录]                # 校验 + docker load"
+      echo "  $0 registry [目录] [URL]           # load + push 到 registry 私服"
+      echo "  $0 harbor [目录] [URL/项目]        # load + push 到 Harbor"
+      echo ""
+      echo "示例:"
+      echo "  $0 check ./submissions"
+      echo "  $0 load-only ./submissions"
+      echo "  $0 registry ./submissions localhost:5000"
+      echo "  $0 harbor ./submissions registry.internal:443/base"
+      echo ""
+      echo "目录默认为 ./submissions"
+      echo "registry URL 默认为 localhost:5000"
+      echo "harbor URL 默认为 registry.internal:443/base"
+      echo ""
+      ;;
+    *)
+      err "未知模式: $1"
+      echo "用法: $0 {check|load-only|registry|harbor} [参数]"
+      echo "运行 $0 --help 查看详情"
+      exit 1
+      ;;
+  esac
+}
+
+# 只在直接执行时跑主流程（被测试框架 source 时不执行）
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

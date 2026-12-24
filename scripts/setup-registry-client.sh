@@ -82,7 +82,7 @@ fi
 #           --mirror 的执行不会改动已有的 mirror 配置；--target docker 不碰 containerd，
 #           --target containerd 不碰 daemon.json
 #
-# 配套: 服务端部署见 setup-registry.sh；推镜像用 push-images.sh / import.sh
+# 配套: 服务端部署见 setup-registry.sh；推镜像用 push-images.sh / import-images.sh
 # 修复说明(v1.2.0):
 #   - 检测到 containerd 时自动写 /etc/containerd/certs.d/ 的 hosts.toml：
 #     ① 私服地址 → certs.d/<地址>/（containerd 拉"http://私服"不再走 https）
