@@ -1155,12 +1155,17 @@ impl App {
                             self.on_net_guard_marker(&machine_id, job_id, &line);
                         }
                     }
-                    // 日志面板只拿脱敏后的文本：密钥行打码、结果块整段不进日志
-                    let f = self.job_filters.entry(job_id).or_default();
-                    f.feed(&text);
-                    let shown = f.take_new();
-                    if !shown.is_empty() {
-                        self.push_log(&machine_id, &shown);
+                    // Pod 日志（ops-pod-logs）在弹窗里展示，不再进底部日志面板——
+                    // 同一份内容弹窗 + 面板各打一遍是重复；其余作业照常脱敏后进面板
+                    let popup_log =
+                        self.job_steps.get(&job_id).map(|(_, t)| t.as_str()) == Some("ops-pod-logs");
+                    if !popup_log {
+                        let f = self.job_filters.entry(job_id).or_default();
+                        f.feed(&text);
+                        let shown = f.take_new();
+                        if !shown.is_empty() {
+                            self.push_log(&machine_id, &shown);
+                        }
                     }
                 }
                 JobEvent::NetplanPrompt { machine_id, job_id } => {

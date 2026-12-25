@@ -163,8 +163,15 @@ pub struct OpsState {
     /// 实时监控图表（任务管理器性能页风格）的状态与每机历史
     pub sysstat: SysStat,
     pub k8s_sel: String,
+    /// K8s 运维页选中的集群 id（空 = 自动挑第一个含控制面的集群）。
+    /// 有集群定义时按集群选执行机（= 集群里第一台控制面），不再直接选机器
+    pub k8s_cluster: String,
     pub k8s_data: BTreeMap<String, K8sData>,
     pub k8s_loading: BTreeSet<String>, // "mid:what"
+    /// 当前展开的资源区块（nodes/pods/svc/deploy/events）：按钮按下显示、再按收起
+    pub k8s_shown: BTreeSet<String>,
+    /// Pods 区的节点过滤（空 = 全部节点）
+    pub k8s_pod_node: String,
     pub k8s_scale_draft: BTreeMap<String, i64>, // "ns/name" -> 目标副本
     pub k8s_logs_view: Option<(String, String)>, // (标题, 内容)
     pub docker_sel: String,
@@ -517,7 +524,9 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
             let entry = app.ops.k8s_data.entry(mid.to_string()).or_default();
             parse_k8s(out, what, entry);
         }
-        "ops-k8s-logs" => {
+        // Pod 日志走弹窗展示（ops-pod-logs 的输出不再进底部日志面板，避免同内容两处重复）；
+        // kubelet 等服务日志（ops-kubelet-logs）仍走日志面板，不弹窗
+        "ops-pod-logs" => {
             let body = extract_after(out, "---OPS:K8S-LOGS---").trim().to_string();
             app.ops.k8s_logs_view = Some(("Pod 日志（最近 200 行）".into(), body));
         }
@@ -991,7 +1000,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         OpsSub::Patrol => render_patrol(app, ui),
     }
 
-    // Pod 日志查看窗
+    // Pod 日志查看窗：CentralPanel+底栏让内容占满整窗（不再出现大块空白）；
+    // 渲染与底部日志面板同款——等宽 + ANSI 脚本色（容器日志里的彩色输出原样还原）
     if let Some((title, body)) = app.ops.k8s_logs_view.clone() {
         let mut open = true;
         egui::Window::new(title)
@@ -999,14 +1009,45 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             .resizable(true)
             .default_width(860.0)
             .default_height(520.0)
+            .min_width(480.0)
+            .min_height(300.0)
             .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let mut text = body.clone();
-                    ui.add(egui::TextEdit::multiline(&mut text).code_editor());
+                // egui 0.38：TopBottomPanel 并入 Panel；show_inside 改名 show（传父 ui）
+                egui::Panel::bottom("pod_log_close_row").show(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            app.ops.k8s_logs_view = None;
+                        }
+                    });
                 });
-                if ui.button("关闭").clicked() {
-                    app.ops.k8s_logs_view = None;
-                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let wrap_width = ui.available_width().max(200.0);
+                            if body.trim().is_empty() {
+                                ui.label(egui::RichText::new("（无日志输出）").weak());
+                                return;
+                            }
+                            for line in body.lines() {
+                                if line.contains('\x1b') {
+                                    ui.label(crate::util::ansi_layout_job(
+                                        line,
+                                        wrap_width,
+                                        egui::Color32::from_rgb(210, 210, 210),
+                                        crate::ui::logs::LOG_FONT_SIZE,
+                                    ));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(210, 210, 210))
+                                            .size(crate::ui::logs::LOG_FONT_SIZE),
+                                    );
+                                }
+                            }
+                        });
+                });
             });
         if !open {
             app.ops.k8s_logs_view = None;
@@ -1239,6 +1280,25 @@ fn k8s_pull(app: &mut App, mid: &str, what: &str) {
     run_ops_cmd(app, mid, &format!("K8s 拉取 {what}"), &cmd, &format!("ops-k8s-{what}"), 120);
 }
 
+/// 资源区块标题：名字（数量）+ 右侧「刷新」按钮（拉取中置灰）。
+/// 展开时区块里没有数据给一句弱提示，避免“按了开关却什么都没有”的困惑
+fn k8s_section_header(app: &mut App, ui: &mut egui::Ui, mid: &str, what: &str, title: &str, count: usize) {
+    let loading = app.ops.k8s_loading.contains(&format!("{mid}:{what}"));
+    ui.horizontal(|ui| {
+        ui.heading(format!("{title}（{count}）"));
+        if ui
+            .add_enabled(!loading, egui::Button::new("刷新").small())
+            .on_hover_text("重新拉取这一区数据")
+            .clicked()
+        {
+            k8s_pull(app, mid, what);
+        }
+        if loading {
+            ui.label(egui::RichText::new("拉取中…").weak());
+        }
+    });
+}
+
 fn k8s_action(app: &mut App, mid: &str, title: &str, cmd: &str, confirm: Option<(String, String)>) {
     k8s_action_tagged(app, mid, title, cmd, "ops-act", confirm);
 }
@@ -1270,30 +1330,120 @@ fn k8s_action_tagged(
     }
 }
 
-fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.heading("K8s 运维");
+/// 集群里的执行机：控制面在前（角色优先，同角色按名字排）；没有成员 → None。
+/// 语义与 k8s_mgmt 的 members_ordered 一致（流水线/节点状态都落在控制面上）。
+fn k8s_cluster_cp(machines: &[crate::model::Machine], cluster_id: &str) -> Option<String> {
+    let mut ms: Vec<&crate::model::Machine> = machines
+        .iter()
+        .filter(|m| m.cluster_id.as_deref() == Some(cluster_id))
+        .collect();
+    ms.sort_by(|a, b| {
+        let ka = (a.role != crate::model::Role::ControlPlane, a.name.to_lowercase());
+        let kb = (b.role != crate::model::Role::ControlPlane, b.name.to_lowercase());
+        ka.cmp(&kb)
+    });
+    ms.first().map(|m| m.id.clone())
+}
+
+/// K8s 运维页的目标选择：有集群定义时用集群下拉（执行机 = 集群里第一台控制面）；
+/// 还没建过集群才退回原来的机器下拉。返回执行机 id。
+fn k8s_target_machine(app: &mut App, ui: &mut egui::Ui) -> Option<String> {
+    if app.state.clusters.is_empty() {
         ui.label("控制面机器：");
         let _sel = k8s_machine_sel(app);
         machine_combo(ui, "k8s_panel_machine", &app.state.machines, &mut app.ops.k8s_sel);
-        let mid = app.ops.k8s_sel.clone();
-        for (what, label) in [("nodes", "节点"), ("pods", "Pods"), ("svc", "Services"), ("deploy", "Deployments"), ("events", "Events")] {
+        return if app.ops.k8s_sel.is_empty() { None } else { Some(app.ops.k8s_sel.clone()) };
+    }
+    // 未选过/选中的集群已删除 → 默认挑第一个含控制面的集群
+    let has_cp = |c: &crate::model::Cluster| k8s_cluster_cp(&app.state.machines, &c.id).is_some();
+    if app.state.clusters.iter().all(|c| c.id != app.ops.k8s_cluster) {
+        app.ops.k8s_cluster = app
+            .state
+            .clusters
+            .iter()
+            .find(|c| has_cp(c))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+    }
+    let sel = app.ops.k8s_cluster.clone();
+    let name = app
+        .state
+        .clusters
+        .iter()
+        .find(|c| c.id == sel)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    ui.label("集群：");
+    egui::ComboBox::from_id_salt("k8s_panel_cluster")
+        .selected_text(if name.is_empty() { "（无集群）".into() } else { name })
+        .show_ui(ui, |ui| {
+            for c in &app.state.clusters {
+                ui.selectable_value(&mut app.ops.k8s_cluster, c.id.clone(), c.name.as_str());
+            }
+        });
+    k8s_cluster_cp(&app.state.machines, &sel)
+}
+
+fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
+    let mut mid = String::new();
+    let mut has_target = false;
+    ui.horizontal(|ui| {
+        ui.heading("K8s 运维");
+        let m = k8s_target_machine(app, ui);
+        has_target = m.is_some();
+        mid = m.unwrap_or_default();
+        // 资源开关：按下显示对应区块（按钮内打勾），再按收起；首次展开没有数据时自动拉取
+        for (what, label) in
+            [("nodes", "节点"), ("pods", "Pods"), ("svc", "Services"), ("deploy", "Deployments"), ("events", "Events")]
+        {
             let loading = app.ops.k8s_loading.contains(&format!("{mid}:{what}"));
-            let btn = if loading { egui::Button::new("拉取中…") } else { egui::Button::new(format!("刷新 {label}")) };
-            if ui.add_enabled(!loading, btn).clicked() {
-                k8s_pull(app, &mid, what);
+            let shown = app.ops.k8s_shown.contains(what);
+            let btn = if loading {
+                egui::Button::new("拉取中…")
+            } else if shown {
+                egui::Button::new(format!("{label} ✓"))
+            } else {
+                egui::Button::new(label)
+            };
+            if ui
+                .add_enabled(!loading && has_target, btn)
+                .on_hover_text(if shown { "再按一次收起这一区" } else { "按下显示这一区（无数据会自动拉取）" })
+                .clicked()
+            {
+                if shown {
+                    app.ops.k8s_shown.remove(what);
+                } else {
+                    app.ops.k8s_shown.insert(what.to_string());
+                    // 首次展开：该区块还没有数据就自动拉一次（已有数据不重拉，用区块内「刷新」）
+                    let empty = app
+                        .ops
+                        .k8s_data
+                        .get(&mid)
+                        .map(|d| match what {
+                            "nodes" => d.nodes.is_empty(),
+                            "pods" => d.pods.is_empty(),
+                            "svc" => d.svcs.is_empty(),
+                            "deploy" => d.deploys.is_empty(),
+                            "events" => d.events.is_empty(),
+                            _ => true,
+                        })
+                        .unwrap_or(true);
+                    if empty {
+                        k8s_pull(app, &mid, what);
+                    }
+                }
             }
         }
         if ui
             .small_button("kubelet 日志")
-            .on_hover_text("journalctl -u kubelet -n 200：kubelet 服务日志（原在系统速查，按服务归属移到这里）")
+            .on_hover_text("journalctl -u kubelet -n 200：kubelet 服务日志（输出进底部日志面板）")
             .clicked()
         {
             run_ops_cmd(
                 app, &mid,
                 "服务日志 kubelet",
                 "journalctl -u \"kubelet\" -n 200 --no-pager",
-                "ops-k8s-logs",
+                "ops-kubelet-logs",
                 60,
             );
         }
@@ -1301,15 +1451,20 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("需要机器上有 kubectl（控制面默认有）；写操作会先弹确认").weak());
     ui.separator();
 
-    let mid = app.ops.k8s_sel.clone();
     let Some(data) = app.ops.k8s_data.get(&mid).cloned() else {
-        ui.label(egui::RichText::new("（点上面的按钮拉取数据）").weak());
+        ui.label(egui::RichText::new("（按上面的开关拉取并显示数据）").weak());
         return;
     };
 
     // Deployments
-    if !data.deploys.is_empty() {
-        ui.heading("Deployments");
+    if app.ops.k8s_shown.contains("deploy") {
+        k8s_section_header(app, ui, &mid, "deploy", "Deployments", data.deploys.len());
+        if data.deploys.is_empty() {
+            if !app.ops.k8s_loading.contains(&format!("{mid}:deploy")) {
+                ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
+            }
+            ui.separator();
+        } else {
         egui::ScrollArea::vertical().id_salt("k8s_deploys").max_height(130.0).show(ui, |ui| {
             egui::Grid::new(("k8s_dep", mid.as_str())).num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
                 for h in ["NS", "名称", "副本", "镜像", "scale", "操作"] {
@@ -1350,66 +1505,144 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             });
         });
         ui.separator();
+        }
     }
 
     // Pods
-    if !data.pods.is_empty() {
-        ui.heading(format!("Pods（{}）", data.pods.len()));
-        egui::ScrollArea::vertical().id_salt("k8s_pods").max_height(220.0).show(ui, |ui| {
-            egui::Grid::new(("k8s_pods", mid.as_str())).num_columns(7).spacing([10.0, 3.0]).show(ui, |ui| {
-                for h in ["NS", "名称", "状态", "就绪", "重启", "节点", "操作"] {
-                    ui.label(egui::RichText::new(h).weak());
-                }
-                ui.end_row();
-                for p in &data.pods {
-                    ui.label(p.ns.as_str());
-                    ui.label(p.name.as_str());
-                    let color = match p.status.as_str() {
-                        "Running" => egui::Color32::from_rgb(70, 180, 100),
-                        "Succeeded" | "Completed" => egui::Color32::GRAY,
-                        _ => egui::Color32::from_rgb(230, 130, 60),
-                    };
-                    ui.label(egui::RichText::new(p.status.as_str()).color(color));
-                    ui.label(p.ready.as_str());
-                    if p.restarts > 0 {
-                        ui.label(egui::RichText::new(p.restarts.to_string()).color(egui::Color32::from_rgb(230, 170, 60)));
-                    } else {
-                        ui.label("0");
+    if app.ops.k8s_shown.contains("pods") {
+        k8s_section_header(app, ui, &mid, "pods", "Pods", data.pods.len());
+        if data.pods.is_empty() {
+            if !app.ops.k8s_loading.contains(&format!("{mid}:pods")) {
+                ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
+            }
+            ui.separator();
+        } else {
+        // 节点过滤下拉（全部 = 不限）
+        let mut node_opts: Vec<String> = data.pods.iter().map(|p| p.node.clone()).collect();
+        node_opts.extend(data.nodes.iter().map(|n| n.name.clone()));
+        node_opts.retain(|n| !n.is_empty());
+        node_opts.sort();
+        node_opts.dedup();
+        ui.horizontal(|ui| {
+            ui.label("节点：");
+            egui::ComboBox::from_id_salt(("k8s_pod_node", mid.as_str()))
+                .selected_text(if app.ops.k8s_pod_node.is_empty() {
+                    "全部".to_string()
+                } else {
+                    app.ops.k8s_pod_node.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.ops.k8s_pod_node, String::new(), "全部");
+                    for n in &node_opts {
+                        ui.selectable_value(&mut app.ops.k8s_pod_node, n.clone(), n.as_str());
                     }
-                    ui.label(egui::RichText::new(p.node.as_str()).weak());
-                    ui.horizontal(|ui| {
-                        if ui.small_button("日志").clicked() {
-                            let cmd = k8s_logs_cmd(&p.ns, &p.name);
-                            run_ops_cmd(app, &mid, &format!("日志 {}", p.name), &cmd, "ops-k8s-logs", 60);
-                        }
-                        if ui
-                            .small_button("重建")
-                            .on_hover_text("删除 Pod；受 Deployment/daemonset 管控时自动重建")
-                            .clicked()
-                        {
-                            let cmd = format!("kubectl delete pod '{}' -n '{}'", p.name, p.ns);
-                            k8s_action(
-                                app,
-                                &mid,
-                                &format!("重建 Pod {}", p.name),
-                                &cmd,
-                                Some((
-                                    format!("重建 Pod {}", p.name),
-                                    format!("删除 Pod {}/{}（受控的会自动重建）。确认？", p.ns, p.name),
-                                )),
-                            );
-                        }
+                });
+        });
+        let pods: Vec<_> = data
+            .pods
+            .iter()
+            .filter(|p| app.ops.k8s_pod_node.is_empty() || p.node == app.ops.k8s_pod_node)
+            .collect();
+        if pods.is_empty() {
+            ui.label(egui::RichText::new("（该节点下没有 Pod）").weak());
+        } else {
+        // TableBuilder：表头冻结，正文滚动时 NS/名称/状态… 一直可见。
+        // 各列给足最小宽度：auto 列空间不足会被压缩，操作列两个按钮挤成换行
+        egui_extras::TableBuilder::new(ui)
+            .id_salt(("k8s_pods", mid.as_str()))
+            .vscroll(true)
+            .max_scroll_height(220.0)
+            .column(egui_extras::Column::auto().at_least(70.0)) // NS
+            .column(
+                egui_extras::Column::auto()
+                    .at_least(240.0)
+                    .resizable(true)
+                    .range(150.0..=600.0)
+                    .clip(true), // 名称
+            )
+            .column(egui_extras::Column::auto().at_least(90.0)) // 状态
+            .column(egui_extras::Column::auto().at_least(60.0)) // 就绪
+            .column(egui_extras::Column::auto().at_least(55.0)) // 重启
+            .column(egui_extras::Column::auto().at_least(170.0)) // 节点
+            .column(egui_extras::Column::auto().at_least(160.0)) // 操作
+            .header(20.0, |mut h| {
+                for t in ["NS", "名称", "状态", "就绪", "重启", "节点", "操作"] {
+                    h.col(|ui| {
+                        ui.label(egui::RichText::new(t).weak());
                     });
-                    ui.end_row();
+                }
+            })
+            .body(|mut body| {
+                for p in &pods {
+                    body.row(26.0, |mut row| {
+                        row.col(|ui| {
+                            ui.label(p.ns.as_str());
+                        });
+                        row.col(|ui| {
+                            ui.label(p.name.as_str());
+                        });
+                        row.col(|ui| {
+                            let color = match p.status.as_str() {
+                                "Running" => egui::Color32::from_rgb(70, 180, 100),
+                                "Succeeded" | "Completed" => egui::Color32::GRAY,
+                                _ => egui::Color32::from_rgb(230, 130, 60),
+                            };
+                            ui.label(egui::RichText::new(p.status.as_str()).color(color));
+                        });
+                        row.col(|ui| {
+                            ui.label(p.ready.as_str());
+                        });
+                        row.col(|ui| {
+                            if p.restarts > 0 {
+                                ui.label(egui::RichText::new(p.restarts.to_string())
+                                    .color(egui::Color32::from_rgb(230, 170, 60)));
+                            } else {
+                                ui.label("0");
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(egui::RichText::new(p.node.as_str()).weak());
+                        });
+                        row.col(|ui| {
+                            if ui.small_button("日志").clicked() {
+                                let cmd = k8s_logs_cmd(&p.ns, &p.name);
+                                run_ops_cmd(app, &mid, &format!("日志 {}", p.name), &cmd, "ops-pod-logs", 60);
+                            }
+                            if ui
+                                .small_button("重建")
+                                .on_hover_text("删除 Pod；受 Deployment/daemonset 管控时自动重建")
+                                .clicked()
+                            {
+                                let cmd = format!("kubectl delete pod '{}' -n '{}'", p.name, p.ns);
+                                k8s_action(
+                                    app,
+                                    &mid,
+                                    &format!("重建 Pod {}", p.name),
+                                    &cmd,
+                                    Some((
+                                        format!("重建 Pod {}", p.name),
+                                        format!("删除 Pod {}/{}（受控的会自动重建）。确认？", p.ns, p.name),
+                                    )),
+                                );
+                            }
+                        });
+                    });
                 }
             });
-        });
+        }
         ui.separator();
+        }
     }
 
     // Nodes
-    if !data.nodes.is_empty() {
-        ui.heading("节点");
+    if app.ops.k8s_shown.contains("nodes") {
+        k8s_section_header(app, ui, &mid, "nodes", "节点", data.nodes.len());
+        if data.nodes.is_empty() {
+            if !app.ops.k8s_loading.contains(&format!("{mid}:nodes")) {
+                ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
+            }
+            ui.separator();
+        } else {
         egui::Grid::new(("k8s_nodes", mid.as_str())).num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
             for h in ["名称", "就绪", "版本", "IP", "", ""] {
                 ui.label(egui::RichText::new(h).weak());
@@ -1457,11 +1690,18 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.separator();
+        }
     }
 
     // Services
-    if !data.svcs.is_empty() {
-        ui.heading("Services");
+    if app.ops.k8s_shown.contains("svc") {
+        k8s_section_header(app, ui, &mid, "svc", "Services", data.svcs.len());
+        if data.svcs.is_empty() {
+            if !app.ops.k8s_loading.contains(&format!("{mid}:svc")) {
+                ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
+            }
+            ui.separator();
+        } else {
         egui::ScrollArea::vertical().id_salt("k8s_svc").max_height(140.0).show(ui, |ui| {
             egui::Grid::new(("k8s_svcs", mid.as_str())).num_columns(5).spacing([10.0, 3.0]).show(ui, |ui| {
                 for h in ["NS", "名称", "类型", "ClusterIP", "端口"] {
@@ -1479,11 +1719,17 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             });
         });
         ui.separator();
+        }
     }
 
     // Events
-    if !data.events.is_empty() {
-        ui.heading(format!("近期 Events（{}）", data.events.len()));
+    if app.ops.k8s_shown.contains("events") {
+        k8s_section_header(app, ui, &mid, "events", "Events", data.events.len());
+        if data.events.is_empty() {
+            if !app.ops.k8s_loading.contains(&format!("{mid}:events")) {
+                ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
+            }
+        } else {
         egui::ScrollArea::vertical().id_salt("k8s_events").max_height(160.0).show(ui, |ui| {
             egui::Grid::new(("k8s_events", mid.as_str())).num_columns(5).spacing([10.0, 3.0]).show(ui, |ui| {
                 for h in ["时间", "对象", "原因", "次数", "消息"] {
@@ -1500,6 +1746,7 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+        }
     }
 }
 
@@ -1753,24 +2000,21 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
 
     let go = |app: &mut App, ui: &mut egui::Ui, sel: &str, label: &str, tip: &str, cmd: &str, timeout: u64| {
-        // 按钮旁的执行状态角标：⟳ 执行中 / ✓ 成功 / ✗ 失败（本会话内）
-        let st = action_state(app, sel, label);
-        let (mark, color) = match st {
-            Some(ActionStatus::Running) => ("⟳", egui::Color32::from_rgb(90, 170, 250)),
-            Some(ActionStatus::Ok) => ("✓", egui::Color32::from_rgb(100, 210, 130)),
-            Some(ActionStatus::Failed) => ("✗", egui::Color32::from_rgb(240, 110, 110)),
-            None => ("", egui::Color32::GRAY),
+        // 速查是一次性只读命令，完成后不在按钮里/旁留常驻 ✓/✗（结果看日志面板，
+        // 完整记录在任务历史）；只有执行中把按钮置灰并显示 ⟳，避免重复点击
+        let running = action_state(app, sel, label) == Some(ActionStatus::Running);
+        let btn = if running {
+            egui::Button::new(format!("{label} ⟳"))
+        } else {
+            egui::Button::new(label)
         };
         if ui
-            .button(format!("{label}{mark}"))
+            .add_enabled(!running, btn)
             .on_hover_text(tip)
             .clicked()
             && !sel.is_empty()
         {
             run_ops_cmd(app, sel, label, cmd, "ops-syspeek", timeout);
-        }
-        if st.is_some() {
-            ui.label(egui::RichText::new(mark.trim()).color(color).small());
         }
     };
     let sel = app.ops.syspeek_sel.clone();
@@ -2851,5 +3095,33 @@ mod action_tests {
         record_action_start_st(&mut st, "m2", "磁盘用量");
         assert_eq!(action_state_in(&st, "m2", "磁盘用量"), Some(ActionStatus::Running));
         assert_eq!(action_state_in(&st, "m1", "磁盘用量"), Some(ActionStatus::Ok));
+    }
+}
+
+#[cfg(test)]
+mod k8s_panel_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_cp_prefers_control_plane() {
+        use crate::model::Machine;
+        let mut cp = Machine::new("cp", "10.0.0.1");
+        cp.role = crate::model::Role::ControlPlane;
+        cp.cluster_id = Some("c1".into());
+        let mut w1 = Machine::new("zz", "10.0.0.2");
+        w1.cluster_id = Some("c1".into());
+        let mut other = Machine::new("other", "10.0.0.3");
+        other.cluster_id = Some("c2".into());
+        let ms = vec![w1.clone(), other.clone(), cp.clone()];
+        assert_eq!(k8s_cluster_cp(&ms, "c1"), Some(cp.id.clone()), "控制面优先于同集群 worker");
+        assert_eq!(k8s_cluster_cp(&ms, "c2"), Some(other.id.clone()));
+        assert_eq!(k8s_cluster_cp(&ms, "c9"), None, "空集群没有执行机");
+        // 无控制面的集群：回退第一个成员（按名字排）
+        w1.role = crate::model::Role::ControlPlane;
+        let mut w2 = Machine::new("aa", "10.0.0.4");
+        w2.cluster_id = Some("c3".into());
+        w2.role = crate::model::Role::Worker;
+        let ms = vec![w1, w2.clone()];
+        assert_eq!(k8s_cluster_cp(&ms, "c3"), Some(w2.id));
     }
 }

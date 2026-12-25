@@ -335,14 +335,14 @@ fn machine_row(
             ));
         }
         if ui
-            .small_button("从列表删除")
+            .small_button("删除")
             .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身；销毁虚拟机本体请到 KVM 管理页")
             .clicked()
         {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: format!("删除机器 {}", m.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", m.display()),
-                yes_label: "从列表删除".into(),
+                yes_label: "删除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(m.id.clone()),
             });
         }
@@ -451,14 +451,14 @@ fn render_machine_child(
             crate::ui::kvm::sync_host_from_selected(app);
         }
         if ui
-            .small_button("从列表删除")
+            .small_button("删除")
             .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身（销毁虚拟机本体请到 KVM 管理页该 VM 行）")
             .clicked()
         {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: format!("删除机器 {}", c.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", c.display()),
-                yes_label: "从列表删除".into(),
+                yes_label: "删除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(c.id.clone()),
             });
         }
