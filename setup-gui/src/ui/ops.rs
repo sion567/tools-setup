@@ -932,7 +932,8 @@ pub fn run_k8sops_env_test(app: &mut App, machine_id: &str) {
 /// K8s管理页：一键集群冒烟测试（上传 k8s-ops.sh 后执行 smoke-test 子命令，
 /// 脚本侧自动创建/清理测试资源，验证 调度 / Service / DNS）
 pub fn run_k8sops_smoke(app: &mut App, machine_id: &str) {
-    run_k8sops_action(app, machine_id, "smoke-test", "K8s 冒烟测试", "ops-smoke-test", 300);
+    // 脚本侧默认最多等 180s（就绪即返回，镜像/调度硬错误早退），留足预热与 DNS 阶段的余量
+    run_k8sops_action(app, machine_id, "smoke-test", "K8s 冒烟测试", "ops-smoke-test", 420);
 }
 
 // ---------- 渲染 ----------

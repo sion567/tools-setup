@@ -3,7 +3,7 @@
 //! 除脚本封装的动作外，本页内置「虚拟机清单」：跑宿主机上的 kvm-setup.sh inventory
 //! （脚本随作业上传），按 ---VMINV--- / ---STORAGE--- / ---BRIDGES--- 切段解析出
 //! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行、网桥列表（创建虚拟机的网络下拉据此
-//! 置灰未创建的桥）；行按钮下发启动/关机/控制台/快照/克隆/删除（删除可选先打快照，
+//! 置灰未创建的桥）；行按钮下发启动/重启/关机/控制台/快照/克隆/删除（删除可选先打快照，
 //! 仍走红色确认）。串行控制台 = virsh console 经既有 PTY 作业系统（任务历史/取消白送）。
 
 use crate::app::App;
@@ -205,6 +205,13 @@ pub fn inventory_complete(out: &str) -> Result<(), &'static str> {
         return Err("清单输出不完整（连接中断？）");
     }
     Ok(())
+}
+
+/// 清单为空是不是 virsh 自身故障导致的（vs 宿主机上确实 0 台 VM）。
+/// do_inventory 在 virsh 缺失或 `virsh list` 失败时，会在 ---VMINV--- 之前打一行 [warn]；
+/// 只有没有这类 warn 的空清单才代表「真没 VM」，可以覆盖缓存并同步 probe.vm_count
+pub fn inventory_empty_due_to_error(out: &str) -> bool {
+    out.contains("[warn] virsh not found") || out.contains("'virsh list' failed")
 }
 
 /// 每台 VM 一行 `名称|状态|IP|MAC|磁盘`，取 ---VMINV--- 与下一段标记之间的内容
@@ -598,7 +605,7 @@ pub(crate) fn is_kvm_host(m: &crate::model::Machine) -> bool {
 }
 
 /// KVM 管理页「连跑勾选步骤」白名单：只收宿主机级、非破坏性、不改网络的步骤。
-/// 单台 VM 操作（start/stop/snapshot/clone/destroy/autostart）参数里只有一个 VM 名，
+/// 单台 VM 操作（start/reboot/stop/snapshot/clone/destroy/autostart）参数里只有一个 VM 名，
 /// 改网络的 bridge/natrange/unbridge 有瞬断与回滚确认，卸载/销毁不可恢复——
 /// 这些必须单步执行，不能进自动队列。
 const KVM_BATCH_STEPS: [&str; 3] = ["kvm-img-url", "kvm-create", "kvm-list"];
@@ -653,8 +660,8 @@ const KVM_STEP_GROUPS: [(&str, &str, &[&str]); 6] = [
     ),
     (
         "单台 VM 操作",
-        "启动/关机/自启/克隆/删除（参数里的 VM 名称从上方清单行操作或在此单步执行）",
-        &["kvm-start", "kvm-stop", "kvm-autostart", "kvm-clone", "kvm-destroy"],
+        "启动/重启/关机/自启/克隆/删除（参数里的 VM 名称从上方清单行操作或在此单步执行）",
+        &["kvm-start", "kvm-reboot", "kvm-stop", "kvm-autostart", "kvm-clone", "kvm-destroy"],
     ),
     (
         "快照管理",
@@ -1258,6 +1265,14 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                                 if ui.small_button("控制台").on_hover_text("virsh console 串行控制台（Ctrl+] 退出）").clicked() {
                                                     open_console(app, &mid, &vm.name);
                                                 }
+                                if ui
+                                    .small_button("重启")
+                                    .on_hover_text("宿主机侧 virsh reboot（向运行中的 VM 发 ACPI 重启，无需 VM 的 SSH 凭据）")
+                                    .clicked()
+                                {
+                                    set_step_param(app, &mid, "kvm-reboot", "name", &vm.name);
+                                    app.launch_step(&mid, "kvm-reboot");
+                                }
                                 if ui.small_button("关机").clicked() {
                                     set_step_param(app, &mid, "kvm-stop", "name", &vm.name);
                                     app.launch_step(&mid, "kvm-stop");
@@ -2190,6 +2205,20 @@ vm4|shut off|||N/A
         assert!(inventory_complete("").is_err());
         // 输出被截断（SSH 半路断开）：有开头、没收尾
         assert!(inventory_complete("---VMINV---\nvm1|running|||\n---STORAGE---\n").is_err());
+    }
+
+    #[test]
+    fn inventory_empty_error_is_distinguished_from_zero_vms() {
+        let clean = "---VMINV---\n---STORAGE---\n---BRIDGES---\n---END---\n";
+        assert!(inventory_complete(clean).is_ok());
+        assert!(!inventory_empty_due_to_error(clean), "真 0 台 VM 可以覆盖缓存");
+        // 脚本在 virsh 缺失/失败时打的 warn 行：空清单不可信，保留上次数据
+        assert!(inventory_empty_due_to_error(
+            "[warn] virsh not found - no KVM stack on this host\n---VMINV---\n---END---\n"
+        ));
+        assert!(inventory_empty_due_to_error(
+            "[warn] 'virsh list' failed (exit 1, libvirt: inactive) - list left empty\n---VMINV---\n---END---\n"
+        ));
     }
 
     #[test]

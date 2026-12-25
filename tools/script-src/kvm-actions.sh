@@ -945,6 +945,20 @@ do_start() {
     echo "[ok] $name started (find its IP: virsh domifaddr $name)"
 }
 
+# reboot：宿主机侧通过 libvirt 向运行中的 VM 发 ACPI 重启请求（与 stop 同口径，
+# 不依赖 guest 的 SSH 凭据与网络；guest 没开 ACPI 时可能不响应，需手工强制断电重启）
+do_reboot() {
+    need_root "$@"
+    local name="${1:-}"
+    [ -n "$name" ] || die "usage: reboot <name>"
+    virsh dominfo "$name" >/dev/null 2>&1 || die "VM not found: $name"
+    local state
+    state=$(virsh domstate "$name" 2>/dev/null || true)
+    [ "$state" = "running" ] || die "VM $name is not running (state: ${state:-unknown}); start it first"
+    virsh reboot "$name"
+    echo "[ok] reboot requested for $name (ACPI; guest may take a moment to come back)"
+}
+
 # stop：默认优雅关机（发 ACPI 并等待）；-f 强制断电（等于拔电源线）。
 # 注意区分：这里的 destroy 子命令是"永久删除"，不是停机！
 do_stop() {
@@ -1163,6 +1177,7 @@ main() {
         inventory) do_inventory "$@" ;;
         console)  do_console "$@" ;;
         start)    do_start "$@" ;;
+        reboot)   do_reboot "$@" ;;
         stop)     do_stop "$@" ;;
         autostart) do_autostart "$@" ;;
         destroy)  do_destroy "$@" ;;

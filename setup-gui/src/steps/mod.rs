@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 79, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张
+        assert_eq!(reg.len(), 80, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,

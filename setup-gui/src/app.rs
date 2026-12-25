@@ -1518,14 +1518,14 @@ impl App {
             let bridges = crate::ui::kvm::parse_bridges(&out_text);
             self.kvm.bridges.insert(mid.clone(), bridges);
             let vms = crate::ui::kvm::parse_inventory(&out_text);
-            // 防抖：libvirtd 瞬时抖动可能返回空/残缺清单，此时不覆盖缓存（否则 VM 凭空消失）。
-            // 脚本在 virsh 出错时会打一行 warn（在清单段标记之前），据此把原因说准
-            if vms.is_empty() {
+            // 防抖：virsh 出错时脚本打 warn 且清单为空，此时不覆盖缓存（否则 VM 凭空消失）。
+            // 没有 warn 的空清单是「宿主机确实 0 台 VM」，可以正常覆盖并同步状态栏
+            if vms.is_empty() && crate::ui::kvm::inventory_empty_due_to_error(&out_text) {
                 let kept = self.kvm.inventory.get(&mid).map(|v| v.len()).unwrap_or(0);
                 let why = if out_text.contains("'virsh list' failed") {
                     "virsh 查询失败，libvirt 可能没在运行"
                 } else {
-                    "virsh 无输出，可能 libvirtd 忙/重启中"
+                    "virsh 不可用"
                 };
                 self.toast(format!("清单为空（{why}），保留上次数据 {kept} 台；稍后再刷新"));
                 self.push_log(&mid, &format!("[warn] 清单为空（{why}），保留上次数据（{kept} 台）\n"));
@@ -1543,6 +1543,12 @@ impl App {
             };
             self.kvm.inventory.insert(mid.clone(), vms);
             self.kvm.inventory_at.insert(mid.clone(), crate::util::now_unix_secs());
+            // 清单刷新（含删除/创建 VM 后的自动刷新）同步探测现状里的 VM 数，
+            // 否则状态栏/属性窗口/资产台账要等重跑探测才跟着变
+            if let Some(p) = self.state.machine_mut(&mid).and_then(|m| m.probe.as_mut()) {
+                p.vm_count = Some(n as u32);
+            }
+            self.mark_dirty();
             let storage = crate::ui::kvm::parse_storage(&out_text);
             if !storage.is_empty() {
                 self.kvm.storage.insert(mid.clone(), storage);

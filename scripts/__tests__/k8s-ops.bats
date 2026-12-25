@@ -247,3 +247,199 @@ EOF
     assert_eq 0 "$RC" "all Ready -> status ok"
     assert_contains "[STATUS] ok" "$OUT" "healthy cluster returns ok"
 }
+
+# ---------- 冒烟镜像来源追踪 ----------
+
+@test "t_smoke_hosts_mirrors_and_trace_hosts" {
+    local f="$TMP_DIR/hosts.toml"
+    cat > "$f" <<'EOF'
+server = "https://registry-1.docker.io"
+
+[host."http://192.168.40.9:5001"]
+  capabilities = ["pull", "resolve"]
+
+[host."http://192.168.40.9:5001"]
+  capabilities = ["pull", "resolve"]
+
+[host."https://mirror.example.com"]
+  capabilities = ["pull", "resolve"]
+EOF
+    run_fn smoke_hosts_mirrors "$f"
+    assert_eq "$(printf 'http://192.168.40.9:5001\nhttps://mirror.example.com')" "$OUT" "mirror 保序去重"
+    run_fn smoke_hosts_mirrors "$TMP_DIR/missing.toml"
+    assert_eq "" "$OUT" "hosts.toml 不存在时为空"
+
+    local trace='DEBU[0000] trying host   host="http://192.168.40.9:5001"
+DEBU[0000] failed to resolve -> trying host   host="https://registry-1.docker.io"
+DEBU[0001] trying host   host="http://192.168.40.9:5001"'
+    local hosts_tried
+    hosts_tried=$(printf '%s\n' "$trace" | smoke_trace_hosts | tr '\n' ' ')
+    assert_eq "http://192.168.40.9:5001 https://registry-1.docker.io " "$hosts_tried" "containerd 尝试的 host 按出现顺序去重"
+}
+
+@test "t_smoke_image_source_reports_mirror_reached" {
+    mkdir -p "$TMP_DIR/certs/docker.io"
+    cat > "$TMP_DIR/config.toml" <<'EOF'
+[plugins."io.containerd.cri.v1.images".registry]
+  config_path = "/certs"
+EOF
+    cat > "$TMP_DIR/certs/docker.io/hosts.toml" <<'EOF'
+server = "https://registry-1.docker.io"
+
+[host."http://192.168.40.9:5001"]
+  capabilities = ["pull", "resolve"]
+EOF
+    stub ctr <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/ctr-args.log"
+echo 'DEBU[0000] trying host   host="http://192.168.40.9:5001"' >&2
+echo 'DEBU[0000] trying host   host="https://registry-1.docker.io"' >&2
+exit 0
+EOF
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+echo 200
+EOF
+    export CONTAINERD_CONFIG="$TMP_DIR/config.toml"
+    export CONTAINERD_CERTS_DIR="$TMP_DIR/certs"
+    export ENV_PROXY_FILE="$TMP_DIR/no-env"
+    # shellcheck disable=SC2034
+    FAKE_CMDS="ctr"
+    FAKE_ONLY=1
+    run_fn smoke_image_source
+    assert_eq 0 "$RC" "rc 0"
+    assert_contains "[info] docker.io mirrors (in order): http://192.168.40.9:5001" "$OUT" "列出 mirror"
+    assert_contains "serves docker.io/library/nginx:1.31-alpine (manifest HTTP 200)" "$OUT" "manifest 探测成功"
+    assert_contains "[ok] configured mirror reached by containerd: http://192.168.40.9:5001" "$OUT" "结论指出走私服"
+    assert_contains "containerd tried hosts (in order): http://192.168.40.9:5001 https://registry-1.docker.io" "$OUT" "打印 host 顺序"
+    assert_contains "images pull --hosts-dir $TMP_DIR/certs" "$(cat "$TMP_DIR/ctr-args.log")" \
+        "ctr 2.x 的 --hosts-dir 是 images pull 的子命令旗标"
+}
+
+@test "t_smoke_image_source_warns_when_no_mirror" {
+    mkdir -p "$TMP_DIR/certs/docker.io"
+    cat > "$TMP_DIR/config.toml" <<'EOF'
+config_path = "/certs"
+EOF
+    export CONTAINERD_CONFIG="$TMP_DIR/config.toml"
+    export CONTAINERD_CERTS_DIR="$TMP_DIR/certs"
+    export ENV_PROXY_FILE="$TMP_DIR/no-env"
+    # shellcheck disable=SC2034
+    FAKE_CMDS="ctr"
+    FAKE_ONLY=1
+    run_fn smoke_image_source
+    assert_eq 0 "$RC" "没有 mirror 不导致函数失败"
+    assert_contains '[warn] no [host.' "$OUT" "提示没配 mirror"
+    assert_contains "will pull docker.io/library/nginx:1.31-alpine directly" "$OUT" "提示直连 docker.io"
+}
+
+# ---------- 冒烟等待：就绪即返回 + 不可自愈错误快失败 ----------
+
+@test "t_smoke_wait_available_returns_immediately_when_ready" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+echo "wait $*" >> "$TMP_DIR/kubectl.log"
+exit 0
+EOF
+    rm -f "$TMP_DIR/kubectl.log"
+    run_fn smoke_wait_available k8s-smoke-hello 180
+    assert_eq 0 "$RC" "ready -> rc 0"
+    assert_eq 1 "$(grep -c '^wait' "$TMP_DIR/kubectl.log")" "只等一轮即返回，不空耗上限"
+}
+
+@test "t_smoke_wait_available_fails_fast_on_image_pull_backoff" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "wait" ]; then
+    echo "wait $*" >> "$TMP_DIR/kubectl.log"
+    exit 1
+fi
+if [ "$1" = "get" ] && [ "$2" = "pods" ]; then
+    printf 'ImagePullBackOff\n'
+    exit 0
+fi
+exit 0
+EOF
+    rm -f "$TMP_DIR/kubectl.log"
+    run_fn smoke_wait_available k8s-smoke-hello 180
+    assert_eq 1 "$RC" "ImagePullBackOff -> 早退失败"
+    assert_contains "[ERROR] fail-fast: ImagePullBackOff" "$ERR" "带出快失败原因"
+    assert_eq 1 "$(grep -c '^wait' "$TMP_DIR/kubectl.log")" "不等满 180s"
+}
+
+@test "t_smoke_wait_available_fails_fast_on_scheduling_error" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "wait" ]; then exit 1; fi
+if [ "$1" = "get" ] && [ "$2" = "pods" ]; then exit 0; fi
+if [ "$1" = "describe" ]; then
+    echo '  Warning  FailedScheduling  0/1 nodes are available: 1 node(s) had taint.'
+    exit 0
+fi
+exit 0
+EOF
+    run_fn smoke_wait_available k8s-smoke-hello 180
+    assert_eq 1 "$RC" "调度失败 -> 早退"
+    assert_contains "fail-fast: scheduling failed:" "$ERR" "带出调度失败原因"
+}
+
+@test "t_smoke_wait_available_keeps_waiting_on_progressing_state" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "wait" ]; then
+    echo "wait $*" >> "$TMP_DIR/kubectl.log"
+    [ "$(grep -c '^wait' "$TMP_DIR/kubectl.log")" -ge 3 ] && exit 0
+    exit 1
+fi
+if [ "$1" = "get" ] && [ "$2" = "pods" ]; then
+    printf 'ContainerCreating\n'
+    exit 0
+fi
+exit 0
+EOF
+    rm -f "$TMP_DIR/kubectl.log"
+    run_fn smoke_wait_available k8s-smoke-hello 180
+    assert_eq 0 "$RC" "ContainerCreating 属于进展中，不误判"
+    assert_eq 3 "$(grep -c '^wait' "$TMP_DIR/kubectl.log")" "继续等到就绪"
+}
+
+@test "t_smoke_wait_available_stops_at_timeout_when_no_fatal" {
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "wait" ]; then
+    echo "wait $*" >> "$TMP_DIR/kubectl.log"
+    exit 1
+fi
+exit 0
+EOF
+    rm -f "$TMP_DIR/kubectl.log"
+    run_fn smoke_wait_available k8s-smoke-hello 4
+    assert_eq 1 "$RC" "超时 -> 失败"
+    assert_eq 2 "$(grep -c '^wait' "$TMP_DIR/kubectl.log")" "到上限即停止"
+}
+
+@test "t_smoke_dns_resolved_accepts_busybox_formats_and_ignores_server_line" {
+    local ok1='Server:    10.96.0.10
+Address:   10.96.0.10:53
+
+Name:      kubernetes.default
+Address:   10.96.0.1'
+    local ok2='Server:    10.96.0.10
+Address:   10.96.0.10:53
+
+Name:      kubernetes.default
+Address 1: 10.96.0.1 kubernetes.default.svc.cluster.local'
+    local bad='Server:    10.96.0.10
+Address:   10.96.0.10:53
+
+;; connection timed out; no servers could be reached'
+    local rc=0
+    printf '%s\n' "$ok1" | smoke_dns_resolved || rc=$?
+    assert_eq 0 "$rc" "Address: 10.x 解析成功"
+    rc=0
+    printf '%s\n' "$ok2" | smoke_dns_resolved || rc=$?
+    assert_eq 0 "$rc" "Address 1: 10.x 解析成功"
+    rc=0
+    printf '%s\n' "$bad" | smoke_dns_resolved || rc=$?
+    assert_eq 1 "$rc" "仅 Server 行不能误判成功"
+}

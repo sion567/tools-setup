@@ -229,6 +229,24 @@ fn set_const(content: &str, key: &str, value: impl AsRef<str>) -> String {
     out
 }
 
+/// 内网/集群地址代理豁免基线（与 setup-proxy.sh 的 NO_PROXY_LIST 内置值一致）。
+/// GUI 注入设置页的 no_proxy 时必须与它合并：旧 state.json 里只有 localhost，
+/// 直接覆盖会把 RFC1918 网段抹掉，containerd 就会把私服镜像请求送进外网代理
+pub const BASE_NO_PROXY: &str =
+    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local";
+
+/// 基线 + 用户自定义 no_proxy 合并去重（保序，基线在前）
+fn merged_no_proxy(user: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in format!("{BASE_NO_PROXY},{user}").split(',') {
+        let p = part.trim();
+        if !p.is_empty() && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out.join(",")
+}
+
 /// 按全局设置生成可上传的 setup-proxy.sh 副本
 pub fn render_proxy_script(proxy: &ProxyConfig) -> String {
     let c = SETUP_PROXY;
@@ -237,7 +255,7 @@ pub fn render_proxy_script(proxy: &ProxyConfig) -> String {
     let c = set_const(&c, "SOCKS_PORT", &proxy.socks_port.to_string());
     let c = set_const(&c, "PROXY_USER", &proxy.user);
     let c = set_const(&c, "PROXY_PASS_ENC", &percent_encode_userinfo(&proxy.password_plain));
-    set_const(&c, "NO_PROXY_LIST", &proxy.no_proxy)
+    set_const(&c, "NO_PROXY_LIST", merged_no_proxy(&proxy.no_proxy))
 }
 
 /// 按全局设置生成可上传的 setup-registry-client.sh 副本：
@@ -356,7 +374,8 @@ mod tests {
         assert!(out.contains("SOCKS_PORT=\"1081\""));
         assert!(out.contains("PROXY_USER=\"u1\""));
         assert!(out.contains("PROXY_PASS_ENC=\"p%21ss\""));
-        assert!(out.contains("NO_PROXY_LIST=\"localhost\""));
+        assert!(out.contains(&format!("NO_PROXY_LIST=\"{}\"", merged_no_proxy("localhost"))));
+        assert!(out.contains("192.168.0.0/16"), "内网段不能被设置页的旧 no_proxy 抹掉");
         // 原始常量行不再出现（脚本头注释里的历史 IP 不管）
         assert!(!out.contains("PROXY_HOST=\"192.168.40.198\""));
         assert!(!out.contains("PROXY_USER=\"puser\""));
@@ -364,6 +383,24 @@ mod tests {
         assert!(out.contains("do_apply"));
         // 原脚本常量未被改动
         assert!(SETUP_PROXY.contains("PROXY_HOST=\"192.168.40.198\""));
+    }
+
+    #[test]
+    fn test_inject_proxy_keeps_rfc1918_no_proxy_with_stale_settings() {
+        // 旧版 state.json 的 no_proxy 只有 localhost：apply 时仍要保留 RFC1918 与集群域名，
+        // 否则 containerd 拉内网私服镜像会走外网代理返回 502
+        let mut proxy = ProxyConfig::default();
+        proxy.no_proxy = "localhost,127.0.0.1,::1".into();
+        let out = render_proxy_script(&proxy);
+        assert!(out.contains(&format!("NO_PROXY_LIST=\"{}\"", BASE_NO_PROXY)));
+
+        proxy.no_proxy = String::new();
+        let out = render_proxy_script(&proxy);
+        assert!(out.contains(&format!("NO_PROXY_LIST=\"{}\"", BASE_NO_PROXY)));
+
+        proxy.no_proxy = "localhost,192.168.40.9,.corp.local".into();
+        let out = render_proxy_script(&proxy);
+        assert!(out.contains("192.168.0.0/16,.svc,.cluster.local,192.168.40.9,.corp.local\""));
     }
 
     #[test]

@@ -116,6 +116,7 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   inventory            machine-readable VM inventory (name|state|ip|mac|disk per line,
                        plus storage and bridge sections; read-only)
   start <name>         power on a VM
+  reboot <name>        ACPI reboot a running VM (via libvirt, no guest SSH needed)
   stop <name> [-f]     graceful shutdown (-f = force power off)
   console <name>       attach serial console (exit with Ctrl+])
   destroy <name> [-y]  PERMANENTLY delete VM + disk (not a stop!)

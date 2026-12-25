@@ -1736,6 +1736,11 @@ netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 
     start.template = "bash {script} start {name}".into();
     start.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
 
+    let mut reboot = kvm_base("kvm-reboot", "重启 VM", 61);
+    reboot.template = "bash {script} reboot {name}".into();
+    reboot.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
+    reboot.description = "宿主机侧 virsh reboot（ACPI 重启运行中 VM，无需 VM 的 SSH 凭据）".into();
+
     let mut stop = kvm_base("kvm-stop", "优雅关机 VM", 62);
     stop.template = "bash {script} stop {name} {force}".into();
     stop.params = vec![
@@ -1832,7 +1837,7 @@ netplan 与 NetworkManager 两条路径都有".into();
         (OFFICIAL, proxy may be needed) 标签与文件大小；URL 不可达（404/断网）当场报错\
         ——创建前就知道会不会 404".into();
 
-    v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, stop, destroy, autostart, unbridge, uninstall,
+    v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, reboot, stop, destroy, autostart, unbridge, uninstall,
         snapshot, snap_list, snap_restore, snap_delete, clone]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----
@@ -2784,5 +2789,15 @@ mod tests {
         }
         assert!(!is_kvm_basic_step("kvm-bridge"), "桥接仍归属 KVM 管理页");
         assert!(!is_kvm_basic_step("kvm-create"), "创建 VM 仍归属 KVM 管理页");
+    }
+
+    #[test]
+    fn kvm_reboot_step_matches_script() {
+        let reg = builtin_steps();
+        let s = reg.iter().find(|s| s.id == "kvm-reboot").expect("kvm-reboot 步骤存在");
+        assert_eq!(s.template, "bash {script} reboot {name}");
+        assert!(s.needs_root, "virsh reboot 需 root");
+        assert!(crate::scripts::KVM_SETUP.contains("do_reboot()"));
+        assert!(crate::scripts::KVM_SETUP.contains("reboot)   do_reboot"));
     }
 }

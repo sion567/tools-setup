@@ -270,7 +270,8 @@ fn item_label(ui: &mut egui::Ui, text: String, color: egui::Color32, tip: String
         .on_hover_text(tip);
 }
 
-/// 机器型页面共用的状态栏：选中机器的探测现状（网卡/源/Docker/KVM）
+/// 机器型页面共用的状态栏：选中机器的探测现状（网卡/源/容器/时间/KVM）。
+/// 容器未装、时间未同步、KVM 未装时整项隐藏；详情窗口与资产台账仍展示完整信息
 fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
     let ok = egui::Color32::from_rgb(70, 180, 100);
     let warn = egui::Color32::from_rgb(230, 170, 60);
@@ -288,7 +289,7 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                 let Some(p) = &m.probe else {
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}：未探测——执行「探测 + 连通性体检」后，此处显示 网卡 / 软件源 / Docker / KVM 现状",
+                            "{}：未探测——执行「探测 + 连通性体检」后，此处显示 网卡 / 软件源 / 容器 / 时间 / KVM 现状",
                             m.name
                         ))
                         .weak()
@@ -353,59 +354,43 @@ fn machine_probe_bar(app: &mut App, root: &mut egui::Ui) {
                     item(ui, container_summary, ok, container_tip);
                     ui.separator();
                 }
-                // 时间同步（探测段 ---TIME---；etcd/K8s 对时钟敏感）
-                let time_good = p.ntp_synced;
-                let mut time_tip = if p.ntp_detail.is_empty() {
-                    "未采集到 chrony 状态（未安装 chrony 或 chronyc 不可用）".to_string()
-                } else {
-                    p.ntp_detail.clone()
-                };
-                if time_good {
-                    time_tip.push_str("。已同步，无需处理");
-                } else {
-                    time_tip.push_str("。执行向导里的「时间同步 (chrony)」步骤修正（可指定内网 NTP）");
-                }
-                item(ui, p.time_summary(), if time_good { ok } else { warn }, time_tip);
-                ui.separator();
-                // KVM（与 KVM 页宿主机下拉同口径：qemu 已装 + libvirtd 运行中才算"可用"）
-                let kvm_good = p.kvm_installed && p.libvirtd == "active";
-                let mut kvm_text = if p.kvm_installed {
-                    "KVM 已装".to_string()
-                } else {
-                    "KVM 未安装".to_string()
-                };
-                if !p.libvirtd.is_empty() && p.libvirtd != "active" {
-                    kvm_text.push_str(&format!(" · libvirtd {}", p.libvirtd));
-                }
-                if let Some(n) = p.vm_count {
-                    kvm_text.push_str(&format!(" · {n} 台 VM"));
-                }
-                let kvm_tip = format!(
-                    "{}。点击直达「KVM 管理」页（宿主机自动选此机）",
-                    if p.kvm_installed {
-                        format!(
-                            "qemu 已安装；/dev/kvm: {}；libvirtd: {}",
-                            if p.kvm_dev { "可用" } else { "不存在（BIOS 未开虚拟化或 kvm 模块未加载）" },
-                            if p.libvirtd.is_empty() { "未知" } else { p.libvirtd.as_str() }
-                        )
+                // 时间同步（探测段 ---TIME---；etcd/K8s 对时钟敏感）：未同步/未采集不占状态栏
+                let time_summary = p.status_bar_time_summary();
+                if !time_summary.is_empty() {
+                    let mut time_tip = if p.ntp_detail.is_empty() {
+                        "未采集到 chrony 状态（未安装 chrony 或 chronyc 不可用）".to_string()
                     } else {
-                        "未检测到 qemu。需要虚拟机：在装机向导执行「KVM 硬件就绪检查 / 安装 KVM」，装完本条变绿并可进 KVM 管理".to_string()
-                    }
-                );
-                let kvm_resp = ui
-                    .label(egui::RichText::new(kvm_text).size(14.0).color(if kvm_good { ok } else { warn }))
-                    .on_hover_text(kvm_tip);
-                if kvm_resp.clicked() {
-                    app.tab = crate::app::Tab::Kvm;
-                    // 宿主机下拉只收「qemu 已装 + libvirt 可用」的机器；未装的不抢占当前选择
-                    if crate::ui::kvm::is_kvm_host(m)
-                        && !app.kvm.probe_failed.contains_key(&mid)
-                    {
-                        app.kvm.machine_sel = mid.clone();
-                    }
+                        p.ntp_detail.clone()
+                    };
+                    time_tip.push_str("。已同步，无需处理");
+                    item(ui, time_summary, ok, time_tip);
+                    ui.separator();
                 }
-                if kvm_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                // KVM（与 KVM 页宿主机下拉同口径：qemu 已装 + libvirtd 运行中才算"可用"）；
+                // 未装 qemu 时不占状态栏
+                let kvm_text = p.status_bar_kvm_summary();
+                if !kvm_text.is_empty() {
+                    let kvm_good = p.libvirtd == "active";
+                    let kvm_tip = format!(
+                        "qemu 已安装；/dev/kvm: {}；libvirtd: {}。点击直达「KVM 管理」页（宿主机自动选此机）",
+                        if p.kvm_dev { "可用" } else { "不存在（BIOS 未开虚拟化或 kvm 模块未加载）" },
+                        if p.libvirtd.is_empty() { "未知" } else { p.libvirtd.as_str() }
+                    );
+                    let kvm_resp = ui
+                        .label(egui::RichText::new(kvm_text).size(14.0).color(if kvm_good { ok } else { warn }))
+                        .on_hover_text(kvm_tip);
+                    if kvm_resp.clicked() {
+                        app.tab = crate::app::Tab::Kvm;
+                        // 宿主机下拉只收「qemu 已装 + libvirt 可用」的机器；未装的不抢占当前选择
+                        if crate::ui::kvm::is_kvm_host(m)
+                            && !app.kvm.probe_failed.contains_key(&mid)
+                        {
+                            app.kvm.machine_sel = mid.clone();
+                        }
+                    }
+                    if kvm_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                 }
                 // 右侧：探测时间
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

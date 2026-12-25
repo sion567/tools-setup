@@ -20,7 +20,8 @@ pub struct ProxyConfig {
 
 impl Default for ProxyConfig {
     fn default() -> Self {
-        // 与 setup-proxy.sh 当前内置值一致，方便直接使用
+        // 与 setup-proxy.sh 的 NO_PROXY_LIST 内置基线一致：必须豁免 RFC1918 与集群域名，
+        // 否则 containerd 会把内网私服拉镜像请求送进外网代理（502，Pod 卡 Pulling）
         Self {
             host: "192.168.40.198".into(),
             http_port: 8888,
@@ -28,7 +29,7 @@ impl Default for ProxyConfig {
             user: "puser".into(),
             password_plain: "Password123!".into(),
             password_in_keychain: false,
-            no_proxy: "localhost,127.0.0.1,::1".into(),
+            no_proxy: crate::scripts::BASE_NO_PROXY.into(),
         }
     }
 }

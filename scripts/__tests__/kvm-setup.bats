@@ -1044,3 +1044,44 @@ index_of() { # $1=文本 $2=片段
     unset FAKE_ARCH
 }
 
+# ---------- reboot：宿主机侧 virsh reboot ----------
+
+@test "t_reboot_requires_name_and_running_vm" {
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1 $2" in
+  "dominfo vm1"|"dominfo vm2") exit 0 ;;
+  "domstate vm1") echo running ;;
+  "domstate vm2") echo "shut off" ;;
+  *) exit 1 ;;
+esac
+EOF
+    run_fn do_reboot
+    assert_eq 1 "$RC" "缺 VM 名报错"
+    assert_contains "usage: reboot <name>" "$ERR" "给出用法"
+
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_reboot vm2
+    assert_eq 1 "$RC" "关机 VM 拒绝重启"
+    assert_contains "is not running" "$ERR" "说明未运行"
+    assert_eq 0 "$(grep -c '^reboot' "$TMP_DIR/virsh.log")" "未调用 virsh reboot"
+}
+
+@test "t_reboot_calls_virsh_reboot_on_running_vm" {
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1 $2" in
+  "dominfo vm1") exit 0 ;;
+  "domstate vm1") echo running ;;
+  "reboot vm1") echo "Domain vm1 is being rebooted"; exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+    run_fn do_reboot vm1
+    assert_eq 0 "$RC" "rc 0"
+    assert_eq 1 "$(grep -c '^reboot vm1$' "$TMP_DIR/virsh.log")" "调用 virsh reboot vm1"
+    assert_contains "[ok] reboot requested for vm1" "$OUT" "输出成功提示"
+}
+

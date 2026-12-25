@@ -17,6 +17,7 @@
 #   sudo bash k8s-ops.sh uncordon NODE               # 解除排水
 #   sudo bash k8s-ops.sh workload-on                 # 控制面兼跑业务（去调度污点）
 #   sudo bash k8s-ops.sh smoke-test                  # 集群冒烟测试（调度/Service/DNS，自动清理）
+#   sudo bash k8s-ops.sh image-source [REF]          # 追踪镜像实际走哪个 registry/mirror（默认 nginx:1.31-alpine）
 #   sudo bash k8s-ops.sh workload-off                # 恢复控制面隔离（重加污点）
 #   sudo bash k8s-ops.sh etcd-backup [DIR] [-k N]    # etcd 快照备份（默认保留 5 份）
 #   sudo bash k8s-ops.sh etcd-verify FILE            # 校验快照文件可读
@@ -51,9 +52,12 @@
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.2"
+VERSION="1.3"
 BACKUP_DIR_DEFAULT="/var/backups/k8s-etcd"
 KEEP_DEFAULT=5
+SMOKE_IMAGE="nginx:1.31-alpine"
+SMOKE_DNS_IMAGE="busybox:1.36"
+SMOKE_WAIT_SECS="${SMOKE_WAIT_SECS:-180}"
 
 # 调试模式: sudo DEBUG=1 bash k8s-ops.sh <action> ... 打印每一步执行轨迹
 if [ "${DEBUG:-0}" = "1" ]; then
@@ -387,6 +391,228 @@ do_workload_off() {
 # 集群冒烟测试：调度 / Service(NodePort) / DNS 一键验证
 # 全程自动创建+清理测试资源（k8s-smoke-* 前缀），约 1-3 分钟
 # ============================================================
+
+# 从 hosts.toml 提取 [host."..."] 里的 mirror URL（保序去重）
+smoke_hosts_mirrors() {
+    local f="$1"
+    [ -r "$f" ] || return 0
+    awk -F'"' '/^[[:space:]]*\[host\."[^"]+"\]/ { print $2 }' "$f" | awk '!seen[$0]++'
+}
+
+# 从 ctr --debug 输出里按出现顺序提取 containerd 实际尝试的 host（去重）
+smoke_trace_hosts() {
+    awk '
+        /trying host/ {
+            if (match($0, /host="[^"]+"/)) {
+                h = substr($0, RSTART + 6, RLENGTH - 7)
+            } else if (match($0, /https?:\/\/[^[:space:]"'"'"',]+/)) {
+                h = substr($0, RSTART, RLENGTH)
+            } else {
+                h = ""
+            }
+            if (h != "" && !seen[h]++) print h
+        }
+    '
+}
+
+# 镜像来源追踪：确认 kubelet 拉 docker.io 短名（nginx:1.31-alpine）到底走没走私服。
+# Pod 的 Pulled 事件只显示规范名，不能据此判断 mirror；containerd 在 mirror 失败时
+# 还会静默回退 registry-1.docker.io。这里用 ctr --debug 复现一次解析并打印
+# containerd 实际尝试的 host 顺序（同时预热镜像缓存，减少冷拉取导致的冒烟超时）。
+# $1=镜像引用（可空，默认 docker.io/library/$SMOKE_IMAGE）
+smoke_image_source() {
+    local ref="${1:-docker.io/library/$SMOKE_IMAGE}"
+    local cfg="${CONTAINERD_CONFIG:-/etc/containerd/config.toml}"
+    local certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
+    local host="docker.io" name="$ref" first repo tag cp_line cp_val
+
+    case "$ref" in
+        */*)
+            first="${ref%%/*}"
+            case "$first" in
+                *.*|*:*|localhost) host="$first"; name="${ref#*/}" ;;
+            esac
+            ;;
+    esac
+    repo="${name%:*}"
+    tag="${name##*:}"
+    [ "$tag" != "$name" ] || tag="latest"
+    case "$repo" in */*) ;; *) repo="library/$repo" ;; esac
+
+    echo "--- smoke image source ($ref) ---"
+    if ! command -v ctr >/dev/null 2>&1; then
+        echo "[warn] ctr not found; cannot trace image source (install containerd/cri-tools)"
+        return 0
+    fi
+    cp_line=$(grep -m1 -E '^[[:space:]]*config_path[[:space:]]*=' "$cfg" 2>/dev/null || true)
+    cp_val="${cp_line#*=}"
+    cp_val="${cp_val%%#*}"
+    cp_val=$(printf '%s' "$cp_val" | tr -d '[:space:]"\047')
+    echo "[info] containerd config_path: ${cp_val:-<unset>} (from $cfg)"
+    if [ -z "$cp_val" ]; then
+        echo "[warn] config_path empty -> $certs_dir/*/hosts.toml is NOT used (run containerd-config)"
+        return 0
+    fi
+    local hosts_file="$certs_dir/$host/hosts.toml"
+    local -a mirrors=()
+    local m
+    while IFS= read -r m; do
+        [ -n "$m" ] && mirrors+=("$m")
+    done < <(smoke_hosts_mirrors "$hosts_file")
+    if [ "${#mirrors[@]}" -eq 0 ]; then
+        echo "[warn] no [host.\"...\"] mirror in $hosts_file — kubelet will pull $ref directly from $host"
+        return 0
+    fi
+    echo "[info] $host mirrors (in order): ${mirrors[*]}"
+
+    # 逐个探测 mirror 是否能提供该镜像的 manifest（内网地址绕开代理，与 registry-client 同口径）
+    local code
+    for m in "${mirrors[@]}"; do
+        local curl_args=(--noproxy '*')
+        case "$m" in
+            *://10.*|*://172.1[6-9].*|*://172.2[0-9].*|*://172.3[01].*|*://192.168.*|*://127.*) ;;
+            *) curl_args=() ;;
+        esac
+        code=$(curl "${curl_args[@]}" --connect-timeout 3 --max-time 8 -s -o /dev/null \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            -w '%{http_code}' "$m/v2/$repo/manifests/$tag" 2>/dev/null || true)
+        if [ "$code" = "200" ]; then
+            echo "[ok] mirror $m serves $ref (manifest HTTP 200)"
+        else
+            echo "[warn] mirror $m manifest probe -> HTTP ${code:-none} (ctr debug below is authoritative)"
+        fi
+    done
+
+    # ctr 是客户端出网：代理从 /etc/environment 现读（GUI 长连接会话变量是旧快照）
+    local env_file="${ENV_PROXY_FILE:-/etc/environment}"
+    local sys_proxy="" sys_noproxy=""
+    if [ -r "$env_file" ]; then
+        sys_proxy=$(grep -m1 -E '^https_proxy=' "$env_file" || true)
+        [ -n "$sys_proxy" ] || sys_proxy=$(grep -m1 -E '^http_proxy=' "$env_file" || true)
+        sys_proxy=$(printf '%s' "${sys_proxy#*=}" | tr -d '"\047')
+        sys_noproxy=$(grep -m1 -E '^no_proxy=' "$env_file" || true)
+        sys_noproxy=$(printf '%s' "${sys_noproxy#*=}" | tr -d '"\047')
+    fi
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+    [ -n "$sys_noproxy" ] && np="$np,$sys_noproxy"
+    echo "[info] $env_file no_proxy: ${sys_noproxy:-<unset>} (proxy: $([ -n "$sys_proxy" ] && echo set || echo none))"
+    case "$sys_noproxy" in
+        *192.168.0.0/16*|*192.168.*) ;;
+        *) echo "[warn] $env_file no_proxy lacks RFC1918 CIDRs: internal private registry pulls may hit the outbound proxy (502); run proxy apply to fix" ;;
+    esac
+
+    # ctr 2.x 的 --hosts-dir 是 'images pull' 子命令旗标，不是全局旗标
+    local trace="" rc=0
+    trace=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+        no_proxy="$np" NO_PROXY="$np" \
+        ctr --debug -n k8s.io images pull --hosts-dir "$certs_dir" "$ref" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$trace" | grep -qE 'unknown flag|flag provided but not defined'; then
+        rc=0
+        trace=$(env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+            no_proxy="$np" NO_PROXY="$np" \
+            ctr --debug -n k8s.io images pull "$ref" 2>&1) || rc=$?
+    fi
+    echo "--- ctr --debug raw trace (first 40 lines) ---"
+    printf '%s\n' "$trace" | awk '{ if (n++ < 40) print "    " $0 } END { exit 0 }'
+    local hosts_tried hit=""
+    hosts_tried=$(printf '%s\n' "$trace" | smoke_trace_hosts | tr '\n' ' ')
+    if [ -n "$hosts_tried" ]; then
+        echo "[info] containerd tried hosts (in order): $hosts_tried"
+        for m in "${mirrors[@]}"; do
+            case " $hosts_tried " in *" $m "*) hit="$m"; break ;; esac
+        done
+        if [ -n "$hit" ]; then
+            echo "[ok] configured mirror reached by containerd: $hit"
+        else
+            echo "[warn] no configured mirror was tried by containerd; pull went directly to $host"
+        fi
+    elif [ "$rc" -eq 0 ]; then
+        echo "[info] ctr pull succeeded; this ctr version does not emit 'trying host' debug lines"
+    else
+        echo "[warn] ctr did not report 'trying host' (rc=$rc); check raw trace for hosts.toml errors"
+    fi
+    if [ "$rc" -eq 0 ]; then
+        echo "[ok] $ref pre-pulled into k8s.io namespace (warms smoke-test cache)"
+    else
+        echo "[warn] ctr debug pull failed (rc=$rc); see trace above"
+    fi
+}
+
+# 解析 busybox nslookup 输出：只认 Name: 之后的 Address 行，
+# 避免把 Server 的 "Address: 10.96.0.10:53" 误当解析成功
+smoke_dns_resolved() {
+    awk '
+        /^[[:space:]]*Name:/ { name = 1; next }
+        name && /^[[:space:]]*Address([[:space:]]+[0-9]+)?:[[:space:]]*10\.[0-9]+\.[0-9]+\.[0-9]+/ { ok = 1 }
+        END { exit(ok ? 0 : 1) }
+    '
+}
+
+# 静默预拉镜像到 k8s.io 命名空间（代理从 /etc/environment 现读，避免冷拉取拖慢冒烟）
+smoke_prepull() {
+    local ref="$1" env_file="${ENV_PROXY_FILE:-/etc/environment}" sp="" sn=""
+    command -v ctr >/dev/null 2>&1 || return 0
+    if [ -r "$env_file" ]; then
+        sp=$(grep -m1 -E '^https_proxy=' "$env_file" || true)
+        [ -n "$sp" ] || sp=$(grep -m1 -E '^http_proxy=' "$env_file" || true)
+        sp=$(printf '%s' "${sp#*=}" | tr -d '"\047')
+        sn=$(grep -m1 -E '^no_proxy=' "$env_file" || true)
+        sn=$(printf '%s' "${sn#*=}" | tr -d '"\047')
+    fi
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+    [ -n "$sn" ] && np="$np,$sn"
+    env http_proxy="$sp" https_proxy="$sp" no_proxy="$np" NO_PROXY="$np" \
+        ctr -n k8s.io images pull "$ref" >/dev/null 2>&1 || true
+}
+
+# 等待期间不会自愈的 Pod / 调度状态：命中即早退，避免空耗到 SMOKE_WAIT_SECS。
+# ContainerCreating / Pulling / Pending 属于「仍在进展」，不在这里判死。
+smoke_fatal_reason() {
+    local deploy="$1" reasons sched
+    reasons=$(kubectl get pods -l "app=$deploy" --no-headers \
+        -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.state.waiting.reason}{"\n"}{end}{end}' \
+        2>/dev/null || true)
+    local fatal
+    fatal=$(printf '%s\n' "$reasons" | awk '
+        /^(ImagePullBackOff|ErrImagePull|InvalidImageName|CreateContainerConfigError)$/ {
+            if (!found++) print $0
+        }
+        END { exit 0 }
+    ')
+    if [ -n "$fatal" ]; then
+        printf '%s\n' "$fatal"
+        return 0
+    fi
+    sched=$(kubectl describe deployment "$deploy" 2>/dev/null | awk '
+        /0\/[0-9]+ nodes are available|FailedScheduling/ {
+            if (!found++) print "scheduling failed: " $0
+        }
+        END { exit 0 }
+    ' || true)
+    if [ -n "$sched" ]; then
+        printf '%s\n' "$sched"
+        return 0
+    fi
+    return 1
+}
+
+# 等 deployment available：每轮 kubectl wait 2s 是 watch 语义，条件达成立刻返回，
+# 就绪快时不会浪费预设上限；只有不可自愈的错误才提前中止。
+smoke_wait_available() {
+    local deploy="$1" timeout="$2" waited=0 fatal
+    while [ "$waited" -lt "$timeout" ]; do
+        if kubectl wait --for=condition=available --timeout=2s "deployment/$deploy" >/dev/null 2>&1; then
+            return 0
+        fi
+        if fatal=$(smoke_fatal_reason "$deploy"); then
+            echo "[ERROR] fail-fast: $fatal" >&2
+            return 1
+        fi
+        waited=$((waited + 2))
+    done
+    return 1
+}
+
 smoke_cleanup() {
     # 注意：不同资源类型必须分条 delete（空格混写会把后续类型名当成前一类资源的名字）
     kubectl delete svc k8s-smoke-hello --ignore-not-found >/dev/null 2>&1 || true
@@ -413,12 +639,15 @@ do_smoke_test() {
     nodes=$(kubectl get nodes --no-headers 2>/dev/null | wc -l)
     [ "$nodes" -ge 1 ] || die "no nodes in cluster"
     echo "[1/5] nodes: $nodes"
-    kubectl create deployment k8s-smoke-hello --image=nginx:1.31-alpine --replicas=2 >/dev/null
+    # 镜像来源追踪 + 预热：日志里直接给出 containerd 实际尝试的 host 顺序，
+    # 不用猜「有没有走私服」；ctr 预热也能吃掉冷拉取时间，避免误判超时
+    smoke_image_source
+    kubectl create deployment k8s-smoke-hello --image="$SMOKE_IMAGE" --replicas=2 >/dev/null
     kubectl expose deployment k8s-smoke-hello --port=80 --type=NodePort >/dev/null
 
-    # 2. 等 Pod Ready
-    echo "[2/5] waiting deployment available (120s)..."
-    if kubectl wait --for=condition=available --timeout=120s deployment/k8s-smoke-hello >/dev/null 2>&1; then
+    # 2. 等 Pod Ready（watch 语义即就绪即返回；不可自愈的错误早退，不空耗到上限）
+    echo "[2/5] waiting deployment available (max ${SMOKE_WAIT_SECS}s)..."
+    if smoke_wait_available k8s-smoke-hello "$SMOKE_WAIT_SECS"; then
         echo "[ok] scheduling: deployment 2/2 available"
     else
         echo "--- 集群现状（排查用）---"
@@ -441,8 +670,9 @@ do_smoke_test() {
                 | awk '$3 !~ /^(Running|Completed|Succeeded)$/ {print $1}' | head -n 2)
         done
         echo "--- 常见原因: 节点 NotReady（CNI/镜像未就绪）/ ImagePullBackOff（镜像源不可达）---"
+        echo "--- 镜像来源见上方 'smoke image source'（或单独跑: bash $0 image-source）---"
         smoke_cleanup
-        die "pods not ready in 120s"
+        die "pods not ready (max ${SMOKE_WAIT_SECS}s; see fail-fast / diagnostics above)"
     fi
 
     # 3. NodePort 连通性（--noproxy：内网地址必须直连，不能进代理）
@@ -461,13 +691,29 @@ do_smoke_test() {
     fi
 
     # 4. DNS（busybox 解析集群内域名 = CoreDNS 工作正常）
-    kubectl run k8s-smoke-dns --image=busybox:1.36 --restart=Never \
+    smoke_prepull "docker.io/library/$SMOKE_DNS_IMAGE"
+    kubectl run k8s-smoke-dns --image="$SMOKE_DNS_IMAGE" --restart=Never \
         -- nslookup kubernetes.default >/dev/null 2>&1 || true
     kubectl wait --for=condition=ready pod/k8s-smoke-dns --timeout=60s >/dev/null 2>&1 || true
-    if kubectl logs k8s-smoke-dns 2>/dev/null | grep -qiE 'address 10\.|Address 1'; then
+    local dns_out
+    dns_out=$(kubectl logs k8s-smoke-dns 2>/dev/null || true)
+    if printf '%s\n' "$dns_out" | smoke_dns_resolved; then
         echo "[ok] dns: kubernetes.default resolved (CoreDNS working)"
     else
         echo "[FAIL] dns test: kubernetes.default not resolved (CoreDNS pod Running?)"
+        echo "--- CoreDNS pods / service ---"
+        kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide 2>&1 || true
+        kubectl -n kube-system get svc kube-dns -o wide 2>&1 || true
+        echo "--- CoreDNS logs (tail 30) ---"
+        kubectl -n kube-system logs -l k8s-app=kube-dns --tail=30 --prefix=true 2>&1 || true
+        echo "--- CoreDNS Corefile / RBAC ---"
+        kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' 2>&1 || true
+        echo ""
+        kubectl get clusterrole system:coredns clusterrolebinding system:coredns 2>&1 || true
+        echo "--- k8s-smoke-dns pod / logs / events ---"
+        kubectl get pod k8s-smoke-dns -o wide 2>&1 || true
+        printf '%s\n' "$dns_out" | sed '/^$/d' | tail -n 15 || true
+        kubectl describe pod k8s-smoke-dns 2>/dev/null | sed -n '/Events:/,$p' | tail -n 10 || true
         smoke_cleanup
         die "dns test failed"
     fi
@@ -932,6 +1178,8 @@ Actions:
   delete TYPE NAME [-n NS] [-y]     DANGEROUS: delete a resource (confirm word delete)
   drain NODE [--force] [-y]     cordon + drain (evict non-DaemonSet pods)
   uncordon NODE                 make node schedulable again
+  smoke-test                    scheduling / Service / DNS test (auto cleanup)
+  image-source [REF]            trace which registry/mirror serves an image (default nginx:1.31-alpine)
   etcd-backup [DIR] [-k N]      etcd snapshot (default DIR=/var/backups/k8s-etcd, keep 5)
   etcd-verify FILE              validate a snapshot file
   etcd-restore FILE [-y] [--force]  DANGEROUS: stop control plane and restore etcd
@@ -964,6 +1212,7 @@ main() {
         workload-on)     do_workload_on ;;
         workload-off)    do_workload_off ;;
         smoke-test)      do_smoke_test ;;
+        image-source)    need_root; smoke_image_source "${1:-}" ;;
         etcd-backup)     do_etcd_backup "$@" ;;
         etcd-verify)     do_etcd_verify "$@" ;;
         etcd-restore)    do_etcd_restore "$@" ;;

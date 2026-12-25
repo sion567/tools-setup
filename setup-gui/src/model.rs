@@ -174,11 +174,11 @@ impl ProbeReport {
         }
     }
 
-    /// 摘要："源: 官方(未换)" / "源: 已国内(阿里云)" / "源: <域名>"
+    /// 摘要："源: 官方" / "源: 已国内(阿里云)" / "源: <域名>"
     pub fn mirror_summary(&self) -> String {
         match self.mirror_kind.as_str() {
             "domestic" => format!("源: 已国内({})", self.mirror_provider),
-            "official" => "源: 官方(未换)".into(),
+            "official" => "源: 官方".into(),
             _ => {
                 if let Some(h) = self.mirror_hosts.first() {
                     format!("源: {h}")
@@ -200,6 +200,31 @@ impl ProbeReport {
             format!("{} · ", self.timezone)
         };
         format!("时间: {tz}{}", if self.ntp_synced { "已同步" } else { "未同步" })
+    }
+
+    /// 状态栏时间摘要：仅已同步时显示，未同步/未采集返回空串（整项隐藏）。
+    /// 详情窗口与台账仍展示完整的 time_summary()，不丢失未同步信息
+    pub fn status_bar_time_summary(&self) -> String {
+        if self.ntp_synced {
+            self.time_summary()
+        } else {
+            String::new()
+        }
+    }
+
+    /// 状态栏 KVM 摘要：未装 qemu 返回空串（整项隐藏），已装才显示 libvirtd 与 VM 数
+    pub fn status_bar_kvm_summary(&self) -> String {
+        if !self.kvm_installed {
+            return String::new();
+        }
+        let mut out = "KVM 已装".to_string();
+        if !self.libvirtd.is_empty() && self.libvirtd != "active" {
+            out.push_str(&format!(" · libvirtd {}", self.libvirtd));
+        }
+        if let Some(n) = self.vm_count {
+            out.push_str(&format!(" · {n} 台 VM"));
+        }
+        out
     }
 
     /// 摘要："容器: docker 27.5.1 + containerd 2.2.1 · 加速器: 已配" /
@@ -889,5 +914,35 @@ mod tests {
         assert!(!reloaded.machines[0].password_in_keychain);
         assert_eq!(reloaded.machines[0].login_password(), Some(""));
         assert_eq!(reloaded.vm_created_creds[0].password, "vm-pass", "other entries are unaffected");
+    }
+
+    // 状态栏摘要：官方源不再带「(未换)」；时间未同步、KVM 未装时整项隐藏
+    #[test]
+    fn probe_status_bar_summaries_hide_negative_items() {
+        let mut p = ProbeReport {
+            mirror_kind: "official".into(),
+            timezone: "Asia/Shanghai".into(),
+            ntp_synced: false,
+            ..Default::default()
+        };
+        assert_eq!(p.mirror_summary(), "源: 官方");
+        assert_eq!(p.status_bar_time_summary(), "");
+        assert_eq!(p.time_summary(), "时间: Asia/Shanghai · 未同步", "详情仍显示未同步");
+        assert_eq!(p.status_bar_kvm_summary(), "");
+
+        p.ntp_synced = true;
+        assert_eq!(p.status_bar_time_summary(), "时间: Asia/Shanghai · 已同步");
+
+        p.kvm_installed = true;
+        p.libvirtd = "active".into();
+        p.vm_count = Some(2);
+        assert_eq!(p.status_bar_kvm_summary(), "KVM 已装 · 2 台 VM");
+        p.libvirtd = "inactive".into();
+        p.vm_count = Some(0);
+        assert_eq!(p.status_bar_kvm_summary(), "KVM 已装 · libvirtd inactive · 0 台 VM");
+
+        p.mirror_kind = "domestic".into();
+        p.mirror_provider = "阿里云".into();
+        assert_eq!(p.mirror_summary(), "源: 已国内(阿里云)");
     }
 }
