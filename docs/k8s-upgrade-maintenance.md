@@ -1,6 +1,6 @@
 # Kubernetes 版本升级与基本维护命令手册
 
-**版本：v0.29**
+**版本：v0.30**
 
 > 适用场景：使用 kubeadm 部署的集群（控制平面 + Linux Worker 节点）  
 > 包管理器：`apt`（Debian/Ubuntu）与 `dnf`（RHEL/CentOS/Fedora，含 DNF4/DNF5 差异）  
@@ -9,6 +9,7 @@
 
 **版本历史**
 
+- v0.30：按真机包清单与代码核对修正 v0.29：核实 Debian trixie `etcd-client` 只含 `etcdctl`（`etcdutl` 在 `etcd-server` 包里，且该包会带出宿主机 `etcd.service`、可能与静态 Pod etcd 抢 2379/2380），方式 A 只承担 `snapshot save`、校验改用容器内 `etcdutl`，第七节恢复工具段同步并把 `etcd-server` 路线加警告降为备选；5.0 cgroup v1 按官方页改为「1.35 起弃用、kubelet 默认拒启（`failCgroupV1: false` 可绕过）」、containerd 2.x 门槛注明出处层级；步骤 5 注释补「仅 etcdutl 3.6+ 支持」，删「不成对被拒」（官方未写此约束），方式 B 的 `crictl exec` 提示改为「限制来自 distroless 无 shell」；第九节按代码核对修正：删 AGENTS.md 引用（无此条）、epoch 缺口改写为「awk 正则匹配不上带 epoch 串、提前 no package found」，缺口表补 HA 两项（`etcd_pod()` 未限定本节点、恢复清单无分段），P0 增补 bats 用例要求（etcd 链路零用例）、repo-switch 限定本机、`containerd_version_ok` 标注生成物流程，9.3 推进方式改为「首控制面手工按 5.1、其余控制面 `upgrade-node --drain`」；5.3 措辞「dnf versionlock 方式」→「dnf 方式」。
 - v0.29：5.0 前置检查写实 K8s 1.35+ 必须 cgroup v2（1.38 `FailCgroupV1` 默认 true）与 1.36+ containerd ≥2.0，并与《脚本升级日程与版本兼容台账》§6 P1 对齐；第三节方式 A 的 `snapshot status` 改为 `etcdutl`（etcd 3.6+ 已从 `etcdctl` 移除），方式 B 统一为 `etcdutl` 优先、容器 ID 取法改用 `sed -n '1p'` 且 `--state running` 小写；第七节步骤 5 的 `--bump-revision --mark-compacted` 由「出问题再追加」改为恢复时默认带，并写明两者必须成对；第八节 `kubectl convert` 措辞统一为「已从 kubectl 移除」；4.2 补 drain 后 `upgrade node` 失败时的 uncordon 提示；新增第九节「本仓库落地对应与实施顺序」（脚本/GUI 映射表、P0/P1 落地顺序、纯手工实施禁区）。
 - v0.28：DNS 中断说明删去“拉镜像”（kubelet/containerd 拉镜像走宿主机 DNS，不受 CoreDNS 影响，受影响的是集群内 Service 域名的服务发现）；5.0.1 写明切源要在每个节点上执行（首控制面、其余控制面、Worker 都要切），避免只在首节点切源后其余节点装包时才发现找不到版本；步骤 8 路径 2 补“降级前先把源切回旧 minor（或临时保留两个源）”，做过 5.0.1 后源只指向新系列、旧版本装不到。
 - v0.27：DNS 中断提示收窄适用范围（只有单节点集群才“无处重建”；有 Worker 时 CoreDNS 迁移到 Worker 重建，中断很短）；CoreDNS 位置表述改条件式（“若本节点上有 CoreDNS Pod”而非断言“CoreDNS 就在控制面节点”），4.1 drain 提示与 5.1 步骤 5 同步；第一节 versionlock 初始化代码块加引导语（只用 repo exclude 的机器跳过）；exclude 绕过参数说明改中性表述（本仓库机器本来就是 exclude 锁，不是小众偏好）；步骤 8 的 dnf 锁定命令限定适用机器（只用 exclude 的机器无需操作）；步骤 7 末尾补 CM/scheduler 重启确认提示（官方 etcd 页建议恢复后重启，通常因 leader lock 丢失已自行重启，看 AGE 判断、必要时 delete pod 重建）。
@@ -160,12 +161,12 @@ sudo dnf versionlock add kubeadm
 
 kubeadm 集群中的 etcd 通常以静态 Pod 运行，宿主机上**默认没有 `etcdctl`**。根据你的环境选择一种方式：
 
-### 方式 A：在控制平面节点安装 `etcd-client`（推荐）
+### 方式 A：宿主机 `etcdctl snapshot save`（推荐；校验用容器内 `etcdutl`）
 
 ```bash
-# 如未安装：
+# 如未安装（注意：Debian 的 etcd-client 与 RHEL 的 etcd 包都只含 etcdctl，不含 etcdutl）：
 #   Debian/Ubuntu: sudo apt-get install -y etcd-client
-#   RHEL/CentOS/Fedora: sudo dnf install -y etcd
+#   RHEL/CentOS/Fedora: sudo dnf install -y etcd   # 基础仓库不一定有，可能需要 EPEL
 
 sudo mkdir -p /var/backups/etcd
 SNAPSHOT=/var/backups/etcd/etcd-$(date +%F-%H%M).db
@@ -176,16 +177,19 @@ sudo ETCDCTL_API=3 etcdctl snapshot save "$SNAPSHOT" \
   --cert=/etc/kubernetes/pki/etcd/server.crt \
   --key=/etc/kubernetes/pki/etcd/server.key
 
-sudo etcdutl snapshot status "$SNAPSHOT" --write-out=table
+# 校验不要用宿主机 etcdctl：etcd 3.6+ 已把 snapshot status 从 etcdctl 移除，
+# 而 etcd-client/etcd 包不带 etcdutl。用容器内 etcdutl（etcd 镜像自带，3.6 默认）。
+# 取 Pod/容器 ID 的完整流程见方式 B：
+sudo crictl exec <etcd容器ID> etcdutl snapshot status "$SNAPSHOT" --write-out=table
 ```
 
-> `etcdctl` / `etcdutl` 命令前加 `sudo`：`server.key` 是 root 0600，`/var/backups/etcd` 是 root 目录，普通用户直接跑会 permission denied。安装的 `etcd-client`（Debian/Ubuntu）或 `etcd`（RHEL/CentOS）套件版本应尽量与集群内 etcd 版本匹配，且需包含 `etcdutl`：etcd 3.6+ 已把 `snapshot status` 从 `etcdctl` 移到 `etcdutl`，kubeadm 1.34+ 默认 etcd 镜像即为 3.6.x（1.38 默认 3.6.11），继续用 `etcdctl snapshot status` 会报 `unknown command`。如果宿主机不便安装软件，使用方式 B。
+> **包来源的坑（已核对 Debian trixie 包清单）**：`etcd-client` 只装 `/usr/bin/etcdctl`；`etcdutl` 在 `etcd-server` 包里——而 `etcd-server` 会同时装上宿主机 `etcd.service`（可能开机自启、与静态 Pod etcd 抢 2379/2380），**控制面节点不要装它**。`snapshot save` 在 etcd 3.6 仍由 `etcdctl` 承担，所以方式 A 的 save 可用；校验（status）和恢复（restore）一律用容器内 `etcdutl`，或从 etcd 官方 release 下载匹配版本二进制。恢复场景容器已停、`crictl exec` 不可用时，可 `sudo ctr -n k8s.io images mount <etcd镜像> <目录>` 从镜像层里取 `etcdutl`（`scripts/k8s-ops.sh` 的 etcd-restore 即此做法）。`server.key` 是 root 0600，命令加 `sudo`。安装的 etcdctl 版本应尽量与集群内 etcd 版本匹配。如果宿主机不便安装软件，直接用方式 B。
 
 ### 方式 B：通过 `crictl exec` 进入 etcd 静态 Pod（仅当镜像内含 `etcdctl` 时可用）
 
 **注意**：近期 kubeadm 拉取的 etcd 镜像可能是 distroless 构建，**不一定包含 `etcdctl`**，也可能没有 `/bin/sh` 或 `which`。因此**不要用 `which etcdctl` 做预检**（`which` 自身可能不存在），而是直接用二进制本身探活。校验也在**容器内**完成，整个流程不依赖宿主机安装 etcd 套件。
 
-> **`crictl exec` 只接受单条命令**：不要写成 `crictl exec ... "sh -c '... && ...'"` 之类的组合。distroless 镜像没有 shell，`&&` / `||` 串多条会失败。本节的 `|| echo ...` 是**宿主机 shell** 解析的，不是容器内解析，因此安全。
+> **distroless 镜像没有 shell**：不要写成 `crictl exec ... "sh -c '... && ...'"` 之类的组合——`crictl exec` 本身能执行 `sh -c`，限制来自镜像：distroless 里没有 shell，`&&` / `||` 串多条会失败。本节的 `|| echo ...` 是**宿主机 shell** 解析的，不是容器内解析，因此安全。
 
 ```bash
 # 用 crictl pods 拿 Pod ID 更稳（crictl ps --name 的正则支持因版本而异，不保证 ^...$ 锚定）
@@ -511,10 +515,10 @@ kubectl get nodes
 
 实际升级中最常见的翻车点往往不是命令敲错，而是前置条件未核对。次版本升级前建议逐项确认：
 
-- **容器运行时版本**：containerd / CRI-O 版本是否满足目标 Kubernetes 版本的兼容要求。**K8s 1.36+ 要求 containerd 2.x**，而本仓库装机脚本的 `containerd_version_ok` 门槛仍是 ≥1.7（见《脚本升级日程与版本兼容台账》§6 P1 未落地项）；老发行版自带或 docker-ce 源装出的 1.7.x 不能直接用于 1.37/1.38。
-  - 判断：`containerd --version`；查 Kubernetes 官方 "Container runtimes" 兼容表比对 `containerd` / `crio` 版本，目标 ≥1.36 时必须 ≥2.0，`crictl info` 实测 CRI 可用。
+- **容器运行时版本**：containerd / CRI-O 版本是否满足目标 Kubernetes 版本的兼容要求。**上游对 containerd 1.x 的支持只到 K8s 1.35**（官方 "Container runtimes" 页未列最低版本号；1.36 起各发行版兼容矩阵均列 containerd 2.x），而本仓库装机脚本的 `containerd_version_ok` 门槛仍是 ≥1.7（见《脚本升级日程与版本兼容台账》§6 P1 未落地项）；老发行版自带或 docker-ce 源装出的 1.7.x 不能直接用于 1.37/1.38。
+  - 判断：`containerd --version`；查 Kubernetes 官方 "Container runtimes" 兼容表与目标版本 release notes 比对 `containerd` / `crio` 版本，目标 ≥1.36 时应使用 2.x，`crictl info` 实测 CRI 可用。
   - 不满足：先升级容器运行时到兼容版本，再升级 K8s。
-- **cgroup 模式**：节点必须已切换到 cgroup v2。**K8s 1.35 起已移除 cgroup v1 支持，1.38 的 kubelet `FailCgroupV1` 默认 `true`**（不是“部分新版本弃用/限制”）；目标 1.37/1.38 时这一项是硬门槛。
+- **cgroup 模式**：节点必须已切换到 cgroup v2。**K8s 1.35 起官方弃用 cgroup v1，kubelet 默认不再在 cgroup v1 节点启动**（管理员可显式设 `failCgroupV1: false` 绕过，不建议）；目标 1.37/1.38 时按 cgroup v2 处理是硬门槛。
   - 判断：`stat -fc %T /sys/fs/cgroup`，输出必须是 `cgroup2fs`。
   - 不满足：按发行版指引切换到 cgroup v2（改内核启动参数、重启节点），再升级 K8s。
 - **CNI / 存储 / Ingress 等插件**：确认其兼容矩阵覆盖目标 Kubernetes 版本。
@@ -727,7 +731,7 @@ kubectl uncordon <本节点名>
 Worker 节点的次版本升级流程与补丁升级一致，按 4.2 的步骤执行，只需将目标版本从 `1.37.2` 替换为你的实际目标版本（示例 `1.38.2`）：
 
 1. `kubectl drain <node> --ignore-daemonsets --timeout=5m`
-2. 在 Worker 上升级 `kubeadm`、`kubelet`、`kubectl` 到 `1.38.2`（apt 或 dnf versionlock 方式，同 4.2 步骤 2，替换版本号）
+2. 在 Worker 上升级 `kubeadm`、`kubelet`、`kubectl` 到 `1.38.2`（apt 或 dnf 方式，同 4.2 步骤 2，替换版本号）
 3. `sudo kubeadm upgrade node`
 4. 重启 kubelet
 5. `kubectl uncordon <node>`
@@ -889,11 +893,11 @@ sudo kubeadm upgrade apply v1.38.2 --force
 
 **前提**：已按第三节备份了 etcd 快照；每个控制平面节点都能访问到同一份快照文件（或已复制到各节点）。
 
-**恢复工具**：使用 `etcdutl`（ETCD 3.6+ 的 `snapshot restore` 和 `snapshot status` 都在 `etcdutl` 中；`etcdctl` 的 `snapshot restore` 已弃用）。宿主机上 `etcdutl` 的包来源：
+**恢复工具**：使用 `etcdutl`（ETCD 3.6+ 的 `snapshot restore` 和 `snapshot status` 都在 `etcdutl` 中；`etcdctl` 的两者已在 3.6 移除）。宿主机上取得 `etcdutl` 的方式（按优先级）：
 
-- **Debian/Ubuntu**：`etcd-server` 包包含 `/usr/bin/etcdutl`。
-- **RHEL/CentOS**：`etcd` 包包含 `etcdutl`。
-- 如宿主机不便安装，可从 etcd 官方 release 下载**与集群 etcd 版本匹配**的二进制，放到 `/usr/local/bin`。
+- **从 etcd 镜像层取（推荐）**：`sudo ctr -n k8s.io images mount <etcd镜像> <挂载目录>`，在镜像层里找到 `etcdutl` 拷到 `/usr/local/bin` 后 `umount`（`scripts/k8s-ops.sh` 的 etcd-restore 对 `etcdctl` 即此做法）。
+- **官方 release 二进制**：从 etcd GitHub release 下载**与集群 etcd 版本匹配**的 `etcdutl`，放到 `/usr/local/bin`。
+- **发行版包（谨慎）**：Debian/Ubuntu 的 `etcd-server` 包含 `/usr/bin/etcdutl`，但会同时装上宿主机 `etcd.service`（可能开机自启、与静态 Pod etcd 抢 2379/2380 端口）；RHEL 系的 `etcd` 包通常需 EPEL。装这类包前先确认服务不会自动拉起（`systemctl is-enabled etcd`，必要时 `systemctl disable --now etcd`）。
 
 > 恢复关键步骤上**统一使用 `etcdutl`**，不要在 `etcdctl` / `etcdutl` 之间来回切换，以免在紧急恢复时踩 `unknown command`。
 
@@ -963,7 +967,7 @@ sudo etcdutl snapshot restore /var/backups/etcd/<snapshot>.db \
 > - `--data-dir` **必须显式指定**为步骤 1 记录的实际路径，且该目录在恢复前已被移走、是空的。不指定或指错路径会导致 etcd 启动后读不到恢复数据。**自定义数据目录的集群不要照抄 `/var/lib/etcd`。**
 > - **每个控制平面节点都要执行**，所有节点用**同一份快照**，`--initial-cluster` 和 `--initial-cluster-token` 所有节点相同，`--name` 和 `--initial-advertise-peer-urls` 用**本节点**的值。
 > - **不要无条件 `chown -R etcd:etcd`**。kubeadm 静态 Pod 默认以 root 运行，宿主机上通常不存在 `etcd` 用户，`chown etcd:etcd` 会报“无效的用户”。如果原数据目录属主非 root 且你确认需要（例如自定义了 `runAsUser`），再按原属主调整；默认 root 运行的 etcd 不需要这一步。
-> - **默认带 `--bump-revision 1000000000 --mark-compacted`**（etcd 官方对 Kubernetes 场景的强烈建议，不是「遇到启动问题再补」）：恢复后 revision 回退会让 informer/watch 缓存陈旧、控制器行为异常；`--mark-compacted` 把 bump 后的 revision 标记为已压缩，强制重建 watch。两者**必须成对**：`--bump-revision > 0` 时不带 `--mark-compacted` 会被 `etcdutl` 拒绝，只带 `--mark-compacted` 同样非法。HA 各节点使用同一份快照与同一组参数。
+> - **默认带 `--bump-revision 1000000000 --mark-compacted`**（etcd 官方恢复页对 Kubernetes 场景的强烈建议，示例命令两者一起给）：恢复后 revision 回退会让 informer/watch 缓存陈旧、控制器行为异常；`--mark-compacted` 把 bump 后的 revision 标记为已压缩，强制重建 watch。**仅 `etcdutl` 3.6+ 支持这两个参数**（v3.6.0 引入）；若从 3.5- 的 etcd 镜像退回 `etcdctl snapshot restore`，不要带。HA 各节点使用同一份快照与同一组参数。
 
 #### 步骤 6：放回 `etcd.yaml`，启动 kubelet，等 etcd 健康（在每个控制平面节点上执行）
 
@@ -1078,11 +1082,11 @@ sudo tar czf /var/backups/k8s-pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 - 管道命令（`apt-cache madison | grep`、`dnf list | grep`）在脚本块中加 `set -o pipefail`，避免上游失败被 grep 退出码掩盖。
 - 升级前备份 etcd：补丁升级建议执行，次版本升级必须执行；外部 etcd 按实际证书路径调整。
 - 宿主机默认没有 `etcdctl`；优先在控制平面节点安装 `etcd-client` 后执行快照。`etcdctl` 命令加 `sudo`。
-- 方式 A 与方式 B 的快照校验统一优先 `etcdutl snapshot status`（etcd 3.6+ 已从 `etcdctl` 移出，kubeadm 1.34+ 默认 etcd 3.6.x）；方式 B 仅在老镜像不含 `etcdutl` 时退回 `etcdctl snapshot status`。
+- 方式 A 与方式 B 的快照校验一律用容器内 `etcdutl snapshot status`（宿主机 `etcd-client`/`etcd` 包不带 `etcdutl`，etcdctl 的 snapshot status 在 3.6 已移除；方式 B 仅在老镜像不含 `etcdutl` 时退回 `etcdctl snapshot status`）。
 - 方式 B（`crictl exec`）仅当 etcd 镜像内含 `etcdctl`/`etcdutl` 时可用；预检直接用 `etcdctl version`（不依赖 `which`，适配 distroless）；校验在容器内完成（在 `mv` 之前）；取容器 ID 用 `crictl ps --pod <id> --state running -q | sed -n '1p'`（避免 `head -n1` 在 `pipefail` 下触发 141）；快照不要留在 `/var/lib/etcd`。
 - 方式 B 跨分区 `mv` 大快照会瞬时占用双倍磁盘，先 `df -h` 确认余量；容器有备份目录 hostPath 时可直接写入。
 - SELinux enforcing 环境下，方式 B 的 `mv` 后用 `restorecon -v` / `chcon` 修正备份文件上下文，避免后续读取被拒绝。
-- **`crictl exec` 只接受单条命令**，不要在容器内用 `sh -c` / `&&` 串多条；宿主机 shell 层面的 `|| echo` 不受此限制。
+- **distroless 镜像没有 shell**，不要在容器内用 `sh -c` / `&&` 串多条（限制来自镜像而非 `crictl exec` 本身）；宿主机 shell 层面的 `|| echo` 不受此限制。
 - 方式 B 取容器 ID 用 `crictl pods --name etcd --namespace kube-system` + `crictl ps --pod <id>`，避免 `--name` 正则支持差异导致误选。
 - `kubeadm upgrade apply` 只在第一个控制平面节点执行，其余控制平面用 `kubeadm upgrade node`；其余节点也不需要再跑 `upgrade plan`。
 - `kubeadm upgrade node` 在控制平面上更新本节点静态 Pod 清单（apiserver、controller-manager、scheduler、etcd），在 Worker 上只更新 kubelet 配置；同一命令两种行为。
@@ -1126,25 +1130,28 @@ sudo tar czf /var/backups/k8s-pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 | 手册章节 | 现有脚本 / GUI 入口 | 现状与缺口 |
 |---|---|---|
 | 一、版本锁定 | `setup-deb.sh` `apt-mark hold`；`setup-rhel.sh` repo `exclude`；`k8s-ops.sh` `install_k8s_pkgs` | 装机脚本的锁定口径与手册一致；但 `k8s-ops.sh` 每次把 `kubelet kubeadm kubectl` 三个一起 `unhold`，违背「解锁面=安装面」，且已带 `--allow-change-held-packages`，unhold 本就不必要 |
-| 二、查可用版本 | `k8s-ops.sh` `resolve_series_version` | apt 分支未剥 `1:` epoch：若 `apt-cache madison` 带 epoch，`up` 会变成 `1:1.38.2`，传给 `kubeadm upgrade apply "v$UP"` 直接报非法版本 |
-| 三、etcd 备份 | `k8s-ops.sh` `etcd-backup` / `etcd-verify`；GUI `kops-etcd-backup` | 借运行中的 etcd 静态 Pod 执行 `snapshot save`（hostPath 直落宿主机），但 `etcdctl_in_pod` 写死 `etcdctl snapshot status`，etcd 3.6+ 失败；跨分区 `mv` 双倍空间与 SELinux 上下文未处理 |
+| 二、查可用版本 | `k8s-ops.sh` `resolve_series_version` | apt 分支的 awk 用 `^<series>\.` 匹配 madison 版本串：若仓库带 `1:` epoch，`1:1.38.2-1.1` 匹配不上，脚本会提前以 `no package found for series` 退出（走不到 `upgrade apply`）。修法是在匹配**之前**剥 epoch（或放宽正则）；pkgs.k8s.io 是否带 epoch 尚未核实，按带 epoch 防御 |
+| 三、etcd 备份 | `k8s-ops.sh` `etcd-backup` / `etcd-verify`；GUI `kops-etcd-backup` | 借运行中的 etcd 静态 Pod 执行 `snapshot save`（hostPath 直落宿主机），但 `etcdctl_in_pod` 写死 `etcdctl snapshot status`（3.6+ 已移除，要改容器内 `etcdutl`）；`etcd_pod()` 未限定本节点——HA 下可能拿到其他成员的 Pod，快照落远端、本机 `mv` 失败；跨分区 `mv` 双倍空间与 SELinux 上下文未处理 |
 | 四、补丁升级 | `k8s-ops.sh` `upgrade-plan` / `upgrade-control` / `upgrade-node` / `drain` / `uncordon`；GUI `kops-upgrade-*` | `upgrade-control` 不 drain 控制面、不升 CNI、不自动备份 etcd，且不校验「只在首个控制面执行」；`upgrade-node` 不区分控制面/Worker 顺序 |
 | 五、次版本升级（含 5.0 前置、5.0.1 切源、5.1 CNI、5.4 存储 API） | `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <series>`（GUI「更新 K8s 组件」） | **`upgrade-control` / `upgrade-node` 不切 pkgs.k8s.io 源**，跨 minor 必须先在所有节点手工切源（5.0.1）；无 5.0 前置检查自动化；CNI/flannel 升级未沿用本仓库镜像改写；5.4 存储 API 切换无对应动作 |
 | 六、基本维护 | `k8s-ops.sh` `status` / `pods` / `describe` / `logs` / `delete` / `certs-check` / `certs-renew` | 基本齐备；`do_drain` 固定带 `--delete-emptydir-data`，比手册（报错后再追加）激进，GUI 提示需讲清 emptyDir 数据丢失风险 |
-| 七、etcd 恢复 | `k8s-ops.sh` `etcd-restore`；GUI `kops-etcd-restore` | **冲突最多**：① `systemctl stop kubelet` 在移清单之前，与步骤 2/3 及 `AGENTS.md` 规则相反；② 从镜像挂载取 `etcdctl` 跑 `snapshot restore`，3.6+ 已不支持；③ HA 无路线 A 编排，仅 `--force` 单机恢复后打 WARN；④ 无 `--bump-revision --mark-compacted`；⑤ 无 PKI 备份、无 CM/scheduler 清单回退评估；⑥ 用 `pgrep -x` 而非 `crictl ps` 判断容器退出 |
+| 七、etcd 恢复 | `k8s-ops.sh` `etcd-restore`；GUI `kops-etcd-restore` | **冲突最多**：① `systemctl stop kubelet` 在移清单之前（静态 Pod 容器归 containerd 管，停 kubelet 不会杀容器），与手册步骤 2/3 相反；② 从镜像挂载取 `etcdctl` 跑 `snapshot restore`，3.6+ 该命令已移除（要用 `etcdutl`）；③ 无 `--bump-revision --mark-compacted`；④ HA 无路线 A 编排，仅 `--force` 单机恢复后打 WARN，且恢复后清单一次性全部放回、没有「先 etcd、健康后再放 apiserver」的分段；⑤ 无 PKI 备份、无 CM/scheduler 清单回退评估；⑥ 用 `pgrep -x` 而非 `crictl ps` 判断容器退出 |
 | 八、关键注意事项 | `docs/README.md` 收录本文；GUI 步骤描述与悬停提示 | 升级步骤在 GUI 被刻意设为单步执行（保留人工检查点，合理），但缺「切源」「升级前预检」「首/次控制面区分」入口；`k8s-update` 与 `kops-upgrade-*` 并列，跨 minor 误点会违反版本偏差 |
 
 ### 9.2 建议的落地顺序
 
+> **实施状态（2026-12-26）**：P0 的 etcd 链路 1–3、跨 minor 前置 1、3 与 P1 的 3 已落地（`k8s-ops.sh` v1.3：`snapshot_cmd_in_pod` 探测、恢复改「先移清单→等容器退出→再停 kubelet」+ `etcdutl` restore 默认带 `--bump-revision/--mark-compacted`、`etcd_pod()` 限定本节点、apt epoch 兼容、`install_k8s_pkgs` 解锁面=安装面、`upgrade-control` 首节点校验+自动备份+drain；顺带修复 `resolve_series_version` 无尾换行与管道 read 子 shell 两个原有 bug；`containerd_version_ok` 按 kubeadm 系列分档）。**未落地**：`upgrade-precheck` / `repo-switch` 动作、CNI 升级沿用本仓库改写、`upgrade-node` 的控制面/Worker 顺序区分、HA 路线 A 的 GUI 逐台编排、GUI 步骤表与文案的完整同步（`kops-upgrade-control` 描述已更新）。下表与条目按当时的缺口陈述，供追剩余项时对照。
+
 **P0 · 修 `scripts/k8s-ops.sh` 的 etcd 链路**（对应第三节、第七节）
-1. `etcdctl_in_pod` 增加 `etcdutl` 探测/切换，`do_etcd_backup` / `do_etcd_verify` 统一用 `etcdutl snapshot status`。
-2. `do_etcd_restore` 改为「先移清单 → 等 `crictl ps` 中 etcd/apiserver 容器消失 → 再停 kubelet」；恢复统一用 `etcdutl snapshot restore`，默认带 `--bump-revision 1000000000 --mark-compacted`。
-3. HA 按路线 A 编排：所有节点用同一份快照、相同 `--initial-cluster` 与 token，各自本节点 `--name` / peer URL；全部节点完成步骤 2–3 后才开始 restore，全部放回 `etcd.yaml` 后才做 `endpoint health`。
+1. `etcdctl_in_pod` 拆出快照类子命令探测：优先容器内 `etcdutl`（3.6+），退回 `etcdctl`（3.5-）；`do_etcd_backup` / `do_etcd_verify` 的校验改走探测结果。
+2. `do_etcd_restore` 改为「先移清单 → 等容器退出 → 再停 kubelet」；恢复改用 `etcdutl snapshot restore`（从镜像层取 `etcdutl`；若镜像只有 3.5- 的 `etcdctl` 则退回、且不带 `--bump-revision/--mark-compacted`），默认带 `--bump-revision 1000000000 --mark-compacted`。
+3. `etcd_pod()` 限定本节点（HA 下快照必须落本机 hostPath）；HA 按路线 A 给出逐节点编排提示（脚本只在本节点执行，多节点靠 GUI 逐台下发）；恢复后清单分段放回（先 `etcd.yaml`、健康后再放其余）。
+4. 配套测试：`k8s-ops.bats` 目前**没有任何 etcd 备份/恢复用例**——改停服顺序、换 `etcdutl`、加 flag 都必须补用例，尤其钉住「先移清单、等容器退出、再停 kubelet」的顺序与 `etcdutl` 探测分支。
 
 **P0 · 补跨 minor 前置**（对应 5.0、5.0.1）
-1. `resolve_series_version` 剥掉 apt epoch `1:`。
-2. 新增 `upgrade-precheck`（cgroup v2、containerd ≥2.0、CRI 实测、CNI 兼容、弃用 API）与 `repo-switch`；或让 `upgrade-*` 在 `-k` 换系列时先切换所有节点的 pkgs.k8s.io 源并刷新索引。
-3. 同步落地台账 §6 P1：`containerd_version_ok` 按 K8s 系列分档（≥1.36 要求 ≥2.0）。
+1. `resolve_series_version` 在 awk 匹配**之前**剥掉 apt 版本串的 `1:` epoch（带 epoch 时当前写法连匹配都过不了，直接 `no package found`）。
+2. 新增 `upgrade-precheck`（cgroup v2、containerd ≥2.0、CRI 实测、CNI 兼容、弃用 API）与 `repo-switch`（**只能切本机源**——脚本只在自己所在的节点上运行；其余节点靠 GUI 逐台下发或按 5.0.1 手工）；或让 `upgrade-*` 在 `-k` 换系列时先切本机源并刷新索引，跨节点切源在 GUI/手册层完成。
+3. 同步落地台账 §6 P1：`containerd_version_ok` 按 K8s 系列分档（≥1.36 要求 ≥2.0）。**注意它是生成物**：定义在 `tools/script-src/common.sh`，改完要走 `bash tools/gen-setup.sh` → `bash scripts/__tests__/run.sh gen-parity` → 对应套件 → 重建 GUI。
 
 **P1 · 对齐升级动作**（对应 4.1、5.1–5.3）
 1. `upgrade-control` 加「仅首控制面」校验、drain/uncordon 与升级前 etcd 备份；`upgrade-node` 按控制面/Worker 区分顺序。
@@ -1160,8 +1167,8 @@ sudo tar czf /var/backups/k8s-pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 
 不修改代码、直接照手册操作时，先做三件手册外的本机核对：
 
-1. 所有节点 `stat -fc %T /sys/fs/cgroup` 必须是 `cgroup2fs`（1.35+ 硬门槛，1.38 `FailCgroupV1` 默认 true）。
+1. 所有节点 `stat -fc %T /sys/fs/cgroup` 必须是 `cgroup2fs`（1.35 起官方弃用 cgroup v1、kubelet 默认拒启）。
 2. 目标 ≥1.36 时 `containerd --version` 必须 ≥2.0，并用 `crictl info` 实测 CRI 可用（本仓库装机脚本门槛仍是 ≥1.7）。
 3. 先在**所有节点**按 5.0.1 切 `pkgs.k8s.io` 到目标系列，并备份 etcd（第三节）与 `/etc/kubernetes/pki`（第七节补充）。
 
-**禁区**：跨 minor 升级全程**不要点 GUI「更新 K8s 组件」或跑 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>`**——它会把 kubelet/kubeadm/kubectl 直接推到新系列，早于 `kubeadm upgrade apply`，违反第一节版本偏差。控制面按 `upgrade-control`（首节点）→ `upgrade-node`（其余控制面）→ 逐台 drain / `upgrade-node` / uncordon（Worker）推进；CNI 沿用本仓库改写后的 flannel 清单，不要直接 apply 上游原版。
+**禁区**：跨 minor 升级全程**不要点 GUI「更新 K8s 组件」或跑 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>`**——它会把 kubelet/kubeadm/kubectl 直接推到新系列，早于 `kubeadm upgrade apply`，违反第一节版本偏差。用现有脚本推进时**注意缺口**（见 9.1）：`upgrade-control` 不 drain、不升 CNI、不自动备份 etcd，**首控制面按 5.1 手工执行**（apply 与升 kubelet 之间要插 drain，脚本现有流程插不进去）；**其余控制面与 Worker 用 `upgrade-node --drain`**（drain → 升包 → `upgrade node` → 重启 → uncordon，与 4.2/5.2 的 Worker 顺序一致）；CNI 沿用本仓库改写后的 flannel 清单，不要直接 apply 上游原版。

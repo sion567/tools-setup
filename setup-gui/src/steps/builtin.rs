@@ -1535,14 +1535,16 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_upgrade_plan.template = "bash {script} upgrade-plan".into();
     kops_upgrade_plan.description = "kubeadm upgrade plan（只读）；自动刷新包索引保证版本列表是新的".into();
 
-    let mut kops_upgrade_control = kops("kops-upgrade-control", "升级控制面", 246);
+    let mut kops_upgrade_control = kops("kops-upgrade-control", "升级控制面 (仅首节点)", 246);
     kops_upgrade_control.template = "bash {script} upgrade-control -k {series} -y".into();
     kops_upgrade_control.params = vec![param_kops_series(
         "官方升级路径: 先控制面后 worker，逐系列小步走；kubeadm 装包/钉版/锁版本脚本自动处理",
     )];
     kops_upgrade_control.danger = Danger::Warn;
-    kops_upgrade_control.description = "官方流程三段式: 装新 kubeadm -> kubeadm upgrade apply -> 装新 \
-        kubelet/kubectl 并重启 kubelet；已在该系列最新补丁时自动 [STATUS] skipped".into();
+    kops_upgrade_control.description = "官方流程: 升级前自动备份 etcd -> 装新 kubeadm -> \
+        kubeadm upgrade apply -> drain 本节点 -> 装新 kubelet/kubectl 并重启 -> uncordon；\
+        仅允许在第一个控制面节点执行（其余控制面用 upgrade-node --drain），\
+        已在该系列最新补丁时自动 [STATUS] skipped".into();
 
     let mut kops_drain = kops("kops-drain", "排水节点 (cordon+drain)", 247);
     kops_drain.template = "bash {script} drain {node} {force} -y".into();

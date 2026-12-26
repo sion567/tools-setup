@@ -443,3 +443,376 @@ Address:   10.96.0.10:53
     printf '%s\n' "$bad" | smoke_dns_resolved || rc=$?
     assert_eq 1 "$rc" "仅 Server 行不能误判成功"
 }
+
+
+# ============================================================
+# etcd 链路（备份/校验/恢复）与升级链路
+# 桩环境约定：hostname=node1；kubectl 按 $* 分派 get pods / etcdutl version /
+# exec 等；etcd 静态 Pod 落在 node1。全部走桩，不碰真实集群与 /etc/kubernetes。
+# ============================================================
+
+stub_etcd_env() {
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo 0
+STUBEOF
+    # 脚本取节点名用 uname -n（不是 hostname），桩必须对准
+    stub uname <<'STUBEOF'
+#!/usr/bin/env bash
+echo node1
+STUBEOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+}
+
+@test "t_etcd_pod_targets_local_node" {
+    # HA 集群两个成员，本机 node2 命名的 etcd Pod 不能误取 node1 的——
+    # 快照走 hostPath，拿到远端 Pod 会把快照写到别的节点
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo 0
+STUBEOF
+    stub uname <<'STUBEOF'
+#!/usr/bin/env bash
+echo node2
+STUBEOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'etcd-node1   node1\netcd-node2   node2\n'
+exit 0
+STUBEOF
+    run_fn etcd_pod
+    assert_eq "etcd-node2" "$OUT" "HA 下只取本节点的 etcd Pod"
+}
+
+@test "t_snapshot_bin_in_pod_prefers_etcdutl" {
+    stub_etcd_env
+    # 容器内有 etcdutl（3.6+ 默认）→ 优先
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 0 ;;
+    *"get pods"*) printf 'etcd-node1   node1\n'; exit 0 ;;
+esac
+exit 1
+STUBEOF
+    run_fn snapshot_bin_in_pod
+    assert_eq "etcdutl" "$OUT" "容器内有 etcdutl → 优先 etcdutl"
+    # 老镜像（3.5-）没有 etcdutl → 退回 etcdctl
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 127 ;;
+    *"get pods"*) printf 'etcd-node1   node1\n'; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    run_fn snapshot_bin_in_pod
+    assert_eq "etcdctl" "$OUT" "无 etcdutl → 退回 etcdctl"
+}
+
+@test "t_etcd_backup_verifies_with_detected_binary" {
+    stub_etcd_env
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 0 ;;
+    *"get pods"*) printf 'etcd-node1   node1\n'; exit 0 ;;
+    *"exec"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+esac
+exit 1
+STUBEOF
+    # mkdir/mv/rm 都走桩：备份目录 /var/backups/k8s-etcd 不能落到真实系统
+    for c in mkdir mv rm du ls; do
+        stub "$c" <<STUBEOF
+#!/usr/bin/env bash
+echo "$c \$*" >> "\$RECLOG"
+exit 0
+STUBEOF
+    done
+    RECLOG="$TMP_DIR/backup.log"
+    export RECLOG
+    rm -f "$RECLOG"
+    run_fn do_etcd_backup
+    assert_eq 0 "$RC" "etcd-backup rc 0"
+    assert_contains "etcdutl snapshot status" "$(cat "$RECLOG")" \
+        "校验走探测出的 etcdutl（3.6+ 的 etcdctl 已无 snapshot status）"
+}
+
+@test "t_etcd_restore_moves_manifests_before_stopping_kubelet" {
+    # 关键顺序：先移清单（kubelet 保持运行）→ 等容器退出 → 再停 kubelet。
+    # 走到 ctr mount 失败即止（镜像桩返回失败），此时停服动作已发生。
+    stub_etcd_env
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 0 ;;
+    *"get pods"*) printf 'etcd-node1   node1\n'; exit 0 ;;
+    *"exec"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+esac
+exit 1
+STUBEOF
+    stub pgrep <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1   # 模拟容器已退出
+STUBEOF
+    stub systemctl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub ctr <<'STUBEOF'
+#!/usr/bin/env bash
+exit 1   # mount 失败，让 restore 在停服之后、动数据之前提前结束
+STUBEOF
+    RECLOG="$TMP_DIR/restore.log"
+    export RECLOG
+    rm -f "$RECLOG"
+    touch "$TMP_DIR/snapshot.db"
+    # 控制面环境文件用真实 mkdir/touch 建好（mkdir 桩装上后就建不了了）；
+    # etcd.yaml 要带 image 行——restore 的镜像提取走真实 grep
+    mkdir -p "$TMP_DIR/manifests"
+    printf '  image: registry.k8s.io/etcd:3.6.11\n' > "$TMP_DIR/manifests/etcd.yaml"
+    touch "$TMP_DIR/admin.conf"
+    for c in mkdir cp mv rmdir rm chmod find; do
+        stub "$c" <<STUBEOF
+#!/usr/bin/env bash
+echo "$c \$*" >> "\$RECLOG"
+# 目标落在 TMP_DIR 内的 mv/mkdir 真执行（restore 的 grep 要能读到移过去的清单文件），
+# /var/lib、/etc 下的只记录不动真实系统
+real=0
+for a in "\$@"; do case "\$a" in "\$TMP_DIR"*) real=1 ;; esac; done
+if [ "\$real" = 1 ]; then
+    case "\$(basename \$0)" in
+        mkdir) /bin/mkdir "\$@" ;;
+        mv)    /bin/mv "\$@" ;;
+    esac
+fi
+exit 0
+STUBEOF
+    done
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" ASSUME=1 \
+        run_fn do_etcd_restore "$TMP_DIR/snapshot.db" -y
+    assert_eq 1 "$RC" "ctr mount 失败 → die"
+    assert_contains "ctr images mount failed" "$ERR" "失败原因可读"
+    local log; log=$(cat "$RECLOG")
+    assert_contains "mv $TMP_DIR/manifests/etcd.yaml" "$log" "先移走静态 Pod 清单"
+    assert_contains "systemctl stop kubelet" "$log" "停 kubelet"
+    # 顺序断言：mv manifests 的行号 < systemctl stop kubelet 的行号
+    local mv_line stop_line
+    mv_line=$(grep -n "mv $TMP_DIR/manifests/etcd.yaml" "$RECLOG" | cut -d: -f1)
+    stop_line=$(grep -n "systemctl stop kubelet" "$RECLOG" | cut -d: -f1)
+    [ -n "$mv_line" ] && [ -n "$stop_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 关键动作未发生（mv=$mv_line stop=$stop_line）" >&2
+        return 1
+    }
+    [ "$mv_line" -lt "$stop_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] mv manifests(行 $mv_line) 必须在 stop kubelet(行 $stop_line) 之前" >&2
+        return 1
+    }
+}
+
+@test "t_etcd_restore_ha_requires_force_with_route_hint" {
+    stub_etcd_env
+    # HA 集群：两个 etcd 成员
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"get pods"*) printf 'etcd-node1   node1\netcd-node2   node2\n'; exit 0 ;;
+esac
+exit 1
+STUBEOF
+    mkdir -p "$TMP_DIR/manifests"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf" "$TMP_DIR/snapshot.db"
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        run_fn do_etcd_restore "$TMP_DIR/snapshot.db"
+    assert_eq 1 "$RC" "HA 无 --force 拒绝"
+    assert_contains "Route A" "$ERR" "拒绝信息给出路线 A 编排指引"
+}
+
+@test "t_resolve_series_version_keeps_epoch_in_full_strips_from_up" {
+    PKG=apt
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+    stub apt-cache <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'kubeadm |  1:1.38.2-1.1 | https://pkgs.k8s.io/\n'
+printf 'kubeadm |  1:1.38.1-1.1 | https://pkgs.k8s.io/\n'
+STUBEOF
+    run_fn resolve_series_version 1.38
+    assert_eq 0 "$RC" "带 epoch 的 madison 也能解析（旧写法正则匹配不上直接 no package found）"
+    assert_eq "1.38.2 1:1.38.2-1.1" "$OUT" \
+        "up 剥 epoch（kubeadm apply 只认纯 semver），full 保留完整串（apt 钉版必须含 epoch）"
+    PKG=dnf
+}
+
+@test "t_install_k8s_pkgs_unholds_only_requested_apt" {
+    PKG=apt
+    stub apt-mark <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    RECLOG="$TMP_DIR/apt.log"
+    export RECLOG
+    rm -f "$RECLOG"
+    run_fn install_k8s_pkgs 1.37.2-1.1 kubeadm
+    assert_eq 0 "$RC" "apt 安装 rc 0"
+    assert_eq "$(printf 'apt-mark unhold kubeadm\napt-mark hold kubeadm')" \
+        "$(grep '^apt-mark' "$RECLOG")" "解锁面=安装面：只 unhold/hold 本次要装的包"
+    assert_contains "--allow-change-held-packages" "$(cat "$RECLOG")" "held 绕过旗标保留"
+    assert_contains "kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" "钉版串完整"
+    PKG=dnf
+}
+
+@test "t_upgrade_control_dies_when_not_first_control_plane" {
+    PKG=apt
+    # 头部全局 FAKE_CMDS="dnf"，detect_pkg 会把 PKG 劫持回 dnf；apt 场景要覆盖
+    FAKE_CMDS="apt-get"
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo 0
+STUBEOF
+    stub uname <<'STUBEOF'
+#!/usr/bin/env bash
+echo node2
+STUBEOF
+    stub kubeadm <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"version -o short"*) printf 'v1.37.0\n'; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+    stub apt-cache <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'kubeadm |  1.37.2-1.1 | https://pkgs.k8s.io/\n'
+STUBEOF
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+# first_control_plane 查询：cp1 创建最早 → 本机 node2 不是首控制面
+printf 'cp1    2026-01-01T00:00:00Z\n'
+printf 'node2  2026-01-02T00:00:00Z\n'
+exit 0
+STUBEOF
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+    mkdir -p "$TMP_DIR/manifests"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf"
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        run_fn do_upgrade_control -k 1.37
+    assert_eq 1 "$RC" "非首控制面拒绝 upgrade apply"
+    assert_contains "NOT the first control plane" "$ERR" "报错指明首控制面与替代命令"
+    PKG=dnf
+}
+
+@test "t_upgrade_control_full_flow_backup_apply_drain_uncordon" {
+    PKG=apt
+    FAKE_CMDS="apt-get"   # 防 detect_pkg 被 FAKE_CMDS="dnf" 劫持
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo 0
+STUBEOF
+    stub uname <<'STUBEOF'
+#!/usr/bin/env bash
+echo cp1
+STUBEOF
+    stub kubeadm <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubeadm $*" >> "$RECLOG"
+case "$*" in
+    *"version -o short"*) printf 'v1.37.0\n' ;;
+esac
+exit 0
+STUBEOF
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub apt-cache <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'kubeadm |  1.37.2-1.1 | https://pkgs.k8s.io/\n'
+STUBEOF
+    stub apt-mark <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 0 ;;
+    *"get pods"*) printf 'etcd-cp1   cp1\n'; exit 0 ;;
+    *"exec"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+    *"get nodes"*) echo "kubectl $*" >> "$RECLOG"; printf 'cp1    2026-01-01T00:00:00Z\n'; exit 0 ;;
+    *"get node "*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+    *"drain"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+    *"uncordon"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    stub systemctl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    RECLOG="$TMP_DIR/upgrade.log"
+    export RECLOG
+    rm -f "$RECLOG"
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+    # 先用真实 mkdir/touch 建好控制面环境文件（mkdir 桩装上后就建不了了）
+    mkdir -p "$TMP_DIR/manifests"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf"
+    for c in mkdir mv rm du ls sleep; do
+        stub "$c" <<STUBEOF
+#!/usr/bin/env bash
+echo "$c \$*" >> "\$RECLOG"
+exit 0
+STUBEOF
+    done
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        ASSUME=1 run_fn do_upgrade_control -k 1.37
+    assert_eq 0 "$RC" "首控制面升级 rc 0"
+    local log; log=$(cat "$RECLOG")
+    # 关键动作全部发生
+    assert_contains "kubeadm upgrade apply v1.37.2" "$log" "apply 目标版本正确"
+    assert_contains "kubectl drain cp1" "$log" "apply 后 drain 本节点"
+    assert_contains "kubectl uncordon cp1" "$log" "重启后 uncordon"
+    assert_contains "apt-get install -y --allow-change-held-packages kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版"
+    assert_contains "apt-get install -y --allow-change-held-packages kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
+    assert_contains "snapshot save" "$log" "升级前自动备份 etcd"
+    # 顺序：备份 -> plan -> 装 kubeadm -> apply -> drain -> 装 kubelet -> restart -> uncordon
+    local apply_line drain_line install_kubelet_line restart_line
+    apply_line=$(grep -n "kubeadm upgrade apply" "$RECLOG" | cut -d: -f1)
+    drain_line=$(grep -n "kubectl drain cp1" "$RECLOG" | cut -d: -f1)
+    install_kubelet_line=$(grep -n "kubelet=1.37.2-1.1" "$RECLOG" | cut -d: -f1)
+    restart_line=$(grep -n "systemctl restart kubelet" "$RECLOG" | cut -d: -f1)
+    [ -n "$apply_line" ] && [ -n "$drain_line" ] && [ -n "$install_kubelet_line" ] && [ -n "$restart_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 关键动作缺失（apply=$apply_line drain=$drain_line kubelet=$install_kubelet_line restart=$restart_line）" >&2
+        return 1
+    }
+    [ "$drain_line" -gt "$apply_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] drain 必须在 apply 之后" >&2
+        return 1
+    }
+    [ "$install_kubelet_line" -gt "$drain_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 升 kubelet 必须在 drain 之后" >&2
+        return 1
+    }
+    [ "$restart_line" -gt "$install_kubelet_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] restart kubelet 必须在装包之后" >&2
+        return 1
+    }
+    PKG=dnf
+}

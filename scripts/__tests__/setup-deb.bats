@@ -134,6 +134,31 @@ EOF
     rm -f "$STUB_DIR/containerd"
 }
 
+
+@test "t_containerd_version_ok_gated_by_kubeadm_series" {
+    # 台账 §6 P1 分档：kubeadm minor >= 1.36 时 containerd 1.x 不放行（需 2.x）；
+    # kubeadm <= 1.35 或无 kubeadm 时 1.7.x 放行但置 EOL [warn]
+    reset_containerd_env
+    stub_containerd_version 1.7.29
+    stub kubeadm <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in *"version -o short"*) printf 'v%s\n' "$FAKE_KUBEADM_VER";; esac
+exit 0
+STUBEOF
+    # 直接调用（不走 run_fn 的子 shell）：CONTAINERD_REQ_DESC/EOL_WARN 由被测函数
+    # 设置，必须留在当前 shell 才能断言
+    local gate_rc=0
+    FAKE_CMDS="kubeadm" FAKE_KUBEADM_VER=1.38.2 containerd_version_ok || gate_rc=$?
+    assert_eq 1 "$gate_rc" "kubeadm 1.38 拒绝 containerd 1.7"
+    case "${CONTAINERD_REQ_DESC:-}" in *"2.0"*) ;; *) echo "  FAIL [kubeadm series gate] 门槛描述应指向 2.x" >&2; return 1;; esac
+    local ok_rc=0
+    FAKE_CMDS="kubeadm" FAKE_KUBEADM_VER=1.35.0 containerd_version_ok || ok_rc=$?
+    assert_eq 0 "$ok_rc" "kubeadm 1.35 放行 1.7.x（原 1.7 门槛）"
+    case "${CONTAINERD_EOL_WARN:-}" in *EOL*) ;; *) echo "  FAIL [kubeadm series gate] 放行 1.x 应置 EOL 警告" >&2; return 1;; esac
+    rm -f "$STUB_DIR/kubeadm"
+    FAKE_CMDS=""
+}
+
 @test "t_ensure_containerd_upgrades_old_version" {
     reset_containerd_env
     stub_containerd_version 1.5.11
@@ -145,7 +170,7 @@ exit 0
 EOF
     DIST=ubuntu CODENAME=noble MIRROR=mirrors.aliyun.com run_fn ensure_containerd
     assert_eq 0 "$RC" "old containerd upgraded rc 0"
-    assert_contains "too old for CRI v1" "$OUT" "explains upgrade reason"
+    assert_contains "too old (need" "$OUT" "explains upgrade reason"
     assert_contains "installed containerd.io from docker-ce repo" "$OUT" "reports containerd.io upgrade"
     assert_contains "remove -y containerd runc" "$(cat "$TMP_DIR/apt.log")" "removes conflicting old packages"
     assert_contains "install -y containerd.io" "$(cat "$TMP_DIR/apt.log")" "installs containerd.io"

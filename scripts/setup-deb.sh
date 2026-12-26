@@ -133,15 +133,34 @@ containerd_version() {
 }
 
 # kubeadm 需要 CRI v1 runtime API（老发行版仓库里 containerd 1.4/1.5 只有 v1alpha2，
-# 会报 unknown service runtime.v1.RuntimeService）；这里要求 >= 1.7 更稳。
+# 会报 unknown service runtime.v1.RuntimeService）；基础门槛 >= 1.7。
+# 分档（台账 §6 P1）：上游对 containerd 1.x 的支持只到 K8s 1.35——节点已装
+# kubeadm minor >= 1.36 时要求 >= 2.0（返回 1，调用方走 containerd.io=2.x 升级路径）。
+# $CONTAINERD_REQ_DESC：当前生效的门槛描述（提示文案引用）；
+# $CONTAINERD_EOL_WARN：放行已 EOL 的 1.x 线时置非空，调用方可打 [warn]。
 containerd_version_ok() {
-    local v major minor
+    local v major minor k8s_ver k8s_minor
+    CONTAINERD_REQ_DESC=">= 1.7"
+    CONTAINERD_EOL_WARN=""
     v=$(containerd_version)
     [ -n "$v" ] || return 1
     major=${v%%.*}
     minor=${v#*.}; minor=${minor%%.*}
     [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
-    (( major > 1 || (major == 1 && minor >= 7) ))
+    (( major > 1 || (major == 1 && minor >= 7) )) || return 1
+    if [ "$major" -eq 1 ]; then
+        # kubeadm 在场时按其 minor 分档：1.36+ 只配 containerd 2.x
+        if command -v kubeadm >/dev/null 2>&1 \
+            && k8s_ver=$(kubeadm version -o short 2>/dev/null | sed 's/^v//') \
+            && k8s_minor=$(printf '%s' "$k8s_ver" | awk -F. '{print $2}') \
+            && [[ "$k8s_minor" =~ ^[0-9]+$ ]] \
+            && [ "$k8s_minor" -ge 36 ]; then
+            CONTAINERD_REQ_DESC=">= 2.0 (kubeadm $k8s_ver requires containerd 2.x)"
+            return 1
+        fi
+        CONTAINERD_EOL_WARN="containerd 1.x is EOL upstream (k8s >= 1.36 needs containerd 2.x); plan an upgrade"
+    fi
+    return 0
 }
 
 # containerd 统一使用 certs.d/<registry>/hosts.toml 机制（config_path 机制）：
@@ -695,10 +714,11 @@ do_precheck() {
         echo "[fail] containerd not found (run the containerd-install step first)"
         fails=$((fails + 1))
     elif ! containerd_version_ok; then
-        echo "[fail] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7; run containerd-install step)"
+        echo "[fail] containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC; run containerd-install step)"
         fails=$((fails + 1))
     else
-        echo "[ok] containerd $(containerd_version) (>= 1.7)"
+        echo "[ok] containerd $(containerd_version) ($CONTAINERD_REQ_DESC)"
+        [ -n "${CONTAINERD_EOL_WARN:-}" ] && echo "[warn] $CONTAINERD_EOL_WARN"
         if cri_out=$(verify_containerd_cri 2>&1); then
             echo "[ok] containerd CRI runtime active"
         else
@@ -1528,9 +1548,10 @@ do_k8s_update() {
 ensure_containerd() {
     if command -v containerd >/dev/null 2>&1; then
         if containerd_version_ok; then
+            [ -n "${CONTAINERD_EOL_WARN:-}" ] && echo "[warn] $CONTAINERD_EOL_WARN"
             return 0
         fi
-        echo "containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+        echo "containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     else
         echo "containerd not found; installing it ..."
         use_apt_proxy
@@ -1541,7 +1562,7 @@ ensure_containerd() {
             return 0
         fi
         if command -v containerd >/dev/null 2>&1; then
-            echo "distro containerd $(containerd_version) is too old for CRI v1 (need >= 1.7)"
+            echo "distro containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC)"
         fi
         echo "distro containerd unavailable; trying containerd.io from docker-ce repo ..."
     fi
@@ -1564,18 +1585,18 @@ ensure_containerd() {
     command -v containerd >/dev/null 2>&1 \
         || die "containerd still not found after installing containerd.io"
     containerd_version_ok \
-        || die "containerd $(containerd_version) is still too old for CRI v1 (need >= 1.7)"
+        || die "containerd $(containerd_version) is still too old (need $CONTAINERD_REQ_DESC)"
     echo "[ok] installed containerd.io from docker-ce repo ($(containerd_version))"
 }
 
-# ---------- containerd-install: 只负责安装/升级 containerd >= 1.7 ----------
+# ---------- containerd-install: 只负责安装/升级 containerd（门槛见 containerd_version_ok） ----------
 do_containerd_install() {
     need_root
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
-        echo "[ERROR] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+        echo "[ERROR] containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     fi
     ensure_containerd
-    echo "[ok] containerd $(containerd_version) ready (>= 1.7)"
+    echo "[ok] containerd $(containerd_version) ready ($CONTAINERD_REQ_DESC)"
 }
 
 # ---------- containerd-config: containerd 配置（certs.d 机制；不负责安装、代理 drop-in、镜像源） ----------

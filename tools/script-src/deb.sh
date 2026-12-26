@@ -557,9 +557,10 @@ do_k8s_update() {
 ensure_containerd() {
     if command -v containerd >/dev/null 2>&1; then
         if containerd_version_ok; then
+            [ -n "${CONTAINERD_EOL_WARN:-}" ] && echo "[warn] $CONTAINERD_EOL_WARN"
             return 0
         fi
-        echo "containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+        echo "containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     else
         echo "containerd not found; installing it ..."
         use_apt_proxy
@@ -570,7 +571,7 @@ ensure_containerd() {
             return 0
         fi
         if command -v containerd >/dev/null 2>&1; then
-            echo "distro containerd $(containerd_version) is too old for CRI v1 (need >= 1.7)"
+            echo "distro containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC)"
         fi
         echo "distro containerd unavailable; trying containerd.io from docker-ce repo ..."
     fi
@@ -593,18 +594,18 @@ ensure_containerd() {
     command -v containerd >/dev/null 2>&1 \
         || die "containerd still not found after installing containerd.io"
     containerd_version_ok \
-        || die "containerd $(containerd_version) is still too old for CRI v1 (need >= 1.7)"
+        || die "containerd $(containerd_version) is still too old (need $CONTAINERD_REQ_DESC)"
     echo "[ok] installed containerd.io from docker-ce repo ($(containerd_version))"
 }
 
-# ---------- containerd-install: 只负责安装/升级 containerd >= 1.7 ----------
+# ---------- containerd-install: 只负责安装/升级 containerd（门槛见 containerd_version_ok） ----------
 do_containerd_install() {
     need_root
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
-        echo "[ERROR] containerd $(containerd_version) is too old for CRI v1 (need >= 1.7); upgrading to containerd.io ..."
+        echo "[ERROR] containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     fi
     ensure_containerd
-    echo "[ok] containerd $(containerd_version) ready (>= 1.7)"
+    echo "[ok] containerd $(containerd_version) ready ($CONTAINERD_REQ_DESC)"
 }
 
 # ---------- containerd-config: containerd 配置（certs.d 机制；不负责安装、代理 drop-in、镜像源） ----------
