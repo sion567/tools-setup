@@ -326,6 +326,7 @@ EOF
     export ENV_PROXY_FILE="$TMP_DIR/no-env"
     # shellcheck disable=SC2034
     FAKE_CMDS="ctr"
+    # shellcheck disable=SC2034
     FAKE_ONLY=1
     run_fn smoke_image_source
     assert_eq 0 "$RC" "没有 mirror 不导致函数失败"
@@ -718,6 +719,7 @@ STUBEOF
 
 @test "t_upgrade_control_full_flow_backup_apply_drain_uncordon" {
     PKG=apt
+    # shellcheck disable=SC2034
     FAKE_CMDS="apt-get"   # 防 detect_pkg 被 FAKE_CMDS="dnf" 劫持
     stub id <<'STUBEOF'
 #!/usr/bin/env bash
@@ -814,5 +816,6 @@ STUBEOF
         echo "  FAIL [$BATS_TEST_DESCRIPTION] restart kubelet 必须在装包之后" >&2
         return 1
     }
+    # shellcheck disable=SC2034
     PKG=dnf
 }

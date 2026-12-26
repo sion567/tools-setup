@@ -296,17 +296,18 @@ _bridge_nmcli_apply() { # $1=iface $2=br $3=原连接名 $4=addr|dhcp $5=gw $6=d
     local iface=$1 br=$2 old=$3 addr=$4 gw=$5 dns=$6
     # 新建网桥连接并把原网卡 IP/网关/DNS 平移上去，原网卡降级为网桥端口
     if [ "$addr" = "dhcp" ]; then
-        nmcli con add type bridge con-name "$br" ifname "$br" \
+        run_chg "nmcli add bridge $br" nmcli con add type bridge con-name "$br" ifname "$br" \
             ipv4.method auto ipv4.dns "$dns" connection.autoconnect yes
     else
-        nmcli con add type bridge con-name "$br" ifname "$br" \
+        run_chg "nmcli add bridge $br" nmcli con add type bridge con-name "$br" ifname "$br" \
             ipv4.method manual ipv4.addresses "$addr" ipv4.gateway "$gw" \
             ipv4.dns "$dns" connection.autoconnect yes
     fi
-    nmcli con add type bridge-slave con-name "$br-port-$iface" ifname "$iface" master "$br"
-    nmcli con down "$old" || true
-    nmcli con mod "$old" connection.autoconnect no
-    nmcli con up "$br"
+    run_chg "nmcli add bridge-slave $br-port-$iface" nmcli con add type bridge-slave \
+        con-name "$br-port-$iface" ifname "$iface" master "$br"
+    run_chg "nmcli down $old" nmcli con down "$old" || true
+    run_chg "nmcli autoconnect no $old" nmcli con mod "$old" connection.autoconnect no
+    run_chg "nmcli up $br" nmcli con up "$br"
 }
 
 _bridge_netplan() {
@@ -384,7 +385,10 @@ _bridge_netplan_apply() { # $1=iface $2=br $3=addr $4=gw $5=dns
     local iface=$1 br=$2 addr=$3 gw=$4 dns_list=$5 f
     # 旧 netplan 文件全部移入备份，网桥配置文件成为唯一来源
     for f in /etc/netplan/*.yaml; do
-        if [ -e "$f" ]; then mv "$f" "$BACKUP_DIR/"; fi
+        if [ -e "$f" ]; then
+            mv "$f" "$BACKUP_DIR/"
+            chg_note move "$f" "backup: $BACKUP_DIR/"
+        fi
     done
     cat > /etc/netplan/99-kvm-bridge.yaml <<EOF
 network:
@@ -408,11 +412,12 @@ network:
         addresses: [ $dns_list ]
 EOF
     chmod 600 /etc/netplan/99-kvm-bridge.yaml
+    chg_note write /etc/netplan/99-kvm-bridge.yaml "backup: $BACKUP_DIR"
     echo "Backed up old netplan files -> $BACKUP_DIR"
 
-    netplan generate   # 只做语法校验
+    run_chg "netplan generate" netplan generate   # 只做语法校验
     # 不再用 netplan try（见文件前部 NET_GUARD 一段的说明）: 回滚统一由兜底负责
-    netplan apply
+    run_chg "netplan apply" netplan apply
 }
 
 # ---------- unbridge：撤销桥接 ----------
@@ -514,10 +519,10 @@ do_unbridge() {
 # nmcli 撤销桥接的变更本体（参数显式传入，见 _bridge_nmcli_apply 的说明）
 _unbridge_nmcli_apply() { # $1=br $2=port_con $3=old_con $4=iface
     local br=$1 port_con=$2 old_con=$3 iface=$4
-    nmcli con del "$br"
-    nmcli con del "$port_con"
-    nmcli con mod "$old_con" connection.autoconnect yes
-    nmcli con up "$old_con" ifname "$iface" || true
+    run_chg "nmcli del bridge $br" nmcli con del "$br"
+    run_chg "nmcli del port $port_con" nmcli con del "$port_con"
+    run_chg "nmcli autoconnect yes $old_con" nmcli con mod "$old_con" connection.autoconnect yes
+    run_chg "nmcli up $old_con" nmcli con up "$old_con" ifname "$iface" || true
 }
 
 # nmcli 撤销桥接的还原脚本: 把被删掉的网桥与端口连接按原样建回来、原连接退回网桥端口。
@@ -546,6 +551,7 @@ EOF
 _unbridge_netplan_apply() { # $1=src $2=iface $3=addr $4=gw $5=dns
     local src=$1 iface=$2 addr=$3 gw=$4 dns_list=$5
     mv "$src" "$BACKUP_DIR/"
+    chg_note move "$src" "backup: $BACKUP_DIR/"
     cat > /etc/netplan/99-static-ip.yaml <<EOF
 network:
   version: 2
@@ -563,9 +569,10 @@ network:
         addresses: [ $dns_list ]
 EOF
     chmod 600 /etc/netplan/99-static-ip.yaml
-    netplan generate
+    chg_note write /etc/netplan/99-static-ip.yaml
+    run_chg "netplan generate" netplan generate
     # 不再用 netplan try（见文件前部 NET_GUARD 一段的说明）: 回滚统一由兜底负责
-    netplan apply
+    run_chg "netplan apply" netplan apply
 }
 
 # ---------- natrange：重写 default NAT 网段 ----------
@@ -1256,6 +1263,8 @@ do_cache_delete() {
 
 # ---------- 主流程 ----------
 main() {
+    log_init kvm-setup
+    log_diag_register kvm network
     local action="${1:-help}"
     shift || true
     case "$action" in

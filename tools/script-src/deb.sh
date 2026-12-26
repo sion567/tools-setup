@@ -1,6 +1,7 @@
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-deb.sh v$VERSION aborted (exit code $rc) at line $line" >&2
     echo "        failed command: $cmd" >&2
@@ -12,6 +13,7 @@ on_error() {
 detect_distro() {
     local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
     [ -r "$os_release" ] || die "$os_release not found"
+    # shellcheck disable=SC1090
     . "$os_release"
     DIST="${ID:-}"
     case $DIST in
@@ -64,39 +66,12 @@ precheck_load_proxy() {
     PRECHECK_PROXY=$(apt_proxy_url || true)
 }
 
-# 可能耗时的命令（apt 下载/安装）：后台执行 + 增量回显输出 + 周期性心跳。
-# GUI 看门狗在长时间无输出时会误判卡死并杀任务，静默的 apt 安装必须持续产出日志。
+# 可能耗时的命令（apt 下载/安装）：起止、耗时、静默过久的心跳、失败复述都由日志模块的
+# log_cmd 接管（GUI 看门狗在长时间无输出时会误判卡死并杀任务）。函数名保留给既有调用点和用例。
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
 run_with_heartbeat() { # $1=标签; 其余=命令
     local label="$1"; shift
-    local log="/tmp/setup-deb-$$.log" start pid rc=0 lines=0 total now elapsed
-    : > "$log"
-    start=$(date +%s)
-    "$@" >"$log" 2>&1 </dev/null &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        sleep "$HEARTBEAT_INTERVAL"
-        total=$(wc -l < "$log" 2>/dev/null || echo 0)
-        if [ "$total" -gt "$lines" ]; then
-            sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
-            lines=$total
-        fi
-        if kill -0 "$pid" 2>/dev/null; then
-            now=$(date +%s)
-            elapsed=$((now - start))
-            echo "[info] still running: $label (${elapsed}s)"
-        fi
-    done
-    wait "$pid" || rc=$?
-    total=$(wc -l < "$log" 2>/dev/null || echo 0)
-    if [ "$total" -gt "$lines" ]; then
-        sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
-    fi
-    if [ "$rc" -ne 0 ] && [ ! -s "$log" ]; then
-        echo "[warn] $label failed (exit=$rc, no output)"
-    fi
-    rm -f "$log"
-    return "$rc"
+    log_cmd "$label" "$@"
 }
 
 # apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
@@ -114,6 +89,7 @@ apt_install() {
 
 # apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
 # 网络卡死时按超时重试；与 apt_install 同口径。
+# shellcheck disable=SC2120
 apt_update() {
     apt-get -o DPkg::Lock::Timeout=120 \
             -o Acquire::Retries=3 \
@@ -215,14 +191,17 @@ do_mirror() {
     [ -f "$deb822" ] && cp -a "$deb822" "$backup_dir/" || true
     [ -f "$legacy" ] && cp -a "$legacy" "$backup_dir/" || true
     echo "Backed up to $backup_dir"
+    log_chg "backup" "$apt_dir" "-> $backup_dir"
 
     # 停用遗留的一行式源，避免新旧两套并存导致源重复
     if [ -f "$legacy" ] && grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]' "$legacy"; then
         mv "$legacy" "$legacy.disabled"
         echo "Renamed $legacy -> $legacy.disabled"
+        log_chg "move" "$legacy" "-> $legacy.disabled"
     fi
 
     mkdir -p "$apt_dir/sources.list.d"
+    log_chg "write" "$deb822" "mirror: $MIRROR ($CODENAME)"
     cat > "$deb822" <<EOF
 Types: deb
 URIs: https://${MIRROR}${repo_path}/
@@ -257,7 +236,7 @@ setup_docker_apt_repo() {
     use_apt_proxy
 
     echo "Installing prerequisites (ca-certificates curl gnupg) ..."
-    apt_install ca-certificates curl gnupg
+    log_net "apt install prerequisites" apt_install ca-certificates curl gnupg
 
     mkdir -p "$(dirname "$DOCKER_APT_KEYRING")" "$(dirname "$DOCKER_APT_SOURCES")"
 
@@ -274,11 +253,12 @@ setup_docker_apt_repo() {
         fi
     fi
 
-    curl --connect-timeout 5 --max-time 60 -fsSL \
+    log_net "download docker-ce keyring" curl --connect-timeout 5 --max-time 60 -fsSL \
         "https://${mirror}/docker-ce/linux/${repo_os}/gpg" -o "$DOCKER_APT_KEYRING" \
         || die "download failed: https://${mirror}/docker-ce/linux/${repo_os}/gpg (proxy? check apt proxy config)"
     chmod a+r "$DOCKER_APT_KEYRING"
 
+    log_chg "write" "$DOCKER_APT_SOURCES" "repo_os: $repo_os suite: $suite"
     cat > "$DOCKER_APT_SOURCES" <<EOF
 Types: deb
 URIs: https://${mirror}/docker-ce/linux/${repo_os}
@@ -338,7 +318,7 @@ do_docker() {
     setup_docker_apt_repo "$MIRROR"
 
     apt_update
-    apt-get install -y docker-ce docker-ce-cli containerd.io \
+    log_net "apt install docker-ce" apt-get install -y docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
@@ -390,12 +370,13 @@ k8s_repo() {
     echo "  $base"
     use_apt_proxy
 
-    apt-get install -y gnupg
+    log_net "apt install gnupg" apt-get install -y gnupg
     mkdir -p /etc/apt/keyrings
-    curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
+    log_net "download k8s Release.key" curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
         | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
     chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 
+    log_chg "write" /etc/apt/sources.list.d/kubernetes.sources "series: $series"
     cat > /etc/apt/sources.list.d/kubernetes.sources <<EOF
 Types: deb
 URIs: $base/
@@ -420,7 +401,7 @@ do_k8s() {
     k8s_repo "$series"
 
     apt_update
-    apt-get install -y kubelet kubeadm kubectl cri-tools
+    log_net "apt install kubelet/kubeadm/kubectl" apt-get install -y kubelet kubeadm kubectl cri-tools
     # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -487,17 +468,17 @@ do_kernel_update() {
     local metas
     metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
         | grep -E '^linux-(generic|virtual|lowlatency|kvm|aws|gcp|azure|oem)(-hwe-[0-9]{2}\.[0-9]{2})?$' \
-        | sort -u)
+        | LC_ALL=C sort -u)
     if [ -z "$metas" ]; then
         metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
-            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | sort -u)
+            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | LC_ALL=C sort -u)
     fi
     [ -n "$metas" ] || die "no kernel meta package found (unknown kernel variant)"
 
     echo "Upgrading kernel meta package(s): $metas"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
+    log_net "apt install kernel meta packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
     # 固件随内核一起更新（个别系统没有该包，失败忽略）
-    DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware 2>/dev/null || true
+    log_try "apt install linux-firmware" env DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
@@ -512,7 +493,7 @@ do_docker_update() {
 
     apt_update
     echo "Upgrading Docker CE packages to latest ..."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+    log_net "apt upgrade docker-ce" env DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
         docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin \
         || die "docker update failed (if Docker was not installed via apt, run 'docker' first)"
@@ -540,7 +521,7 @@ do_k8s_update() {
     apt_update
     # 安装时锁了版本：升级前解锁，装完锁回去
     apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
+    log_net "apt upgrade k8s packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
         kubelet kubeadm kubectl cri-tools
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -622,6 +603,7 @@ do_containerd_config() {
     backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
     [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
+    log_chg "backup" "$cfg" "-> $backup_dir/"
 
     # 确定 kubeadm 该版本要求的 pause 镜像（如 registry.k8s.io/pause:3.10.2）：
     # containerd 2.x 用 pinned_images.sandbox、1.x 用 sandbox_image；若配置里还是
@@ -706,7 +688,7 @@ cni_binaries() {
         echo "[ok] cni binaries already in $dir"
         return 0
     fi
-    apt-get install -y kubernetes-cni >/dev/null
+    log_net "apt install kubernetes-cni" apt-get install -y kubernetes-cni
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries installed -> $dir"
     else
@@ -759,7 +741,7 @@ do_init() {
 
     echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
     echo "This downloads ~300 MB of images - takes several minutes."
-    if ! kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
+    if ! log_net "kubeadm init" kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
         echo "[ERROR] kubeadm init failed - diagnostics below" >&2
         dump_kube_init_diag || true
         die "kubeadm init failed; fix the cause above, then run 'sudo bash $0 reset -y' before retrying init"
@@ -769,11 +751,11 @@ do_init() {
     local home
     home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
     mkdir -p "$HOME/.kube"
-    cp -a /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    cp -a "$k8s_etc/admin.conf" "$HOME/.kube/config"
     chown "$(id -u):$(id -g)" "$HOME/.kube/config"
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ] && [ -n "$home" ]; then
         sudo -u "${SUDO_USER}" mkdir -p "$home/.kube" 2>/dev/null || true
-        cp -a /etc/kubernetes/admin.conf "$home/.kube/config"
+        cp -a "$k8s_etc/admin.conf" "$home/.kube/config"
         chown -R "${SUDO_USER}:${SUDO_USER}" "$home/.kube"
     fi
 
@@ -824,7 +806,7 @@ do_cni() {
     fi
 
     if [ "$plugin" = "flannel" ]; then
-        f=/tmp/kube-flannel.yml
+        f="${K8S_MANIFEST_TMP:-/tmp}/kube-flannel.yml"
         # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
         # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
         local urls=(
@@ -836,7 +818,7 @@ do_cni() {
         rm -f "$f"
         for u in "${urls[@]}"; do
             echo "download try: $u"
-            if curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" 2>/dev/null \
+            if log_net "download flannel manifest from $u" curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" \
                 && grep -q '"Network"' "$f"; then
                 ok=1
                 echo "[ok] downloaded from: $u"
@@ -855,6 +837,7 @@ do_cni() {
         sed -i \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannel/flannel|g' \
+            -e 's|docker.io/rancher/mirrored-flannel|docker.io/flannel/flannel|g' \
             -e 's|ghcr.io/flannel-io/flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|ghcr.io/flannel-io/flannel|docker.io/flannel/flannel|g' \
             "$f"
@@ -866,8 +849,8 @@ do_cni() {
         echo "  kubectl get nodes    # STATUS should become Ready in ~1 min"
         echo "  kubectl get pods -A  # kube-flannel pods should be Running"
     else
-        f=/tmp/calico.yaml
-        curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
+        f="${K8S_MANIFEST_TMP:-/tmp}/calico.yaml"
+        log_net "download calico manifest" curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
             || die "download failed: $CALICO_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
         # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
         # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
@@ -965,6 +948,8 @@ EOF
 }
 
 main() {
+    log_init setup-deb
+    log_diag_register containerd k8s net
     local action="${1:-help}"
     shift || true
     case "$action" in

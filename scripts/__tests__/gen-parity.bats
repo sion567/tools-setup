@@ -99,18 +99,18 @@ assert_rc0() { # $1=说明 其余=命令
         assert_eq "" "$dup" "$prod has no duplicate function definitions"
         # 片段里的函数集合完整出现在产物中，且产物函数全部来自片段
         if [ "$t" = deb ] || [ "$t" = rhel ]; then
-            frag_files=("$SRC/retry.sh" "$SRC/common.sh" "$SRC/$t.sh")
+            frag_files=("$SRC/retry.sh" "$SRC/log.sh" "$SRC/common.sh" "$SRC/$t.sh")
         else
-            frag_files=("$SRC"/kvm-*.sh)
+            frag_files=("$SRC/log.sh" "$SRC"/kvm-*.sh)
         fi
         cat "${frag_files[@]}" | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{.*/\1/p' | sort > "$TMP_DIR/frag-fn-$t.txt"
         assert_rc0 "$prod function set == fragment function set" cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 53 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 53 functions"
-    assert_eq 54 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 54 functions"
+    assert_eq 82 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 82 functions"
+    assert_eq 83 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 83 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
-        assert_eq 88 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 88 functions"
+        assert_eq 120 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 120 functions"
     fi
 }
 
@@ -119,11 +119,11 @@ assert_rc0() { # $1=说明 其余=命令
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         if [ "$t" = deb ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL HEARTBEAT_INTERVAL DOCKER_APT_KEYRING DOCKER_APT_SOURCES"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL HEARTBEAT_INTERVAL DOCKER_APT_KEYRING DOCKER_APT_SOURCES LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN"
         elif [ "$t" = rhel ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN"
         else
-            vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN KVM_ENV_PROXY_FILE VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE"
+            vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN KVM_ENV_PROXY_FILE VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN"
         fi
         # 每个产物只 source 一次，由子 bash 汇总输出；逐变量起 bash -c 在 Git Bash 下很贵
         # vars 为空格分隔名单
@@ -209,14 +209,14 @@ assert_rc0() { # $1=说明 其余=命令
         assert_eq 0 "$count" "VERSION not defined in fragment $(basename "$f")"
     done
     local v
-    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL; do
+    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL LOG_DIR; do
         count="$(grep -rc "^$v=" "$SRC"/template-*.tpl "$SRC"/*.sh | awk -F: '{s+=$2} END{print s+0}')"
         assert_eq 1 "$count" "$v defined exactly once across templates and fragments"
     done
     if [ -f "$SRC/kvm-netguard.sh" ]; then
         func_names "$SRC/kvm-netguard.sh" | sort > "$TMP_DIR/ng-fn.txt"
-        assert_eq 13 "$(wc -l < "$TMP_DIR/ng-fn.txt")" "kvm-netguard.sh has 13 functions (11 parity-checked + 2 kvm-specific)"
-        cat "$SRC"/kvm-common.sh "$SRC"/kvm-image-os.sh "$SRC"/kvm-inventory.sh "$SRC"/kvm-actions.sh \
+        assert_eq 16 "$(wc -l < "$TMP_DIR/ng-fn.txt")" "kvm-netguard.sh has 16 functions (11 parity-checked + 5 helper/change-log)"
+        cat "$SRC"/log.sh "$SRC"/kvm-common.sh "$SRC"/kvm-image-os.sh "$SRC"/kvm-inventory.sh "$SRC"/kvm-actions.sh \
             | sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{.*/\1/p' | sort > "$TMP_DIR/other-fn.txt"
         assert_rc0 "kvm-netguard.sh shares no function name with other fragments" test "$(comm -12 "$TMP_DIR/ng-fn.txt" "$TMP_DIR/other-fn.txt")" = ""
     fi

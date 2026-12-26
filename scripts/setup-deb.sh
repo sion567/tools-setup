@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# 防呆：用 sh 调用时（Ubuntu 的 sh 是 dash，不支持数组/shopt 等）自动改用 bash 重跑
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec bash "$0" "$@"
+fi
 # AUTO-GENERATED, DO NOT EDIT. Edit tools/script-src/ and run:
 #   bash tools/gen-setup.sh
 # ============================================================
@@ -82,6 +86,338 @@ retry_run() { # $1=标签; 其余=命令；输出继承当前 stdout/stderr
     retry_run_to "" "$label" "$@"
 }
 # <<< RETRY-MODULE-END <<<
+# >>> LOG-MODULE-BEGIN (copied from tools/script-src/log.sh; keep in sync) >>>
+# 统一日志模块（规范源：tools/script-src/log.sh；生成物由 gen-setup.sh 经模板占位符注入，独立脚本内嵌同一份并逐字校验）
+# 注意：本文件会原样进入生成物，注释里不能出现生成器的占位符写法（gen-setup.sh 见到会判为残留）。
+# 目的：出了 error 能快速定位。终端输出保持原样，文件里比终端多三样：
+#   1) 全量抄送（.log）：终端看到的每一行（含命令自己的输出和报错）按原样落盘
+#   2) 事件（.evt）：带墙上时钟和相对秒数的步骤起止、耗时、被吞命令的输出与退出码、变更
+#   3) 失败现场：die / on_error 时自动采集本脚本登记的领域（log_diag_register）
+# 红线：[STATUS] / ---…--- 等契约行原样经过，不加前缀、不打时间戳（时间戳只进文件）。
+# 环境变量:
+#   LOG_DIR              日志根目录（默认 /var/log/linux-setup）；设为空值 = 不落盘
+#   LOG_TEE=1            全量抄送开关（0 = 只记事件；此时没有心跳）
+#   LOG_SLOW_SECS=30     log_cmd 耗时达到它就在终端打 [warn] slow
+#   LOG_KEEP=30          每个脚本保留最近多少次运行
+#   LOG_MAX_CAPTURE=4000 被吞命令 / 现场的单条输出写进文件的最大字符数
+#   HEARTBEAT_INTERVAL   log_cmd 包装的命令多少秒没有新输出就打一行 still running（默认 60；0 = 关）
+#   LOG_HB_POLL=5        心跳检查的间隔秒
+#   TRACE=0              1 = set -x 追踪只写事件文件，终端不变
+LOG_DIR="${LOG_DIR-/var/log/linux-setup}"
+LOG_NAME="" LOG_FILE="" LOG_EVT="" LOG_START=0 LOG_PID="" LOG_HB_PID=""
+LOG_AT_EXIT=()
+LOG_DIAG_DOMAIN="${LOG_DIAG_DOMAIN:-}"
+
+_log_mask() { # 过滤器：URL 里的密码、--password/--token 的值打码；含 __SECRET__ 的整行只留占位
+    #      用法：printf '%s\n' "$text" | _log_mask
+    sed -E 's#(://[^:/@ ]+):[^@/ ]+@#\1:***@#g; s#(--?(password|passwd|pass|token|secret)[= ])[^ ]+#\1***#g; s#^.*__SECRET__.*$#[redacted: contains __SECRET__]#'
+}
+
+_log_ts() { date '+%F %T'; }
+
+_log_num() { # $1=变量名 $2=默认值：取环境里给的值，不是非负整数就回退默认
+    local v="${!1:-$2}"
+    case "$v" in ''|*[!0-9]*) v="$2" ;; esac
+    printf -v "$1" '%s' "$v"
+}
+
+_log_evt() { # 只进事件文件：墙上时钟 + 相对秒数 + 文本
+    [ -n "$LOG_EVT" ] || return 0
+    printf '%s [+%ds] %s\n' "$(_log_ts)" "$((SECONDS - LOG_START))" "$*" | _log_mask >> "$LOG_EVT" || true
+}
+
+_log_evt_block() { # $1=标题行 $2=多行文本（缩进后跟在标题后面，超过 LOG_MAX_CAPTURE 截断）
+    [ -n "$LOG_EVT" ] || return 0
+    local head="$1" body="$2" max="${LOG_MAX_CAPTURE:-4000}"
+    [ "${#body}" -le "$max" ] || body="${body:0:$max}
+... ($((${#body} - max)) more chars truncated)"
+    _log_evt "$head"
+    [ -n "$body" ] || return 0
+    printf '%s\n' "$body" | _log_mask | sed 's/^/      | /' >> "$LOG_EVT" || true
+}
+
+log_header() { # 事件文件头：出问题时最先要看的环境
+    echo "# name: $LOG_NAME   version: ${VERSION:-?}   bash: $BASH_VERSION"
+    echo "# date: $(date '+%F %T %z')   host: $(hostname 2>/dev/null)"
+    echo "# os: $(grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release 2>/dev/null | tr '\n' ' ')   kernel: $(uname -r 2>/dev/null)"
+    echo "# user: uid=$EUID sudo_user=${SUDO_USER:-}   cmdline: $(tr '\0' ' ' </proc/$$/cmdline 2>/dev/null)"
+    echo "# proxy(session): http_proxy=${http_proxy:+set} https_proxy=${https_proxy:+set} no_proxy=${no_proxy:-${NO_PROXY:-}}"
+}
+
+log_init() { # log_init [名称]：放在 main() 的第一行。建本次的 .log/.evt，之后终端输出自动抄送
+    LOG_NAME="${1:-${0##*/}}"; LOG_NAME="${LOG_NAME%.sh}"
+    case "$LOG_NAME" in *[!A-Za-z0-9._-]*|'') LOG_NAME=setup ;; esac
+    LOG_START=$SECONDS
+    LOG_FILE=""; LOG_EVT=""; LOG_HB_PID=""
+    LOG_PID=$BASHPID
+    local dir="$LOG_DIR/$LOG_NAME" run
+    [ -n "$LOG_DIR" ] || return 0                  # LOG_DIR 设为空值 = 不落盘
+    _log_num LOG_SLOW_SECS 30; _log_num LOG_KEEP 30; _log_num LOG_MAX_CAPTURE 4000
+    _log_num HEARTBEAT_INTERVAL 60; _log_num LOG_HB_POLL 5
+    mkdir -p "$dir" 2>/dev/null || return 0        # 不是 root、目录只读：不落盘，也不打扰终端
+    run="$(date +%Y%m%d-%H%M%S)-$$"
+    LOG_EVT="$dir/$run.evt"
+    : >> "$LOG_EVT" 2>/dev/null && chmod 600 "$LOG_EVT" 2>/dev/null || { LOG_EVT=""; return 0; }
+    log_header >> "$LOG_EVT"
+    if [ "${LOG_TEE:-1}" = "1" ]; then
+        LOG_FILE="$dir/$run.log"
+        : >> "$LOG_FILE" 2>/dev/null && chmod 600 "$LOG_FILE" 2>/dev/null || LOG_FILE=""
+    fi
+    if [ -n "$LOG_FILE" ]; then
+        exec > >(tee -a "$LOG_FILE") 2>&1       # 之后 stdout / stderr 都原样经过 tee，终端不变
+    fi
+    trap '_log_exit' EXIT
+    if [ "${TRACE:-0}" = "1" ]; then            # set -x 只进事件文件
+        exec {LOG_XTRACE_FD}>>"$LOG_EVT"
+        BASH_XTRACEFD=$LOG_XTRACE_FD
+        PS4='+[${SECONDS}s] ${BASH_SOURCE##*/}:${LINENO}:${FUNCNAME[0]:-} '
+        set -x
+    fi
+    local -a runs=()
+    local f
+    for f in "$dir"/[0-9]*-[0-9]*; do           # 轮转：同名脚本只留最近 LOG_KEEP 次
+        [ -e "$f" ] || continue
+        f="${f##*/}"; f="${f%.*}"
+        case " ${runs[*]-} " in *" $f "*) ;; *) runs+=("$f") ;; esac
+    done
+    if [ "${#runs[@]}" -gt "$LOG_KEEP" ]; then
+        for f in "${runs[@]:0:$(( ${#runs[@]} - LOG_KEEP ))}"; do rm -f "$dir/$f.log" "$dir/$f.evt"; done
+    fi
+}
+
+log_at_exit() { # log_at_exit <函数名>…：退出时（结论行之后）依次调用。脚本原有的 EXIT trap 改成登记到这里，
+    LOG_AT_EXIT+=("$@")   # 不要在 log_init 之后再挂 EXIT trap（会盖掉 _log_exit，结论行就没了）
+}
+
+_log_exit() { # EXIT trap。管道 / ( ) 子 shell 会继承本 trap：不是 log_init 所在的那个 shell 就直接返回
+    local rc=$?
+    [ "$BASHPID" = "$LOG_PID" ] || return "$rc"
+    trap - EXIT
+    _log_hb_stop
+    [ -z "$LOG_EVT" ] || _log_evt "exit  rc=$rc ($((SECONDS - LOG_START))s)"
+    [ -z "$LOG_FILE" ] || printf '[info] log: %s (events: %s)\n' "$LOG_FILE" "$LOG_EVT"
+    local fn
+    for fn in ${LOG_AT_EXIT[@]+"${LOG_AT_EXIT[@]}"}; do "$fn"; done
+    exit "$rc"
+}
+
+log_info() { echo "[info] $*"; _log_evt "[info] $*"; }
+log_ok() { echo "[ok] $*"; _log_evt "[ok] $*"; }
+log_warn() { echo "[warn] $*" >&2; _log_evt "[warn] $*"; }
+log_error() { echo "[ERROR] $*" >&2; _log_evt "[error] $*"; }
+
+_log_hb_start() { # $1=标签：后台盯着抄送文件，HEARTBEAT_INTERVAL 秒没有新输出就打一行心跳
+    LOG_HB_PID=""
+    [ -n "$LOG_FILE" ] && [ "${HEARTBEAT_INTERVAL:-60}" -gt 0 ] 2>/dev/null || return 0
+    local label="$1" parent=$BASHPID poll="${LOG_HB_POLL:-5}" every="${HEARTBEAT_INTERVAL:-60}"
+    (
+        local last idle=0 now
+        last=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)
+        while :; do
+            sleep "$poll" >/dev/null 2>&1 || break
+            kill -0 "$parent" 2>/dev/null || exit 0     # 父进程没了（被 kill）就退出，不留孤儿
+            now=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)
+            if [ "$now" != "$last" ]; then last=$now; idle=0; continue; fi
+            idle=$((idle + poll))
+            if [ "$idle" -ge "$every" ]; then
+                printf '[info] still running: %s (%ss without output)\n' "$label" "$idle"
+                idle=0
+            fi
+        done
+    ) &
+    LOG_HB_PID=$!
+}
+
+_log_hb_stop() {
+    [ -n "$LOG_HB_PID" ] || return 0
+    kill "$LOG_HB_PID" 2>/dev/null || true
+    wait "$LOG_HB_PID" 2>/dev/null || true
+    LOG_HB_PID=""
+}
+
+log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出原样、可 Ctrl-C）；外层记起止与耗时，
+            # 静默过久打心跳，失败时终端 [warn] 并原样返回退出码（set -e 下与直跑一样中止脚本）
+    local label="$1"; shift
+    local t0=$SECONDS rc=0 took
+    _log_evt "run   [$label] $*"
+    _log_hb_start "$label"
+    "$@" || rc=$?
+    _log_hb_stop
+    took=$((SECONDS - t0))
+    _log_evt "done  [$label] rc=$rc ${took}s"
+    if [ "$rc" -ne 0 ]; then
+        log_warn "$label failed (exit=$rc, ${took}s)"
+    elif [ "$took" -ge "${LOG_SLOW_SECS:-30}" ]; then
+        log_warn "$label slow: took ${took}s (threshold ${LOG_SLOW_SECS:-30}s)"
+    fi
+    return "$rc"
+}
+
+log_try() { # log_try <标签> <命令…>：替代「cmd || true」里失败会影响后续的写法——不中止，但终端 [warn]
+    local label="$1"; shift
+    local t0=$SECONDS rc=0
+    _log_evt "try   [$label] $*"
+    "$@" || rc=$?
+    _log_evt "done  [$label] rc=$rc $((SECONDS - t0))s"
+    [ "$rc" -eq 0 ] || log_warn "$label failed (exit=$rc, $((SECONDS - t0))s) - continuing"
+    return 0
+}
+
+log_probe() { # log_probe <标签> <命令…>：替代条件里的「cmd >/dev/null 2>&1」——终端安静，命令 / 输出 / 退出码只进文件
+    local label="$1"; shift
+    local rc=0 out
+    out=$("$@" 2>&1) || rc=$?
+    _log_evt_block "probe [$label] rc=$rc :: $*" "$out"
+    return "$rc"
+}
+
+log_swallow() { # log_swallow <标签> <命令…>：替代「cmd >/dev/null 2>&1 || true」——终端安静、退出码归零
+    log_probe "$@" || true
+    return 0
+}
+
+log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 + 事件 + 跨次台账 LOG_DIR/changes.log
+    local act="$1" obj="$2" res="${3:-}"
+    if [ -n "$res" ]; then echo "[chg] $act $obj -> $res"; else echo "[chg] $act $obj"; fi
+    [ -z "$LOG_EVT" ] || _log_evt "chg   $act $obj${res:+ -> $res}"
+    [ -s "$LOG_EVT" ] || return 0
+    printf '%s %s %s %s%s\n' "$(_log_ts)" "$LOG_NAME" "$act" "$obj" "${res:+ -> $res}" \
+        | _log_mask >> "$LOG_DIR/changes.log" || true
+}
+
+log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
+    local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
+    sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
+    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    _log_evt "proxy [$1] $sess | $file"
+    return 0
+}
+
+log_net() { # log_net <标签> <命令…>：出网命令 = 记路线 + log_cmd（起止、耗时、心跳、慢告警）
+    local label="$1"; shift
+    log_env_proxy "$label"
+    log_cmd "$label" "$@"
+}
+
+log_diag_register() { LOG_DIAG_DOMAIN="$*"; }   # 领域（可写多个）：network / kvm / containerd / k8s / docker / registry / time / net
+
+_log_diag_cmds() { # 每个领域一份清单，一行一条命令；写进事件文件，逐条超时，失败不影响脚本
+    case "$1" in
+        network) cat <<'D'
+ip -br addr
+ip route
+nmcli -t -f NAME,DEVICE,STATE con show
+netplan status
+ls -l /etc/netplan
+journalctl -u NetworkManager -u systemd-networkd -n 30 --no-pager
+cat /run/linux-setup-net-rollback/state 2>/dev/null
+cat /run/linux-setup-net-rollback/apply.log 2>/dev/null
+cat /run/linux-setup-net-rollback/last.log 2>/dev/null
+D
+            ;;
+        kvm) cat <<'D'
+virsh list --all
+systemctl is-active libvirtd virtqemud
+journalctl -u libvirtd -u virtqemud -n 30 --no-pager
+df -h /var/lib/libvirt
+cat /run/linux-setup-net-rollback/state 2>/dev/null
+cat /run/linux-setup-net-rollback/apply.log 2>/dev/null
+cat /run/linux-setup-net-rollback/last.log 2>/dev/null
+D
+            ;;
+        containerd) cat <<'D'
+containerd --version
+crictl info
+crictl images
+systemctl show -p MainPID,ActiveEnterTimestamp containerd
+journalctl -u containerd -n 40 --no-pager
+D
+            ;;
+        k8s) cat <<'D'
+kubectl get node -o wide
+kubectl get pod -A -o wide
+crictl pods
+crictl ps -a
+journalctl -u kubelet -n 40 --no-pager
+D
+            ;;
+        docker) cat <<'D'
+docker info
+docker ps -a
+systemctl show -p MainPID,ActiveEnterTimestamp docker
+journalctl -u docker -n 30 --no-pager
+D
+            ;;
+        registry) cat <<'D'
+docker ps -a --filter name=registry
+docker logs --tail 30 registry
+ss -ltnp
+df -h /data
+D
+            ;;
+        time) cat <<'D'
+timedatectl
+chronyc sources -v
+chronyc tracking
+systemctl status chrony systemd-timesyncd --no-pager
+D
+            ;;
+        net) cat <<'D'
+ip route
+cat /etc/resolv.conf
+grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' /etc/environment
+systemctl show -p MainPID,ActiveEnterTimestamp containerd docker
+D
+            ;;
+        *)  printf '# unknown diag domain: %s\n' "$1" ;;
+    esac
+}
+
+log_diag() { # log_diag <领域>：现场写进事件文件；die / on_error 自动调用，也可以手工调
+    local domain="$1" cmd
+    [ -n "$LOG_EVT" ] || return 0
+    _log_evt "--- diag($domain) begin ---"
+    local -a args
+    while IFS= read -r cmd; do
+        case "$cmd" in ''|'#'*) continue ;; esac
+        read -r -a args <<< "$cmd"
+        log_diag_run "${args[@]}"
+    done <<< "$(_log_diag_cmds "$domain")"
+    _log_evt "--- diag($domain) end ---"
+    return 0
+}
+
+log_diag_run() { # $@=一条命令：10 秒超时，输出（截断）与退出码写进事件文件
+    local rc=0 out
+    out=$(timeout 10 "$@" 2>&1) || rc=$?
+    _log_evt_block "diag  rc=$rc :: $*" "$out"
+    return 0
+}
+
+_log_diag_all() { # 登记了哪些领域就采哪些。采集期间终端各打一行，不让 GUI 看门狗误判
+    local d
+    [ -n "$LOG_EVT" ] || return 0
+    for d in $LOG_DIAG_DOMAIN; do
+        printf '[info] diag: collecting %s ...\n' "$d"
+        log_diag "$d"
+    done
+    printf '[info] diag: saved to %s\n' "$LOG_EVT"
+    return 0
+}
+
+log_on_die() { # die() 里 exit 1 之前调用（die 自己的终端文案先出完）：记「谁在哪一行 die」并采现场
+    local src="${BASH_SOURCE[2]:-${BASH_SOURCE[1]:-}}"
+    _log_evt "die  $* (at ${FUNCNAME[2]:-}-${src##*/}:${BASH_LINENO[1]:-0})"
+    _log_diag_all
+    return 0
+}
+
+log_on_error() { # on_error() 里 local 那行之后调用：$1=rc $2=失败的命令 $3=行号
+    _log_evt "abort rc=$1 at line $3 :: $2"
+    _log_diag_all
+    return 0
+}
+# <<< LOG-MODULE-END <<<
 # 跨片段常量：deb.sh / rhel.sh 读取
 # shellcheck disable=SC2034
 K8S_SERIES_DEFAULT="1.37"
@@ -107,6 +443,7 @@ fi
 
 die() {
     echo "[ERROR] $*" >&2
+    log_on_die "$@"
     exit 1
 }
 trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
@@ -427,16 +764,23 @@ prepull_pause_image() {
         sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
         sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
     fi
+    # no_proxy 同理：基线（RFC1918 / .svc）+ 环境文件里的，pause 指向内网私服时才不会被送进代理
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local" sn=""
+    if [ -r "$ENV_PROXY_FILE" ]; then
+        sn=$(grep -m1 -E '^no_proxy=' "$ENV_PROXY_FILE" || true)
+        sn=$(printf '%s' "${sn#*=}" | tr -d '"\047')
+    fi
+    [ -n "$sn" ] && np="$np,$sn"
     local pull_err="" pull_log="/tmp/setup-pause-pull-$$.log"
     if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
-            retry_run_to "$pull_log" "pause image pull" \
-                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+            log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
+                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" no_proxy="$np" NO_PROXY="$np" \
                 ctr -n k8s.io images pull "$pause_src" || true
         else
-            retry_run_to "$pull_log" "pause image pull" \
-                ctr -n k8s.io images pull "$pause_src" || true
+            log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
+                env no_proxy="$np" NO_PROXY="$np" ctr -n k8s.io images pull "$pause_src" || true
         fi
         pull_err=$(cat "$pull_log" 2>/dev/null || true)
         rm -f "$pull_log"
@@ -642,7 +986,8 @@ dump_kube_init_diag() {
     crictl ps -a 2>&1 | tail -n 20 >&2 || true
     local pod cid
     for pod in kube-apiserver kube-controller-manager kube-scheduler etcd; do
-        cid=$(crictl ps -a 2>/dev/null | awk -v p="$pod" '$0 ~ p { print $1; exit }') || true
+        # awk 读完全部输入再 END 输出（提前 exit 会让 crictl 收 SIGPIPE 141，pipefail 下中止脚本）
+        cid=$(crictl ps -a 2>/dev/null | awk -v p="$pod" '$0 ~ p && !found { print $1; found = 1 }') || true
         if [ -n "$cid" ]; then
             echo "--- crictl logs $pod (tail) ---" >&2
             crictl logs --tail 20 "$cid" 2>&1 >&2 || true
@@ -689,6 +1034,7 @@ do_precheck() {
     echo "Nothing is changed by this step. [fail] items are environment/network/registry problems, not a script bug."
 
     precheck_load_proxy || true
+    log_env_proxy "precheck"
     proxy="${PRECHECK_PROXY:-}"
     if [ -n "$proxy" ]; then
         export http_proxy="$proxy" https_proxy="$proxy"
@@ -992,6 +1338,7 @@ cluster_pod_cidr() {
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-deb.sh v$VERSION aborted (exit code $rc) at line $line" >&2
     echo "        failed command: $cmd" >&2
@@ -1003,6 +1350,7 @@ on_error() {
 detect_distro() {
     local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
     [ -r "$os_release" ] || die "$os_release not found"
+    # shellcheck disable=SC1090
     . "$os_release"
     DIST="${ID:-}"
     case $DIST in
@@ -1055,39 +1403,12 @@ precheck_load_proxy() {
     PRECHECK_PROXY=$(apt_proxy_url || true)
 }
 
-# 可能耗时的命令（apt 下载/安装）：后台执行 + 增量回显输出 + 周期性心跳。
-# GUI 看门狗在长时间无输出时会误判卡死并杀任务，静默的 apt 安装必须持续产出日志。
+# 可能耗时的命令（apt 下载/安装）：起止、耗时、静默过久的心跳、失败复述都由日志模块的
+# log_cmd 接管（GUI 看门狗在长时间无输出时会误判卡死并杀任务）。函数名保留给既有调用点和用例。
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
 run_with_heartbeat() { # $1=标签; 其余=命令
     local label="$1"; shift
-    local log="/tmp/setup-deb-$$.log" start pid rc=0 lines=0 total now elapsed
-    : > "$log"
-    start=$(date +%s)
-    "$@" >"$log" 2>&1 </dev/null &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        sleep "$HEARTBEAT_INTERVAL"
-        total=$(wc -l < "$log" 2>/dev/null || echo 0)
-        if [ "$total" -gt "$lines" ]; then
-            sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
-            lines=$total
-        fi
-        if kill -0 "$pid" 2>/dev/null; then
-            now=$(date +%s)
-            elapsed=$((now - start))
-            echo "[info] still running: $label (${elapsed}s)"
-        fi
-    done
-    wait "$pid" || rc=$?
-    total=$(wc -l < "$log" 2>/dev/null || echo 0)
-    if [ "$total" -gt "$lines" ]; then
-        sed -n "$((lines + 1)),${total}p" "$log" 2>/dev/null || true
-    fi
-    if [ "$rc" -ne 0 ] && [ ! -s "$log" ]; then
-        echo "[warn] $label failed (exit=$rc, no output)"
-    fi
-    rm -f "$log"
-    return "$rc"
+    log_cmd "$label" "$@"
 }
 
 # apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
@@ -1105,6 +1426,7 @@ apt_install() {
 
 # apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
 # 网络卡死时按超时重试；与 apt_install 同口径。
+# shellcheck disable=SC2120
 apt_update() {
     apt-get -o DPkg::Lock::Timeout=120 \
             -o Acquire::Retries=3 \
@@ -1206,14 +1528,17 @@ do_mirror() {
     [ -f "$deb822" ] && cp -a "$deb822" "$backup_dir/" || true
     [ -f "$legacy" ] && cp -a "$legacy" "$backup_dir/" || true
     echo "Backed up to $backup_dir"
+    log_chg "backup" "$apt_dir" "-> $backup_dir"
 
     # 停用遗留的一行式源，避免新旧两套并存导致源重复
     if [ -f "$legacy" ] && grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]' "$legacy"; then
         mv "$legacy" "$legacy.disabled"
         echo "Renamed $legacy -> $legacy.disabled"
+        log_chg "move" "$legacy" "-> $legacy.disabled"
     fi
 
     mkdir -p "$apt_dir/sources.list.d"
+    log_chg "write" "$deb822" "mirror: $MIRROR ($CODENAME)"
     cat > "$deb822" <<EOF
 Types: deb
 URIs: https://${MIRROR}${repo_path}/
@@ -1248,7 +1573,7 @@ setup_docker_apt_repo() {
     use_apt_proxy
 
     echo "Installing prerequisites (ca-certificates curl gnupg) ..."
-    apt_install ca-certificates curl gnupg
+    log_net "apt install prerequisites" apt_install ca-certificates curl gnupg
 
     mkdir -p "$(dirname "$DOCKER_APT_KEYRING")" "$(dirname "$DOCKER_APT_SOURCES")"
 
@@ -1265,11 +1590,12 @@ setup_docker_apt_repo() {
         fi
     fi
 
-    curl --connect-timeout 5 --max-time 60 -fsSL \
+    log_net "download docker-ce keyring" curl --connect-timeout 5 --max-time 60 -fsSL \
         "https://${mirror}/docker-ce/linux/${repo_os}/gpg" -o "$DOCKER_APT_KEYRING" \
         || die "download failed: https://${mirror}/docker-ce/linux/${repo_os}/gpg (proxy? check apt proxy config)"
     chmod a+r "$DOCKER_APT_KEYRING"
 
+    log_chg "write" "$DOCKER_APT_SOURCES" "repo_os: $repo_os suite: $suite"
     cat > "$DOCKER_APT_SOURCES" <<EOF
 Types: deb
 URIs: https://${mirror}/docker-ce/linux/${repo_os}
@@ -1329,7 +1655,7 @@ do_docker() {
     setup_docker_apt_repo "$MIRROR"
 
     apt_update
-    apt-get install -y docker-ce docker-ce-cli containerd.io \
+    log_net "apt install docker-ce" apt-get install -y docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
@@ -1381,12 +1707,13 @@ k8s_repo() {
     echo "  $base"
     use_apt_proxy
 
-    apt-get install -y gnupg
+    log_net "apt install gnupg" apt-get install -y gnupg
     mkdir -p /etc/apt/keyrings
-    curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
+    log_net "download k8s Release.key" curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
         | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
     chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
 
+    log_chg "write" /etc/apt/sources.list.d/kubernetes.sources "series: $series"
     cat > /etc/apt/sources.list.d/kubernetes.sources <<EOF
 Types: deb
 URIs: $base/
@@ -1411,7 +1738,7 @@ do_k8s() {
     k8s_repo "$series"
 
     apt_update
-    apt-get install -y kubelet kubeadm kubectl cri-tools
+    log_net "apt install kubelet/kubeadm/kubectl" apt-get install -y kubelet kubeadm kubectl cri-tools
     # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -1478,17 +1805,17 @@ do_kernel_update() {
     local metas
     metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
         | grep -E '^linux-(generic|virtual|lowlatency|kvm|aws|gcp|azure|oem)(-hwe-[0-9]{2}\.[0-9]{2})?$' \
-        | sort -u)
+        | LC_ALL=C sort -u)
     if [ -z "$metas" ]; then
         metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
-            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | sort -u)
+            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | LC_ALL=C sort -u)
     fi
     [ -n "$metas" ] || die "no kernel meta package found (unknown kernel variant)"
 
     echo "Upgrading kernel meta package(s): $metas"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
+    log_net "apt install kernel meta packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
     # 固件随内核一起更新（个别系统没有该包，失败忽略）
-    DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware 2>/dev/null || true
+    log_try "apt install linux-firmware" env DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
@@ -1503,7 +1830,7 @@ do_docker_update() {
 
     apt_update
     echo "Upgrading Docker CE packages to latest ..."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+    log_net "apt upgrade docker-ce" env DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
         docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin \
         || die "docker update failed (if Docker was not installed via apt, run 'docker' first)"
@@ -1531,7 +1858,7 @@ do_k8s_update() {
     apt_update
     # 安装时锁了版本：升级前解锁，装完锁回去
     apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
+    log_net "apt upgrade k8s packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
         kubelet kubeadm kubectl cri-tools
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -1613,6 +1940,7 @@ do_containerd_config() {
     backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
     [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
+    log_chg "backup" "$cfg" "-> $backup_dir/"
 
     # 确定 kubeadm 该版本要求的 pause 镜像（如 registry.k8s.io/pause:3.10.2）：
     # containerd 2.x 用 pinned_images.sandbox、1.x 用 sandbox_image；若配置里还是
@@ -1697,7 +2025,7 @@ cni_binaries() {
         echo "[ok] cni binaries already in $dir"
         return 0
     fi
-    apt-get install -y kubernetes-cni >/dev/null
+    log_net "apt install kubernetes-cni" apt-get install -y kubernetes-cni
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries installed -> $dir"
     else
@@ -1750,7 +2078,7 @@ do_init() {
 
     echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
     echo "This downloads ~300 MB of images - takes several minutes."
-    if ! kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
+    if ! log_net "kubeadm init" kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
         echo "[ERROR] kubeadm init failed - diagnostics below" >&2
         dump_kube_init_diag || true
         die "kubeadm init failed; fix the cause above, then run 'sudo bash $0 reset -y' before retrying init"
@@ -1760,11 +2088,11 @@ do_init() {
     local home
     home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
     mkdir -p "$HOME/.kube"
-    cp -a /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    cp -a "$k8s_etc/admin.conf" "$HOME/.kube/config"
     chown "$(id -u):$(id -g)" "$HOME/.kube/config"
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ] && [ -n "$home" ]; then
         sudo -u "${SUDO_USER}" mkdir -p "$home/.kube" 2>/dev/null || true
-        cp -a /etc/kubernetes/admin.conf "$home/.kube/config"
+        cp -a "$k8s_etc/admin.conf" "$home/.kube/config"
         chown -R "${SUDO_USER}:${SUDO_USER}" "$home/.kube"
     fi
 
@@ -1815,7 +2143,7 @@ do_cni() {
     fi
 
     if [ "$plugin" = "flannel" ]; then
-        f=/tmp/kube-flannel.yml
+        f="${K8S_MANIFEST_TMP:-/tmp}/kube-flannel.yml"
         # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
         # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
         local urls=(
@@ -1827,7 +2155,7 @@ do_cni() {
         rm -f "$f"
         for u in "${urls[@]}"; do
             echo "download try: $u"
-            if curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" 2>/dev/null \
+            if log_net "download flannel manifest from $u" curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" \
                 && grep -q '"Network"' "$f"; then
                 ok=1
                 echo "[ok] downloaded from: $u"
@@ -1846,6 +2174,7 @@ do_cni() {
         sed -i \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannel/flannel|g' \
+            -e 's|docker.io/rancher/mirrored-flannel|docker.io/flannel/flannel|g' \
             -e 's|ghcr.io/flannel-io/flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|ghcr.io/flannel-io/flannel|docker.io/flannel/flannel|g' \
             "$f"
@@ -1857,8 +2186,8 @@ do_cni() {
         echo "  kubectl get nodes    # STATUS should become Ready in ~1 min"
         echo "  kubectl get pods -A  # kube-flannel pods should be Running"
     else
-        f=/tmp/calico.yaml
-        curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
+        f="${K8S_MANIFEST_TMP:-/tmp}/calico.yaml"
+        log_net "download calico manifest" curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
             || die "download failed: $CALICO_URL (raw.githubusercontent needs proxy; re-login after setup-proxy.sh)"
         # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
         # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
@@ -1956,6 +2285,8 @@ EOF
 }
 
 main() {
+    log_init setup-deb
+    log_diag_register containerd k8s net
     local action="${1:-help}"
     shift || true
     case "$action" in

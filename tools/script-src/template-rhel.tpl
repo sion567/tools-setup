@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# 防呆：用 sh 调用时（Ubuntu 的 sh 是 dash，不支持数组/shopt 等）自动改用 bash 重跑
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec bash "$0" "$@"
+fi
 # AUTO-GENERATED, DO NOT EDIT. Edit tools/script-src/ and run:
 #   bash tools/gen-setup.sh
 # ============================================================
@@ -40,6 +44,9 @@ VERSION="1.2"
 # >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
 @@RETRY@@
 # <<< RETRY-MODULE-END <<<
+# >>> LOG-MODULE-BEGIN (copied from tools/script-src/log.sh; keep in sync) >>>
+@@LOG@@
+# <<< LOG-MODULE-END <<<
 @@COMMON@@
 @@RHEL@@
 

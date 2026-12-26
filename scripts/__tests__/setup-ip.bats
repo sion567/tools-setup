@@ -387,3 +387,72 @@ EOF
     assert_contains "netplan apply" "$body" "netplan: applies"
     assert_eq 0 "$(printf '%s\n' "$body" | grep -c 'netplan try')" "netplan: no more netplan try"
 }
+
+# 真跑日志不能比 dry-run 少：三个后端的变更动作都进台账，dry-run 不记 [chg]
+@test "t_backend_real_run_logs_changes_dry_run_does_not" {
+    local fn
+    mkdir -p "$BACKUP_DIR" "$TMP_DIR/netplan" "$TMP_DIR/systemd-network"
+    # 变量由被测后端函数读取
+    # shellcheck disable=SC2034
+    STATIC_IP=192.168.1.100 PREFIX=24 GATEWAY=192.168.1.1
+    # shellcheck disable=SC2034
+    DNS_SPACE="223.5.5.5 114.114.114.114"
+    # shellcheck disable=SC2034
+    DNS_YAML="[ 223.5.5.5, 114.114.114.114 ]"
+    # 导出原语换成写临时目录，避免碰真实配置；台账仍由各调用点的 chg_note 打出
+    write_file() { cat > "$TMP_DIR/$(basename "$1")"; }
+    move_to_backup() { :; }
+    stub nmcli <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"GENERAL.CONNECTION device show"*) echo "Wired connection 1" ;;
+esac
+EOF
+    stub ifdown <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub ifup <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub netplan <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub chmod <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    for fn in backend_nmcli backend_netplan backend_ifupdown; do
+        DRY_RUN=1
+        run_fn "$fn"
+        assert_eq 0 "$RC" "$fn dry-run rc"
+        assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c '^\[chg\]')" "$fn dry-run has no [chg] line"
+
+        # shellcheck disable=SC2034
+        DRY_RUN=0
+        run_fn "$fn"
+        assert_eq 0 "$RC" "$fn real run rc"
+        assert_contains "[chg]" "$OUT" "$fn real run records changes"
+    done
+}
+
+# net-guard 的 apply.log 按运行留档，不再每次覆盖（§6-12）
+@test "t_log_apply_log_not_overwritten" {
+    mkdir -p "$NET_GUARD_DIR"
+    demo_change() { echo "first-run-output"; }
+    run_fn net_guard_apply demo_change
+    assert_eq 0 "$RC" "first apply rc"
+    demo_change() { echo "second-run-output"; }
+    run_fn net_guard_apply demo_change
+    assert_eq 0 "$RC" "second apply rc"
+    local rotated
+    rotated=$(cat "$NET_GUARD_DIR"/apply-[0-9]*-[0-9]*-[0-9]*.log 2>/dev/null || true)
+    assert_contains "first-run-output" "$rotated" "the previous run's apply.log is kept"
+    assert_contains "second-run-output" "$(cat "$NET_GUARD_DIR/apply.log")" "latest apply.log is current"
+}

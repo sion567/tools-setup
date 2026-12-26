@@ -1,6 +1,7 @@
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-rhel.sh v$VERSION aborted (exit code $rc) at line $line" >&2
     echo "        failed command: $cmd" >&2
@@ -69,12 +70,21 @@ precheck_load_proxy() {
 
 # ---------- 识别发行版 ----------
 detect_distro() {
-    [ -r /etc/os-release ] || die "/etc/os-release not found"
-    . /etc/os-release
+    local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
+    [ -r "$os_release" ] || die "$os_release not found"
+    # shellcheck disable=SC1090
+    . "$os_release"
     DIST="${ID:-}"
-    case $DIST in
-        rocky|almalinux|rhel|centos|fedora) ;;
-        *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: $DIST ${VERSION_ID:-}" ;;
+    # 能力/血统探测：ID_LIKE 含 rhel/fedora/centos 的衍生版（openEuler/Anolis/麒麟/UOS…）
+    # 与 5 个白名单 ID 等价放行；ID 只用于显示与镜像站选择
+    case " ${ID_LIKE:-} " in
+        *" rhel "*|*" fedora "*|*" centos "*) ;;
+        *)
+            case $DIST in
+                rocky|almalinux|rhel|centos|fedora) ;;
+                *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: $DIST ${VERSION_ID:-}" ;;
+            esac
+            ;;
     esac
     MAJOR="${VERSION_ID%%.*}"
     [[ "$MAJOR" =~ ^[0-9]+$ ]] || die "Cannot parse VERSION_ID"
@@ -149,6 +159,7 @@ do_mirror() {
     cp -a /etc/yum.repos.d "$bdir/" 2>/dev/null || true
     [ -d /usr/share/dnf5/repos.d ] && cp -a /usr/share/dnf5/repos.d "$bdir/" 2>/dev/null || true
     echo "Backed up repo configs -> $bdir"
+    log_chg "backup" /etc/yum.repos.d "-> $bdir"
 
     if [ "$DIST" = "fedora" ]; then
         # Fedora 默认用 metalink；国内镜像统一走 /fedora/...，标准 repo 里
@@ -230,13 +241,13 @@ do_docker() {
 
     echo "Fetching docker-ce repo: $repo_url"
     use_env_proxy
-    curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
+    log_net "download docker-ce repo file" curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
     # 镜像站的 repo 文件已自带指向镜像站的 baseurl，官方文件本来就指官方——无需改写
 
     "$(PKG)" makecache
-    "$(PKG)" install -y docker-ce docker-ce-cli containerd.io \
+    log_net "dnf install docker-ce" "$(PKG)" install -y docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
@@ -284,6 +295,7 @@ k8s_repo() {
     local base="https://pkgs.k8s.io/core:/stable:/v${series}/rpm"
     echo "Kubernetes yum repo (official pkgs.k8s.io, series v$series):"
     echo "  $base"
+    log_chg "write" /etc/yum.repos.d/kubernetes.repo "repo: $repo_url"
     cat > /etc/yum.repos.d/kubernetes.repo <<EOF
 [kubernetes]
 name=Kubernetes
@@ -311,9 +323,9 @@ do_k8s() {
 
     "$(PKG)" makecache
     # exclude 已写在 repo 文件里，装卸都必须显式绕过（dnf5 走 setopt 等价配置）
-    "$(PKG)" install -y kubelet kubeadm kubectl "$(excl_flags)"
+    log_net "dnf install k8s packages" "$(PKG)" install -y kubelet kubeadm kubectl "$(excl_flags)"
     # cri-tools（crictl）：节点上排障第一工具（看 kubelet 管理的容器/静态 Pod）
-    "$(PKG)" install -y cri-tools
+    log_net "dnf install cri-tools" "$(PKG)" install -y cri-tools
     systemctl enable kubelet
 
     echo ""
@@ -337,7 +349,7 @@ do_update() {
     need_root
     detect_distro
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
-    "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
+    log_net "dnf upgrade" "$(PKG)" -y --exclude='kernel*' --exclude='linux-firmware' upgrade
 
     echo ""
     echo "[ok] system packages upgraded (kernel untouched; run 'kernel-update' for kernels)"
@@ -405,7 +417,7 @@ ensure_containerd() {
         echo "containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     else
         echo "containerd not found; installing it ..."
-        if "$(PKG)" install -y containerd >/dev/null 2>&1 \
+        if log_net "dnf install containerd" "$(PKG)" install -y containerd \
             && command -v containerd >/dev/null 2>&1 \
             && containerd_version_ok; then
             echo "[ok] installed containerd from distro repo ($(containerd_version))"
@@ -421,15 +433,15 @@ ensure_containerd() {
     repo_url=$(docker_ce_repo_url)
     echo "Fetching docker-ce repo for containerd.io: $repo_url"
     use_env_proxy
-    curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
+    log_net "download k8s repo file" curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
     "$(PKG)" makecache
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "Removing old distro containerd before installing containerd.io ..."
-        "$(PKG)" remove -y containerd >/dev/null 2>&1 || true
+        log_try "dnf remove containerd" "$(PKG)" remove -y containerd
     fi
-    "$(PKG)" install -y containerd.io
+    log_net "dnf install containerd.io" "$(PKG)" install -y containerd.io
     command -v containerd >/dev/null 2>&1 \
         || die "containerd still not found after installing containerd.io"
     containerd_version_ok \
@@ -479,6 +491,7 @@ do_containerd_config() {
     # 先迁移到 certs.d 再移除，并启用 config_path（2.x 中两者互斥）
     if [ ! -f "$cfg" ]; then
         containerd config default > "$cfg"
+        log_chg "write" "$cfg" "generated default"
     fi
     sed -i -E 's/^[[:space:]]*disabled_plugins[[:space:]]*=.*/disabled_plugins = []/' "$cfg"
     sed -i 's/SystemdCgroup = false/SystemdCgroup = true/g' "$cfg"
@@ -601,7 +614,7 @@ do_init() {
 
     echo "Initializing control plane (images from $IMAGE_REPO, pod CIDR $cidr) ..."
     echo "This downloads ~300 MB of images - takes several minutes."
-    if ! kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
+    if ! log_net "kubeadm init" kubeadm init --image-repository "$IMAGE_REPO" --pod-network-cidr "$cidr" "${extra[@]+${extra[@]}}"; then
         echo "[ERROR] kubeadm init failed - diagnostics below" >&2
         dump_kube_init_diag || true
         die "kubeadm init failed; fix the cause above, then run 'sudo bash $0 reset -y' before retrying init"
@@ -610,11 +623,11 @@ do_init() {
     local home
     home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
     mkdir -p "$HOME/.kube"
-    cp -a /etc/kubernetes/admin.conf "$HOME/.kube/config"
+    cp -a "$k8s_etc/admin.conf" "$HOME/.kube/config"
     chown "$(id -u):$(id -g)" "$HOME/.kube/config"
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ] && [ -n "$home" ]; then
         sudo -u "${SUDO_USER}" mkdir -p "$home/.kube" 2>/dev/null || true
-        cp -a /etc/kubernetes/admin.conf "$home/.kube/config"
+        cp -a "$k8s_etc/admin.conf" "$home/.kube/config"
         chown -R "${SUDO_USER}:${SUDO_USER}" "$home/.kube"
     fi
 
@@ -635,10 +648,11 @@ cni_binaries() {
         echo "[ok] cni binaries already in $dir"
         return 0
     fi
-    "$(PKG)" install -y containernetworking-plugins >/dev/null
+    log_net "dnf install containernetworking-plugins" "$(PKG)" install -y containernetworking-plugins
     # Fedora 的包把插件放在 /usr/libexec/cni，kubelet 默认目录是 /opt/cni/bin
-    if [ -d /usr/libexec/cni ]; then
-        cp -a /usr/libexec/cni/* "$dir/" 2>/dev/null || true
+    local src="${CNI_SRC_DIR:-/usr/libexec/cni}"
+    if [ -d "$src" ]; then
+        cp -a "$src"/* "$dir/" 2>/dev/null || true
     fi
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries installed -> $dir"
@@ -691,7 +705,7 @@ do_cni() {
     fi
 
     if [ "$plugin" = "flannel" ]; then
-        f=/tmp/kube-flannel.yml
+        f="${K8S_MANIFEST_TMP:-/tmp}/kube-flannel.yml"
         # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
         # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
         local urls=(
@@ -703,7 +717,7 @@ do_cni() {
         rm -f "$f"
         for u in "${urls[@]}"; do
             echo "download try: $u"
-            if curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" 2>/dev/null \
+            if log_net "download flannel manifest from $u" curl --connect-timeout 15 --max-time 120 -fsSL "$u" -o "$f" \
                 && grep -q '"Network"' "$f"; then
                 ok=1
                 echo "[ok] downloaded from: $u"
@@ -722,6 +736,7 @@ do_cni() {
         sed -i \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannel/flannel|g' \
+            -e 's|docker.io/rancher/mirrored-flannel|docker.io/flannel/flannel|g' \
             -e 's|ghcr.io/flannel-io/flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
             -e 's|ghcr.io/flannel-io/flannel|docker.io/flannel/flannel|g' \
             "$f"
@@ -731,8 +746,8 @@ do_cni() {
         echo ""
         echo "[ok] flannel applied (pod CIDR $cidr). Verify: kubectl get nodes"
     else
-        f=/tmp/calico.yaml
-        curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
+        f="${K8S_MANIFEST_TMP:-/tmp}/calico.yaml"
+        log_net "download calico manifest" curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
             || die "download failed: $CALICO_URL (needs proxy; check /etc/environment)"
         # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
         # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
@@ -825,6 +840,8 @@ EOF
 }
 
 main() {
+    log_init setup-rhel
+    log_diag_register containerd k8s net
     local action="${1:-help}"
     shift || true
     case "$action" in

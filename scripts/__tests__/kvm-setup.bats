@@ -1137,3 +1137,22 @@ STUB_QEMU_IMG
     [ -e "$VM_DIR/vm1.qcow2" ] || { echo "  FAIL 普通磁盘被误删" >&2; return 1; }
 }
 
+
+# 桥接变更本体要逐步记台账，且只用自包含的 run_chg/chg_note（net_guard_apply 的独立子进程没有日志模块）
+@test "t_bridge_apply_functions_log_changes" {
+    local fn body
+    for fn in _bridge_nmcli_apply _bridge_netplan_apply _unbridge_nmcli_apply _unbridge_netplan_apply; do
+        body=$(declare -f "$fn")
+        assert_contains "run_chg" "$body" "$fn: records changes via the self-contained helper"
+        assert_eq 0 "$(printf '%s\n' "$body" | grep -c 'log_chg\|log_cmd')" \
+            "$fn: no direct log-module calls (detached child has none)"
+    done
+    stub nmcli <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    run_fn _bridge_nmcli_apply ens18 br0 "Wired connection 1" 192.168.1.100/24 192.168.1.1 "223.5.5.5"
+    assert_eq 0 "$RC" "_bridge_nmcli_apply rc"
+    assert_contains "[chg] nmcli add bridge br0 -> rc=0" "$OUT" "bridge creation is recorded"
+    assert_contains "[chg] nmcli up br0 -> rc=0" "$OUT" "bridge activation is recorded"
+}

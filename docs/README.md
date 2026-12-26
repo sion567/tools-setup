@@ -9,6 +9,7 @@ setup-ip.sh / setup-time.sh / setup-proxy.sh / kvm-setup.sh / k8s-ops.sh / 镜�
 > Docker Hub 不可达/离线部署所需的镜像清单与私服配置见 [私服镜像清单.md](私服镜像清单.md)。
 > EC2 / 华为云 / 移动云等云主机的接入判定（家族、提权、网络）见 [云主机接入说明.md](云主机接入说明.md)。
 > kubeadm 集群的版本升级流程与日常维护命令见 [k8s-upgrade-maintenance.md](k8s-upgrade-maintenance.md)。
+> 脚本可移植性 / 日志 / 测试改进计划见 [脚本改进计划-POSIX日志与测试.md](脚本改进计划-POSIX日志与测试.md)。
 
 ## 构建与运行
 
@@ -26,7 +27,7 @@ linux-setup-gui.exe --selftest # 无窗口自检：SSH/SFTP/sudo -S 全链路（
 bash scripts/__tests__/run.sh        # 全部；bash scripts/__tests__/run.sh kvm 只跑文件名含 kvm 的
 ```
 
-13 套 Bats 桩测试（`scripts/__tests__/*.bats`，210 个用例），测的是不碰系统、不联网的纯逻辑与命令拼装，
+27 套 Bats 桩测试（`scripts/__tests__/*.bats`，444 个用例，其中 21 条 `skip` 规格/红测），测的是不碰系统、不联网的纯逻辑与命令拼装，
 覆盖生成物一致性（gen-parity）、装机脚本家族判定/包名/架构/镜像 URL、setup-ip 回滚状态机、
 setup-time/proxy/registry*、k8s-ops、镜像导出/导入/推送/同步，以及 net-guard（setup-ip.sh 与
 kvm-setup.sh 的兜底原语逐字一致——单文件分发不引共享库，改一边忘另一边当场红）。

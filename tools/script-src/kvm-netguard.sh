@@ -1,4 +1,25 @@
 
+# 变更台账一行：net_guard_apply 的独立子进程里没有日志模块，此时只打 [chg] 到 apply.log
+chg_note() { # $1=动作 $2=对象 [结果]
+    (( ${DRY_RUN:-0} )) && return 0
+    if [ "$(declare -F log_chg)" = "log_chg" ]; then
+        log_chg "$@"
+    else
+        local res="${3:-}"
+        if [ -n "$res" ]; then echo "[chg] $1 $2 -> $res"; else echo "[chg] $1 $2"; fi
+    fi
+}
+
+# 真跑：执行并记台账（dry-run 打印「将要做」，真跑打印「做了」）。
+# 自包含：导出给 net_guard_apply 的独立子进程，那里没有日志模块
+run_chg() { # $1=对象说明；其余=命令
+    local what="$1"; shift
+    local rc=0
+    "$@" || rc=$?
+    chg_note "$what" "-> rc=$rc"
+    return "$rc"
+}
+
 # ---------- 改网络的"确认或回滚"兜底（dead man's switch） ----------
 # bridge / unbridge 会把宿主机 IP 在网卡与网桥之间挪，当前 SSH 会话大概率断掉。
 # 这一套兜底与网络后端无关:
@@ -19,11 +40,23 @@ NET_GUARD=-1
 NET_GUARD_SECS=180
 # 变更本体在子进程里跑（见 net_guard_apply）: 这些函数与变量要原样带过去
 # （bridge/unbridge 的变更函数参数全部显式传入，所以只需要备份目录）
-NET_GUARD_EXPORT_FNS=""
+NET_GUARD_EXPORT_FNS="run_chg chg_note"
 NET_GUARD_EXPORT_VARS="BACKUP_DIR"
 
 # 兜底是否开着。只认 1: 未指定时 NET_GUARD 是 -1，(( NET_GUARD )) 会把它当成真
 net_guard_on() { [ "$NET_GUARD" -eq 1 ]; }
+
+# 按运行留档：apply.log / last.log 每次运行前先改名保存，避免上一次的现场被覆盖（§6-12）
+net_guard_rotate_log() { # $1=基础名（apply.log / last.log）
+    local old="$NET_GUARD_DIR/$1" base="${1%.log}" f n=0
+    [ -s "$old" ] || return 0
+    mv "$old" "$NET_GUARD_DIR/$base-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM.log" || log_warn "cannot rotate $old"
+    for f in "$NET_GUARD_DIR/$base"-[0-9]*-[0-9]*.log; do
+        [ -e "$f" ] || continue
+        n=$((n + 1))
+        [ "$n" -le 10 ] || rm -f "$f"
+    done
+}
 
 # 登记一次延时回滚: $1=秒数，stdin=还原脚本正文（bash 片段；自包含，不能引用本脚本的
 # 函数与变量）。还原脚本的输出追加到 $NET_GUARD_DIR/last.log，跑完留 done 标记。
@@ -32,6 +65,7 @@ net_guard_schedule() {
     local secs=$1
     mkdir -p "$NET_GUARD_DIR" 2>/dev/null || true
     chmod 700 "$NET_GUARD_DIR" 2>/dev/null || true
+    net_guard_rotate_log last.log
     rm -f "$NET_GUARD_DIR/confirmed" "$NET_GUARD_DIR/done" "$NET_GUARD_DIR/pid" \
         "$NET_GUARD_DIR/mode" "$NET_GUARD_DIR/last.log"
     {
@@ -88,6 +122,7 @@ net_guard_cancel() {
         pid) [ -f "$NET_GUARD_DIR/pid" ] && kill "$(cat "$NET_GUARD_DIR/pid")" 2>/dev/null || true ;;
     esac
     rm -f "$NET_GUARD_DIR/pid" "$NET_GUARD_DIR/mode"
+    log_chg "cancel rollback" "$NET_GUARD_DIR" "mode=${mode:-none}"
 }
 
 # 登记回滚并打一行标记给 GUI: 看到 ---NET-GUARD--- 就知道有一次待确认的网络变更，
@@ -101,7 +136,7 @@ net_guard_arm() { # $1=target 地址 $2=网卡
 }
 
 # 变更已全部落地: 此后才接受确认
-net_guard_applied() { echo applied > "$NET_GUARD_DIR/state" 2>/dev/null || true; }
+net_guard_applied() { echo applied > "$NET_GUARD_DIR/state" 2>/dev/null || true; log_chg "change applied" "$NET_GUARD_DIR/state"; }
 
 # 把"变更本体"放进不受会话影响的子进程里执行（$1=函数名，其余参数原样传给它）。
 # 桥接把 IP 从网卡挪到网桥的那一刻 SSH 会话就废了，sshd 随后挂断终端，挂断信号会打断
@@ -112,7 +147,8 @@ net_guard_applied() { echo applied > "$NET_GUARD_DIR/state" 2>/dev/null || true;
 net_guard_apply() {
     local fn=$1; shift
     local f="$NET_GUARD_DIR/apply.sh" rc="$NET_GUARD_DIR/apply.rc" log="$NET_GUARD_DIR/apply.log" waited=0
-    rm -f "$rc" "$log"
+    rm -f "$rc"
+    net_guard_rotate_log apply.log
     {
         echo '#!/usr/bin/env bash'
         echo 'set -Eeuo pipefail'

@@ -49,7 +49,7 @@ resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> "CN_URL OFFICIAL_URL" 或单 
     base="https://mirrors.ustc.edu.cn/fedora/releases/$rel/Cloud/$rt/images"
     # 国内镜像必须直连：代理常对 mirrors.* 返回 403；--noproxy '*' 只影响这条 curl
     url=$(curl -s --noproxy '*' --max-time 15 "$base/" 2>/dev/null \
-        | grep -oE "$pat" | sort -uV | tail -1 || true)
+        | grep -oE "$pat" | LC_ALL=C sort -uV | tail -1 || true)
     if [ -n "$url" ]; then
         # 同时给官方候选：国内源真不可达时，create/img-url 有回退目标，不会卡在同一个 403 URL
         cn="$base/$url"
@@ -60,12 +60,12 @@ resolve_fedora_cloud() { # $1=osvar (fedoraNN*) -> "CN_URL OFFICIAL_URL" 或单 
     # 国内源没有（多半是 EOL 或未发布）→ 官方目录结构相同，重定向到官方镜像
     base="https://download.fedoraproject.org/pub/fedora/linux/releases/$rel/Cloud/$rt/images"
     url=$(curl -sL --max-time 20 "$base/" 2>/dev/null \
-        | grep -oE "$pat" | sort -uV | tail -1 || true)
+        | grep -oE "$pat" | LC_ALL=C sort -uV | tail -1 || true)
     if [ -z "$url" ]; then
         # EOL 版本官方 releases/ 只剩空壳 → 归档库（国内无 fedora-archive 镜像，直连官方）
         base="https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/$rel/Cloud/$rt/images"
         url=$(curl -s --max-time 20 "$base/" 2>/dev/null \
-            | grep -oE "$pat" | sort -uV | tail -1 || true)
+            | grep -oE "$pat" | LC_ALL=C sort -uV | tail -1 || true)
     fi
     if [ -n "$url" ]; then
         echo "$base/$url"
@@ -332,7 +332,7 @@ cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
             rel=${rel%%[!0-9]*}
             [ -n "$rel" ] || return 0
             ls -1 "$VM_DIR"/.cache-Fedora-Cloud-Base-Generic-"${rel}"-*.qcow2 2>/dev/null \
-                | sort -V | tail -1 || true
+                | LC_ALL=C sort -V | tail -1 || true
             return 0
             ;;
     esac
@@ -452,7 +452,7 @@ osdb_fedora_max() {
         fi
     fi
     printf '%s\n' "$ids" \
-        | grep -oE 'fedora[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true
+        | grep -oE 'fedora[0-9]+' | grep -oE '[0-9]+' | LC_ALL=C sort -n | tail -1 || true
 }
 
 do_osdb_update() {
@@ -518,7 +518,7 @@ do_osdb_update() {
         # || true：getent 缺失/查不到时 pipefail 会让整条管道非零，set -e 会静默退出
         uh=$(getent passwd "${SUDO_USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)
         uh=${uh:-$HOME}
-        from=$(ls -1 "$uh/$APP_DIR"/osinfo-db-*.tar.xz 2>/dev/null | sort -V | tail -1 || true)
+        from=$(ls -1 "$uh/$APP_DIR"/osinfo-db-*.tar.xz 2>/dev/null | LC_ALL=C sort -V | tail -1 || true)
         [ -n "$from" ] && echo "[info] found local osinfo-db package: $from"
     fi
     if [ -n "$from" ]; then

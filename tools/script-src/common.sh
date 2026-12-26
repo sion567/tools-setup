@@ -23,6 +23,7 @@ fi
 
 die() {
     echo "[ERROR] $*" >&2
+    log_on_die "$@"
     exit 1
 }
 trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
@@ -343,16 +344,23 @@ prepull_pause_image() {
         sys_proxy="${sys_proxy%\"}"; sys_proxy="${sys_proxy#\"}"
         sys_proxy="${sys_proxy%\'}"; sys_proxy="${sys_proxy#\'}"
     fi
+    # no_proxy 同理：基线（RFC1918 / .svc）+ 环境文件里的，pause 指向内网私服时才不会被送进代理
+    local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local" sn=""
+    if [ -r "$ENV_PROXY_FILE" ]; then
+        sn=$(grep -m1 -E '^no_proxy=' "$ENV_PROXY_FILE" || true)
+        sn=$(printf '%s' "${sn#*=}" | tr -d '"\047')
+    fi
+    [ -n "$sn" ] && np="$np,$sn"
     local pull_err="" pull_log="/tmp/setup-pause-pull-$$.log"
     if ! ctr -n k8s.io images inspect "$pause_src" >/dev/null 2>&1; then
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
-            retry_run_to "$pull_log" "pause image pull" \
-                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" \
+            log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
+                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" no_proxy="$np" NO_PROXY="$np" \
                 ctr -n k8s.io images pull "$pause_src" || true
         else
-            retry_run_to "$pull_log" "pause image pull" \
-                ctr -n k8s.io images pull "$pause_src" || true
+            log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
+                env no_proxy="$np" NO_PROXY="$np" ctr -n k8s.io images pull "$pause_src" || true
         fi
         pull_err=$(cat "$pull_log" 2>/dev/null || true)
         rm -f "$pull_log"
@@ -558,7 +566,8 @@ dump_kube_init_diag() {
     crictl ps -a 2>&1 | tail -n 20 >&2 || true
     local pod cid
     for pod in kube-apiserver kube-controller-manager kube-scheduler etcd; do
-        cid=$(crictl ps -a 2>/dev/null | awk -v p="$pod" '$0 ~ p { print $1; exit }') || true
+        # awk 读完全部输入再 END 输出（提前 exit 会让 crictl 收 SIGPIPE 141，pipefail 下中止脚本）
+        cid=$(crictl ps -a 2>/dev/null | awk -v p="$pod" '$0 ~ p && !found { print $1; found = 1 }') || true
         if [ -n "$cid" ]; then
             echo "--- crictl logs $pod (tail) ---" >&2
             crictl logs --tail 20 "$cid" 2>&1 >&2 || true
@@ -605,6 +614,7 @@ do_precheck() {
     echo "Nothing is changed by this step. [fail] items are environment/network/registry problems, not a script bug."
 
     precheck_load_proxy || true
+    log_env_proxy "precheck"
     proxy="${PRECHECK_PROXY:-}"
     if [ -n "$proxy" ]; then
         export http_proxy="$proxy" https_proxy="$proxy"

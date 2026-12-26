@@ -1,0 +1,440 @@
+#!/usr/bin/env bats
+# kubeadm / kubectl 编排的用例（docs/脚本改进计划-POSIX日志与测试.md §4.4）。
+# 背景：init / join / reset / cni 此前只有反向用例（已有集群状态时拒绝 init），正常路径零断言。
+# kubeadm / kubectl / curl 全部是桩：调用记进合并日志 $CALLS，用来断言「跑了什么、什么顺序」；
+# 碰系统的前置函数（sysctl、CNI 二进制、主机名…）换成记日志的桩。
+# 不碰系统、不联网。运行: bash scripts/__tests__/run.sh test_mock_kubeadm
+#
+# 末尾带 skip 的几条是按《升级维护手册》9.2 的目标行为写的规格，9.2 落地时去掉 skip。
+
+source "$BATS_TEST_DIRNAME/bats-helper.sh"
+bats_load_script k8s-ops.sh          # 版本解析 / 升级用例；init / cni / reset 走 foreach_family
+# command -v 只看桩目录
+# shellcheck disable=SC2034
+FAKE_STUBS_ONLY=1
+export CALLS="$TMP_DIR/calls.log"    # 合并调用日志
+NP_BASE="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+
+stub kubeadm <<'EOF'
+#!/usr/bin/env bash
+echo "kubeadm $*" >> "$CALLS"
+env | grep -iE '^no_proxy=' | sort > "$TMP_DIR/kubeadm.noproxy"
+case "$*" in
+    "version -o short") printf 'v%s\n' "${FAKE_KUBEADM_VERSION:-1.37.2}" ;;
+    "config images list"*) cat "$TMP_DIR/kubeadm-images.txt" 2>/dev/null ;;
+    "init --image-repository"*)
+        echo "kubeadm: init stdout"
+        if [ "${FAKE_KUBEADM_INIT_RC:-0}" -ne 0 ]; then
+            echo "[preflight] some fatal error" >&2
+            echo "error execution phase" >&2
+            exit "$FAKE_KUBEADM_INIT_RC"
+        fi
+        mkdir -p "$K8S_ETC_DIR/manifests"
+        : > "$K8S_ETC_DIR/admin.conf"       # 模拟真实副作用：init 成功后才有 admin.conf
+        ;;
+    "token create --print-join-command")
+        echo "kubeadm join 10.0.0.1:6443 --token abc.123 --discovery-token-ca-cert-hash sha256:deadbeef" ;;
+    "reset -f") rm -rf "$K8S_ETC_DIR" ;;
+    "init phase addon all") ;;
+esac
+exit 0
+EOF
+stub kubectl <<'EOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$CALLS"
+case "$*" in
+    *"get ds kube-proxy"*) exit "${FAKE_KUBEPROXY_RC:-0}" ;;
+    "apply -f "*) [ -f "$3" ] || { echo "kubectl: no such file: $3" >&2; exit 1; } ;;
+esac
+exit 0
+EOF
+# CNI 清单下载桩：把夹具写到 -o 指定的文件；FAKE_CURL_FAIL_FIRST / FAKE_CURL_FAIL_ALL 模拟源不可用
+stub curl <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >> "$CALLS"
+out="" prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+case "$*" in
+    *raw.githubusercontent.com*) [ -z "${FAKE_CURL_FAIL_FIRST:-}" ] || exit 22 ;;
+esac
+[ -z "${FAKE_CURL_FAIL_ALL:-}" ] || exit 28
+[ -n "$out" ] && cat "$TMP_DIR/manifest.fixture" > "$out"
+exit 0
+EOF
+stub systemctl <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$CALLS"
+case "$*" in
+    "is-active --quiet firewalld") [ -n "${FAKE_FIREWALLD_ACTIVE:-}" ] ;;
+    *) exit 0 ;;
+esac
+EOF
+stub swapon <<'EOF'
+#!/usr/bin/env bash
+cat "$TMP_DIR/swapon-show" 2>/dev/null || true
+EOF
+
+# 在 bats_load_script 之后调用：把碰系统的前置函数换成往合并日志里记一步的桩
+_init_overrides() {
+    need_root() { :; }
+    verify_containerd_cri() { echo "step: verify_containerd_cri" >> "$CALLS"; return 0; }
+    set_hostname() { echo "step: set_hostname ${1:-}" >> "$CALLS"; }
+    k8s_kernel_sysctl() { echo "step: k8s_kernel_sysctl" >> "$CALLS"; }
+    cni_binaries() { echo "step: cni_binaries" >> "$CALLS"; }
+    disable_swap_permanent() { echo "step: disable_swap_permanent" >> "$CALLS"; }
+    use_apt_proxy() { :; }
+    cluster_pod_cidr() { printf '%s' "${FAKE_CLUSTER_CIDR:-}"; }
+    dump_kube_init_diag() { echo "step: dump_kube_init_diag" >> "$CALLS"; echo "--- crictl pods ---" >&2; }
+}
+
+# ---------------------------------------------------------------- init
+@test "t_kubeadm_init_default_flags" {
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init
+        assert_eq 0 "$RC" "$1: init rc"
+        assert_eq "kubeadm init --image-repository registry.aliyuncs.com/google_containers --pod-network-cidr 10.244.0.0/16" \
+            "$(grep '^kubeadm init ' "$CALLS")" "$1: default flags, no empty argument"
+        assert_contains "[ok] control plane initialized" "$OUT" "$1: success message"
+        assert_eq 1 "$(test -f "$HOME/.kube/config" && echo 1 || echo 0)" "$1: kubeconfig copied from \$k8s_etc for the invoking user"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_custom_flags" {
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init -a 192.168.1.10 -c 10.10.0.0/16 --hostname node-1
+        assert_eq 0 "$RC" "$1: init rc"
+        assert_contains -- "--apiserver-advertise-address 192.168.1.10" "$(grep '^kubeadm init ' "$CALLS")" "$1: -a"
+        assert_contains -- "--pod-network-cidr 10.10.0.0/16" "$(grep '^kubeadm init ' "$CALLS")" "$1: -c"
+        assert_eq "step: set_hostname node-1" "$(grep '^step: set_hostname' "$CALLS")" "$1: --hostname reaches set_hostname"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_runs_with_noproxy" {
+    export no_proxy=localhost NO_PROXY=localhost       # 旧会话：只有 localhost
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        run_fn do_init
+        assert_eq 0 "$RC" "$1: init rc"
+        assert_eq "no_proxy=$NP_BASE" "$(grep '^no_proxy=' "$TMP_DIR/kubeadm.noproxy")" "$1: kubeadm sees the full no_proxy baseline"
+        assert_eq "NO_PROXY=$NP_BASE" "$(grep '^NO_PROXY=' "$TMP_DIR/kubeadm.noproxy")" "$1: upper-case variant too"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_refuses_existing_state" {
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        mkdir -p "$K8S_ETC_DIR"; : > "$K8S_ETC_DIR/admin.conf"
+        : > "$CALLS"
+        run_fn do_init
+        assert_eq 1 "$RC" "$1: refuses"
+        assert_contains "existing control-plane state found" "$ERR" "$1: explains"
+        assert_eq "" "$(grep '^kubeadm init ' "$CALLS")" "$1: kubeadm init never runs"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_swap_requires_flag" {
+    printf '/swapfile file 2G 0B -1 /swapfile\n' > "$TMP_DIR/swapon-show"
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init
+        assert_eq 1 "$RC" "$1: swap on + no flag -> refuses"
+        assert_contains "swap is ON" "$ERR" "$1: says why"
+        assert_eq "" "$(grep '^kubeadm init ' "$CALLS")" "$1: kubeadm init not attempted"
+        rm -rf "$K8S_ETC_DIR"; : > "$CALLS"
+        run_fn do_init --disable-swap
+        assert_eq 0 "$RC" "$1: with the flag init proceeds"
+        assert_eq "step: disable_swap_permanent" "$(grep '^step: disable_swap' "$CALLS")" "$1: swap is turned off first"
+        assert_eq 1 "$(grep -c '^kubeadm init ' "$CALLS")" "$1: then init runs"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_failure_dumps_diagnostics" {
+    export FAKE_KUBEADM_INIT_RC=1
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init
+        assert_eq 1 "$RC" "$1: init rc"
+        assert_contains "error execution phase" "$ERR" "$1: kubeadm's own stderr is not hidden"
+        assert_contains "[ERROR] kubeadm init failed - diagnostics below" "$ERR" "$1: announces diagnostics"
+        assert_contains "--- crictl pods ---" "$ERR" "$1: diagnostics collected"
+        assert_contains "reset -y" "$ERR" "$1: tells how to retry"
+        assert_contains "step: dump_kube_init_diag" "$(cat "$CALLS")" "$1: diag hook ran"
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_preflight_before_kubeadm" {
+    # 「半好半坏」那次的回归：内核参数、CNI 二进制必须在 kubeadm init 之前就位
+    # （rhel 的 CNI 二进制在 k8s 安装步骤里做，do_init 里没有这一步）
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init
+        assert_eq 0 "$RC" "$1: init rc"
+        local init_line sys_line cni_line
+        init_line="$(grep -n '^kubeadm init ' "$CALLS" | cut -d: -f1)"
+        sys_line="$(grep -n '^step: k8s_kernel_sysctl' "$CALLS" | cut -d: -f1)"
+        assert_eq 1 "$(( ${sys_line:-999} < ${init_line:-0} ))" "$1: kernel sysctl before kubeadm init"
+        if [ "$1" = setup-deb.sh ]; then
+            cni_line="$(grep -n '^step: cni_binaries' "$CALLS" | cut -d: -f1)"
+            assert_eq 1 "$(( ${cni_line:-999} < ${init_line:-0} ))" "setup-deb.sh: CNI binaries before kubeadm init"
+        fi
+    }
+    foreach_family _chk_init
+}
+
+@test "t_kubeadm_init_rhel_guards_die_without_flags" {
+    export FAKE_FIREWALLD_ACTIVE=1
+    _chk_init() {
+        _init_overrides
+        export HOME="$TMP_DIR/home" K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        : > "$CALLS"
+        run_fn do_init
+        if [ "$1" = setup-rhel.sh ]; then
+            assert_eq 1 "$RC" "rhel: active firewalld without --disable-firewall refuses"
+            assert_contains "firewalld is ACTIVE" "$ERR" "rhel: explains"
+            rm -rf "$K8S_ETC_DIR"; : > "$CALLS"
+            run_fn do_init --disable-firewall
+            assert_eq 0 "$RC" "rhel: --disable-firewall proceeds"
+            assert_contains "systemctl disable --now firewalld" "$(cat "$CALLS")" "rhel: firewalld disabled first"
+        else
+            assert_eq 0 "$RC" "deb: has no firewalld step, init proceeds"
+        fi
+    }
+    foreach_family _chk_init
+}
+
+# ---------------------------------------------------------------- join / reset
+@test "t_kubeadm_join_prints_command" {
+    _chk_join() {
+        need_root() { :; }
+        run_fn do_join
+        assert_eq 0 "$RC" "$1: rc"
+        assert_contains "Run this ON EACH WORKER node" "$OUT" "$1: says where to run it"
+        assert_contains "kubeadm join 10.0.0.1:6443 --token abc.123" "$OUT" "$1: join command printed verbatim"
+    }
+    foreach_family _chk_join
+}
+
+@test "t_kubeadm_reset_confirmation_matrix" {
+    _chk_reset() {
+        need_root() { :; }
+        export K8S_ETC_DIR="$TMP_DIR/k8s-etc-$1"
+        mkdir -p "$K8S_ETC_DIR"; : > "$K8S_ETC_DIR/admin.conf"
+        : > "$CALLS"
+        run_fn do_reset                     # stdin 不是终端、没有 -y
+        assert_eq 1 "$RC" "$1: refuses without -y"
+        assert_contains "Non-interactive; add -y to confirm" "$ERR" "$1: explains"
+        assert_eq "" "$(grep 'kubeadm reset' "$CALLS")" "$1: kubeadm reset not called"
+        run_fn do_reset -y
+        assert_eq 0 "$RC" "$1: -y runs"
+        assert_eq "kubeadm reset -f" "$(grep 'kubeadm reset' "$CALLS")" "$1: exactly 'kubeadm reset -f'"
+    }
+    foreach_family _chk_reset
+}
+
+# ---------------------------------------------------------------- CNI
+_FLANNEL_FIXTURE='apiVersion: v1
+kind: Namespace
+metadata:
+  name: kube-flannel
+---
+  net-conf.json: |
+    {
+      "Network": "10.244.0.0/16",
+      "Backend": {
+        "Type": "vxlan"
+      }
+    }
+---
+        image: docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin:v1.5.1
+---
+        image: docker.io/rancher/mirrored-flannelcni-flannel:v0.25.1
+---
+        image: docker.io/rancher/mirrored-flannel:v0.26.7
+---
+        image: ghcr.io/flannel-io/flannel-cni-plugin:v1.5.1
+---
+        image: ghcr.io/flannel-io/flannel:v0.26.7
+'
+_CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
+#   value: "192.168.0.0/16"
+        image: docker.io/calico/node:v3.33.0
+'
+
+@test "t_kubeadm_cni_flannel_rewrites_both_image_generations" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel -c 10.244.0.0/16
+        assert_eq 0 "$RC" "$1: cni rc"
+        local f="$K8S_MANIFEST_TMP/kube-flannel.yml"
+        assert_grep_count 'image: docker.io/flannel/flannel-cni-plugin:v1.5.1$' "$f" 2 "$1: cni-plugin images -> flannel/flannel-cni-plugin"
+        assert_grep_count 'image: docker.io/flannel/flannel:v0.26.7$' "$f" 2 "$1: flannel images -> flannel/flannel (not truncated by the prefix rule)"
+        assert_grep_count 'image: docker.io/flannel/flannel:v0.25.1$' "$f" 1 "$1: the old mirrored-flannelcni-flannel name is rewritten too"
+        assert_eq 0 "$(grep -c 'rancher/mirrored\|ghcr.io/flannel-io' "$f")" "$1: no upstream reference left"
+        assert_eq 1 "$(grep -c '"Network": "10.244.0.0/16"' "$f")" "$1: network kept"
+        assert_eq "kubectl apply -f $f" "$(grep '^kubectl apply' "$CALLS")" "$1: applies the rewritten file"
+    }
+    foreach_family _chk_cni
+}
+
+@test "t_kubeadm_cni_flannel_cidr_from_cluster" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    export FAKE_CLUSTER_CIDR=10.33.0.0/16
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq 0 "$RC" "$1: cni rc"
+        assert_eq 1 "$(grep -c '"Network": "10.33.0.0/16"' "$K8S_MANIFEST_TMP/kube-flannel.yml")" "$1: -c not given -> cluster pod CIDR"
+        assert_eq "" "$(printf '%s\n' "$OUT" | sed -n '/differs from cluster pod CIDR/p')" "$1: no mismatch warning"
+        rm -f "$K8S_MANIFEST_TMP/kube-flannel.yml"; : > "$CALLS"
+        run_fn do_cni flannel -c 10.99.0.0/16
+        assert_contains "[warn] -c 10.99.0.0/16 differs from cluster pod CIDR 10.33.0.0/16" "$OUT" "$1: explicit -c differing from the cluster warns"
+    }
+    foreach_family _chk_cni
+}
+
+@test "t_kubeadm_cni_source_fallback" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    export FAKE_CURL_FAIL_FIRST=1
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq 0 "$RC" "$1: cni rc with the first source timing out"
+        assert_eq 2 "$(grep -c '^curl ' "$CALLS")" "$1: two sources tried"
+        assert_contains "[ok] downloaded from: https://gitee.com/mirrors/flannel/raw/master/Documentation/kube-flannel.yml" "$OUT" "$1: second source used"
+    }
+    foreach_family _chk_cni
+    export FAKE_CURL_FAIL_ALL=1
+    unset FAKE_CURL_FAIL_FIRST
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq 1 "$RC" "$1: all sources down -> die"
+        assert_contains "download failed: all flannel manifest sources unreachable" "$ERR" "$1: explains"
+        assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
+    }
+    foreach_family _chk_cni
+}
+
+@test "t_kubeadm_cni_calico_pool_cidr" {
+    printf '%s' "$_CALICO_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni calico -c 10.10.0.0/16
+        assert_eq 0 "$RC" "$1: cni rc"
+        local f="$K8S_MANIFEST_TMP/calico.yaml"
+        assert_grep_count '^ *- name: CALICO_IPV4POOL_CIDR$' "$f" 1 "$1: pool CIDR block uncommented"
+        assert_grep_count '^ *value: "10.10.0.0/16"$' "$f" 1 "$1: pool CIDR = pod CIDR"
+        assert_eq "" "$(grep '^kubeadm init ' "$CALLS")" "$1: calico path does not touch kubeadm"
+    }
+    foreach_family _chk_cni
+}
+
+@test "t_kubeadm_cni_addon_backfill_only_when_kube_proxy_missing" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    export FAKE_KUBEPROXY_RC=1
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq 0 "$RC" "$1: cni rc"
+        assert_contains "kubeadm init phase addon all" "$(cat "$CALLS")" "$1: kube-proxy missing -> addon phase"
+        export FAKE_KUBEPROXY_RC=0
+        rm -f "$K8S_MANIFEST_TMP/kube-flannel.yml"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq "" "$(grep 'init phase addon' "$CALLS")" "$1: kube-proxy present -> no addon phase"
+    }
+    foreach_family _chk_cni
+}
+
+# ---------------------------------------------------------------- 版本解析 / 升级（k8s-ops.sh）
+stub apt-get <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+stub apt-cache <<'EOF'
+#!/usr/bin/env bash
+echo "   kubeadm | ${FAKE_APT_KUBEADM:-1.37.2-1.1} | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages"
+echo "   kubeadm | 1.37.1-1.1 | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages"
+EOF
+stub dnf <<'EOF'
+#!/usr/bin/env bash
+echo "Available Packages"
+echo "kubeadm.x86_64            ${FAKE_DNF_KUBEADM:-1.37.2-150500.1.1}            kubernetes"
+EOF
+
+@test "t_kubeadm_series_version_parsing" {
+    # shellcheck disable=SC2034
+    PKG=apt
+    run_fn resolve_series_version 1.37
+    assert_eq "1.37.2 1.37.2-1.1" "$OUT" "apt: upstream version + full package version"
+    PKG=dnf
+    run_fn resolve_series_version 1.37
+    assert_eq "1.37.2 1.37.2-150500.1.1" "$OUT" "dnf: distro suffix stripped for kubeadm"
+}
+
+@test "t_kubeadm_series_version_strips_apt_epoch" {
+    # 回归（升级维护手册 9.1 第二行）：apt-cache 带 epoch 时，传给 kubeadm upgrade apply 的版本不能带 "1:"
+    # shellcheck disable=SC2034
+    PKG=apt
+    export FAKE_APT_KUBEADM=1:1.38.2-1.1
+    run_fn resolve_series_version 1.38
+    assert_eq "1.38.2 1:1.38.2-1.1" "$OUT" "apt epoch stripped from the upstream version, kept for the package version"
+    unset FAKE_APT_KUBEADM
+}
+
+@test "t_kubeadm_upgrade_already_latest" {
+    # shellcheck disable=SC2034
+    PKG=apt
+    run_fn resolve_upgrade_target ""
+    assert_eq 0 "$RC" "already at the latest patch -> exit 0"
+    assert_contains "using current series: v1.37" "$OUT" "series defaults to the running one"
+    assert_eq "[STATUS] skipped" "$(printf '%s\n' "$OUT" | sed -n '$p')" "reports skipped (last line, as the GUI reads it)"
+}
+
+@test "t_kubeadm_upgrade_no_package_for_series" {
+    # shellcheck disable=SC2034
+    PKG=apt
+    export FAKE_APT_KUBEADM=1.36.2-1.1          # 仓库里只剩 1.36 / 1.37
+    run_fn resolve_upgrade_target 1.30
+    assert_eq 1 "$RC" "no package -> die"
+    assert_contains "no package found for series v1.30 (pkgs.k8s.io keeps only the last 3 minors)" "$ERR" "explains the 3-minor window"
+}
+
+# ---- 以下按《升级维护手册》9.2 的目标行为占位：落地时把断言写全、去掉 skip（规格见改进文档 §7.2 / §7.3）----
+@test "t_kubeadm_install_pkgs_unlock_scope" { skip "手册 9.2 P1-3：只解锁本次实际安装的包，去掉 --allow-change-held-packages"; }
+@test "t_kubeadm_upgrade_control_sequence" { skip "手册 9.2 P1-1：仅首控制面校验 → precheck → etcd 备份 → … → hold"; }
+@test "t_upgrade_node_role_order" { skip "手册 9.2 P1-1：控制面 / Worker 各自的顺序，默认 drain"; }
+@test "t_upgrade_target_refuses_downgrade_and_minor_skip" { skip "改进文档 §7.3-4：装包之前拒绝降级和跳 minor"; }
+@test "t_k8s_update_refuses_minor_bump" { skip "改进文档 §7.3-3：k8s-update -k <新系列> 不能跨 minor"; }

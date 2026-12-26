@@ -8,11 +8,13 @@ BACKUP_DIR="/var/backups/kvm-config/$TS"
 
 die() {
     echo "[ERROR] $*" >&2
+    log_on_die "$@"
     exit 1
 }
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] kvm-setup.sh v$VERSION aborted (exit code $rc) at line $line" >&2
     echo "        failed command: $cmd" >&2
