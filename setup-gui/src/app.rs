@@ -397,6 +397,8 @@ pub(crate) struct App {
     /// machine_id -> true = 失败即停（默认）；false = 失败继续
     queue_nofail: BTreeMap<String, bool>,
     pub continue_on_fail: bool,
+    /// 连跑队列全部完成后自动补一次「探测 + 连通性体检」（刷新徽标/现状）
+    pub auto_detect_after_queue: bool,
     pub log_view_machine: Option<String>,
     /// KVM 操作完成后待刷新虚拟机清单（等该机器作业清零后触发）
     pub kvm_refresh_after: bool,
@@ -625,6 +627,7 @@ impl App {
             run_queue: Default::default(),
             queue_nofail: Default::default(),
             continue_on_fail: false,
+            auto_detect_after_queue: false,
             log_view_machine: None,
             kvm_refresh_after: false,
             net_guards: Default::default(),
@@ -1096,6 +1099,10 @@ impl App {
                 self.run_queue.remove(machine_id);
                 self.queue_nofail.remove(machine_id);
                 self.finish_batch_if_idle();
+                // 整条队列跑完（非中途失败）后按需自动补一次探测
+                if self.auto_detect_after_queue {
+                    self.launch_step(machine_id, builtin::NATIVE_DETECT);
+                }
             }
         }
     }
@@ -1607,16 +1614,23 @@ impl App {
             crate::history::S_OK | crate::history::S_CHANGED | crate::history::S_SKIPPED
         );
 
-        // join 预检常见失败是 worker 漏跑「节点准备」：在日志里给出下一步动作
-        if !success
-            && step_tag == builtin::NATIVE_JOIN_WORKER
-            && out_text.contains("ip_forward")
-        {
-            self.push_log(
-                &mid,
-                "[warn] ip_forward is not 1 on this worker: run the worker's \"节点准备 (hostname/swap/内核)\" step first (sets overlay/br_netfilter, ip_forward=1 and CNI binaries), then retry join\n",
-            );
-            self.toast("worker 缺少节点准备：先跑「节点准备 (hostname/swap/内核)」再重试 join");
+        // join 预检常见失败：① worker 漏跑「节点准备」；② 上次 join 被超时/强杀截断，
+        // 残留 kubelet.conf / bootstrap-kubelet.conf / ca.crt。都在日志里给出下一步动作
+        if !success && step_tag == builtin::NATIVE_JOIN_WORKER {
+            if out_text.contains("ip_forward") {
+                self.push_log(
+                    &mid,
+                    "[warn] ip_forward is not 1 on this worker: run the worker's \"节点准备 (hostname/swap/内核)\" step first (sets overlay/br_netfilter, ip_forward=1 and CNI binaries), then retry join\n",
+                );
+                self.toast("worker 缺少节点准备：先跑「节点准备 (hostname/swap/内核)」再重试 join");
+            }
+            if out_text.contains("already exists") {
+                self.push_log(
+                    &mid,
+                    "[warn] leftover kubeadm join state (kubelet.conf / bootstrap-kubelet.conf / ca.crt): run 'kubeadm reset -f' on this worker before retrying join\n",
+                );
+                self.toast("join 有残留：先执行 kubeadm reset -f 再重新加入集群");
+            }
         }
 
         if success {

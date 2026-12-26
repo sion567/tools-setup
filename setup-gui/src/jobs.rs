@@ -99,6 +99,15 @@ impl JobManager {
         }
     }
 
+    /// 取消所有机器上的全部运行中作业（顶栏全局停止入口）
+    pub fn cancel_all(&self) {
+        if let Ok(g) = self.handles.lock() {
+            for h in g.values() {
+                h.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// 取消单个作业（控制台断开等）
     pub fn cancel_job(&self, job_id: u64) {
         if let Ok(g) = self.handles.lock() {

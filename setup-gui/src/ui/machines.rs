@@ -335,14 +335,14 @@ fn machine_row(
             ));
         }
         if ui
-            .small_button("删除")
+            .small_button("移除")
             .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身；销毁虚拟机本体请到 KVM 管理页")
             .clicked()
         {
             app.confirm = Some(crate::app::ConfirmDialog {
-                title: format!("删除机器 {}", m.name),
+                title: format!("移除机器 {}", m.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", m.display()),
-                yes_label: "删除".into(),
+                yes_label: "移除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(m.id.clone()),
             });
         }
@@ -451,14 +451,14 @@ fn render_machine_child(
             crate::ui::kvm::sync_host_from_selected(app);
         }
         if ui
-            .small_button("删除")
+            .small_button("移除")
             .on_hover_text("仅从本工具机器列表移除登记，不影响远程机器本身（销毁虚拟机本体请到 KVM 管理页该 VM 行）")
             .clicked()
         {
             app.confirm = Some(crate::app::ConfirmDialog {
-                title: format!("删除机器 {}", c.name),
+                title: format!("移除机器 {}", c.name),
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", c.display()),
-                yes_label: "删除".into(),
+                yes_label: "移除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(c.id.clone()),
             });
         }
@@ -580,7 +580,7 @@ fn vm_child_row(
         if ui
             .selectable_label(false, vm.name.as_str())
             .on_hover_text(format!(
-                "{} · {} {}（点击打开 KVM 管理页：快照/克隆/删除等完整操作）",
+                "{} · {} {}（点击打开 KVM 管理页：快照/克隆/销毁等完整操作）",
                 vm.state,
                 vm.name,
                 if vm.ip.is_empty() { "无 IP".into() } else { vm.ip.clone() }

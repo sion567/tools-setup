@@ -7,7 +7,7 @@ bats_load_script setup-rhel.sh
 
 export FAKE_DNF_VERSION
 FAKE_ONLY=1
-FAKE_CMDS="dnf"
+FAKE_CMDS="dnf hostnamectl ip"
 # FAKE_ONLY 清空时让 command -v 只看桩目录，不暴露宿主机的真实 containerd/dnf
 # 限制 command -v 只看桩目录，供被测脚本读取
 # shellcheck disable=SC2034
@@ -156,12 +156,22 @@ EOF
 stub_host_tools() {
     stub hostname <<'EOF'
 #!/usr/bin/env bash
-echo "${FAKE_HOSTNAME:-localhost}"
+if [ $# -gt 0 ]; then echo "$1" > "$TMP_DIR/fake_hostname"; exit 0; fi
+cat "$TMP_DIR/fake_hostname" 2>/dev/null || echo "${FAKE_HOSTNAME:-localhost}"
 EOF
     stub hostnamectl <<'EOF'
 #!/usr/bin/env bash
 echo "hostnamectl $*" >> "$TMP_DIR/hostnamectl.log"
+if [ "$1" = "set-hostname" ]; then echo "$2" > "$TMP_DIR/fake_hostname"; fi
 EOF
+    stub ip <<'EOF'
+#!/usr/bin/env bash
+echo "default via 192.168.122.1 dev eth0 src 192.168.122.79"
+EOF
+    export HOSTS_FILE="$TMP_DIR/hosts"
+    export HOSTNAME_FILE="$TMP_DIR/hostname"
+    printf '127.0.0.1 localhost localhost.localdomain\n' > "$HOSTS_FILE"
+    rm -f "$TMP_DIR/fake_hostname" "$TMP_DIR/hostnamectl.log" "$HOSTNAME_FILE"
 }
 
 @test "t_set_hostname_empty_is_noop" {
@@ -190,6 +200,78 @@ EOF
     run_fn set_hostname "Bad_Name"
     assert_eq 1 "$RC" "非法主机名退出非 0"
     assert_contains "lowercase DNS name" "$ERR" "非法主机名给出原因"
+}
+
+@test "t_set_hostname_adds_self_hosts_entry_idempotently" {
+    stub_host_tools
+    FAKE_HOSTNAME=localhost run_fn set_hostname worker1
+    assert_eq 0 "$RC" "改名成功"
+    assert_contains "192.168.122.79 worker1" "$(cat "$HOSTS_FILE")" "写入本机自解析"
+    run_fn set_hostname worker1
+    assert_eq 1 "$(grep -c '^192.168.122.79 worker1$' "$HOSTS_FILE")" "重复执行不追加重复行"
+}
+
+@test "t_set_hostname_preserves_manual_hosts_entry" {
+    stub_host_tools
+    printf '192.168.122.80 worker1\n' >> "$HOSTS_FILE"
+    FAKE_HOSTNAME=localhost run_fn set_hostname worker1
+    assert_eq 0 "$RC" "改名成功"
+    assert_eq 0 "$(grep -c '^192.168.122.79 worker1$' "$HOSTS_FILE" || true)" "已有手工解析不覆盖"
+}
+
+@test "t_set_hostname_falls_back_when_hostnamectl_fails" {
+    stub_host_tools
+    stub hostnamectl <<'EOF'
+#!/usr/bin/env bash
+echo "hostnamectl $*" >> "$TMP_DIR/hostnamectl.log"
+echo "Failed to set hostname: D-Bus unavailable" >&2
+exit 1
+EOF
+    FAKE_HOSTNAME=localhost run_fn set_hostname worker1
+    assert_eq 0 "$RC" "hostnamectl 失败时回退仍成功"
+    assert_contains "falling back" "$ERR" "提示回退原因"
+    assert_eq "worker1" "$(cat "$HOSTNAME_FILE")" "回退写入 /etc/hostname（测试路径）"
+    assert_contains "set-hostname worker1" "$(cat "$TMP_DIR/hostnamectl.log")" "仍先尝试 hostnamectl"
+}
+
+@test "t_hosts_add_syncs_and_idempotent" {
+    stub_root_id
+    stub_host_tools
+    run_fn do_hosts_add '192.168.122.79 k8s-master' '192.168.122.80 k8s-worker1'
+    assert_eq 0 "$RC" "hosts-add 成功"
+    assert_contains "192.168.122.79 k8s-master" "$(cat "$HOSTS_FILE")" "写入 master 映射"
+    assert_contains "192.168.122.80 k8s-worker1" "$(cat "$HOSTS_FILE")" "写入 worker 映射"
+    assert_contains "127.0.0.1 localhost" "$(cat "$HOSTS_FILE")" "保留 localhost 行"
+    run_fn do_hosts_add '192.168.122.79 k8s-master' '192.168.122.80 k8s-worker1'
+    assert_eq 1 "$(grep -c '^192.168.122.79 k8s-master$' "$HOSTS_FILE")" "重复执行不追加重复行"
+}
+
+@test "t_hosts_add_accepts_multiline_block" {
+    stub_root_id
+    stub_host_tools
+    run_fn do_hosts_add $'192.168.122.79 k8s-master\n192.168.122.80 k8s-worker1'
+    assert_eq 0 "$RC" "整段多行文本成功"
+    assert_contains "192.168.122.79 k8s-master" "$(cat "$HOSTS_FILE")" "写入 master 映射"
+    assert_contains "192.168.122.80 k8s-worker1" "$(cat "$HOSTS_FILE")" "写入 worker 映射"
+}
+
+@test "t_hosts_add_replaces_stale_mapping" {
+    stub_root_id
+    stub_host_tools
+    printf '127.0.1.1 k8s-master\n192.168.122.99 k8s-worker1\n' >> "$HOSTS_FILE"
+    run_fn do_hosts_add '192.168.122.79 k8s-master' '192.168.122.80 k8s-worker1'
+    assert_eq 0 "$RC" "hosts-add 成功"
+    assert_eq 0 "$(grep -c '^127.0.1.1 k8s-master$' "$HOSTS_FILE" || true)" "移除过期的 127.0.1.1 自解析"
+    assert_eq 0 "$(grep -c '^192.168.122.99 k8s-worker1$' "$HOSTS_FILE" || true)" "移除旧 IP 映射"
+    assert_eq 1 "$(grep -c '^192.168.122.79 k8s-master$' "$HOSTS_FILE")" "写入新 master 映射"
+}
+
+@test "t_hosts_add_rejects_invalid" {
+    stub_root_id
+    stub_host_tools
+    run_fn do_hosts_add '192.168.122.79 Bad_Name'
+    assert_eq 1 "$RC" "非法主机名退出非 0"
+    assert_contains "invalid hostname" "$ERR" "给出原因"
 }
 
 @test "t_disable_swap_permanent_already_off" {

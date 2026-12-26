@@ -179,6 +179,60 @@ fn member_matches_filter(m: &Machine, filter: &str) -> bool {
         || m.role.label().to_lowercase().contains(&f)
 }
 
+/// 机器在 K8s 里的 Node 名：优先节点准备 / init 里填的主机名，
+/// 否则按 GUI 动态默认规则取机器名（仅合法小写 DNS 名才用）
+pub(crate) fn node_name_of(m: &Machine) -> String {
+    let explicit = m
+        .params
+        .get("k8s-node-prep")
+        .and_then(|p| p.get("hostname"))
+        .or_else(|| m.params.get("init").and_then(|p| p.get("hostname")))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    match explicit {
+        Some(s) => s.to_string(),
+        None => crate::steps::dynamic_param_default(m, "init", "hostname").unwrap_or_default(),
+    }
+}
+
+fn is_ip_literal(s: &str) -> bool {
+    let s = s.trim();
+    if s.contains(':') {
+        return true;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 所属集群全部成员的 /etc/hosts 映射行（每行 "<IP> <Node 名>"）。
+/// IP 优先取探测到的主 IP，其次取纯 IP 字面量的 SSH host；无法推断的跳过。
+pub(crate) fn cluster_hosts_entries(
+    state: &crate::model::AppState,
+    cluster_id: Option<&str>,
+) -> String {
+    let Some(cid) = cluster_id else { return String::new() };
+    let mut out = Vec::new();
+    for m in &state.machines {
+        if m.cluster_id.as_deref() != Some(cid) {
+            continue;
+        }
+        let probe_ip = m.probe.as_ref().map(|p| p.primary_ip.trim()).unwrap_or("");
+        let ip = if is_ip_literal(probe_ip) {
+            probe_ip
+        } else if is_ip_literal(&m.host) {
+            m.host.trim()
+        } else {
+            continue;
+        };
+        let node = node_name_of(m);
+        if node.is_empty() || node == "localhost" {
+            continue;
+        }
+        out.push(format!("{ip} {node}"));
+    }
+    out.join("\n")
+}
+
 /// 「查看节点状态」命令：在控制面执行 `kubectl get nodes -o wide`；
 /// only_selected=true 时用 awk 只保留表头与选中机器对应的节点行，
 /// 匹配选中机器的 host（IP/主机名）、node-prep/init 里填的 Node 名，
@@ -189,15 +243,9 @@ fn k8s_nodes_cmd(only_selected: bool, m: &Machine) -> String {
         return base.to_string();
     }
     let host = m.host.trim();
-    let node = m
-        .params
-        .get("k8s-node-prep")
-        .and_then(|p| p.get("hostname"))
-        .or_else(|| m.params.get("init").and_then(|p| p.get("hostname")))
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let node = node_name_of(m);
     let host_q = crate::util::shell_quote(host);
-    let node_q = crate::util::shell_quote(node);
+    let node_q = crate::util::shell_quote(&node);
     format!(
         "{base} | awk -v host={host_q} -v node={node_q} \
          'NR==1 {{ print; next }} \
@@ -772,6 +820,31 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
+                        .button(format!("下发集群 hosts 解析（{}台）", members.len()))
+                        .on_hover_text(
+                            "按集群成员自动生成 <IP> <Node 名> 映射，幂等写入每台机器的 /etc/hosts\
+                             （改前备份；init/节点准备只补本机自解析，本按钮补齐跨节点互认）",
+                        )
+                        .clicked()
+                    {
+                        let entries = cluster_hosts_entries(&app.state, Some(&cluster.id));
+                        let ids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
+                        if entries.is_empty() {
+                            app.toast("无法推导集群 hosts 映射：请先探测成员主 IP，并为每台机器设置合法主机名");
+                        } else {
+                            for id in &ids {
+                                if let Some(mm) = app.state.machine_mut(id) {
+                                    mm.params
+                                        .entry("k8s-hosts".into())
+                                        .or_default()
+                                        .insert("entries".into(), entries.clone());
+                                }
+                                app.launch_step(id, "k8s-hosts");
+                            }
+                            app.toast(format!("已对 {} 台机器下发 /etc/hosts 解析", ids.len()));
+                        }
+                    }
+                    if ui
                         .button(format!("一键 join 全部 worker（{}台）", workers.len()))
                         .on_hover_text(
                             "join 前置：master Ready（kubectl get nodes）+ 每台 worker 已跑「节点准备」\
@@ -1138,8 +1211,9 @@ mod tests {
     use crate::model::{Cluster, Group, Machine, Role};
 
     use super::{
-        apply_membership, apply_reset_progress, clear_progress_before_init, default_cluster_idx_of,
-        import_candidates, k8s_nodes_cmd, member_matches_filter, members_ordered, selected_member,
+        apply_membership, apply_reset_progress, clear_progress_before_init, cluster_hosts_entries,
+        default_cluster_idx_of, import_candidates, k8s_nodes_cmd, member_matches_filter,
+        members_ordered, node_name_of, selected_member,
     };
     use std::collections::BTreeSet;
 
@@ -1385,5 +1459,33 @@ mod tests {
         assert!(k8s_batch_disabled_reason("join-worker", true).is_none());
         assert!(k8s_batch_disabled_reason("kops-upgrade-node", true).is_some());
         assert!(k8s_batch_steps_for_role(Role::Standalone).is_empty());
+    }
+
+    #[test]
+    fn cluster_hosts_entries_builds_cluster_mappings() {
+        let mut st = crate::model::AppState::default();
+        let mut cp = m("k8s-master", Role::ControlPlane, None, Some("c1"));
+        cp.host = "192.168.122.79".into();
+        cp.probe = Some(crate::model::ProbeReport {
+            primary_ip: "192.168.122.79".into(),
+            ..Default::default()
+        });
+        let mut w1 = m("k8s-worker1", Role::Worker, None, Some("c1"));
+        w1.host = "192.168.122.80".into();
+        w1.params.entry("k8s-node-prep".into()).or_default()
+            .insert("hostname".into(), "worker-one".into());
+        let mut w2 = m("主节点", Role::Worker, None, Some("c1"));
+        w2.host = "192.168.122.81".into();
+        let other = m("foreign", Role::Worker, None, Some("c2"));
+        st.machines.extend([cp, w1, w2, other]);
+
+        let entries = cluster_hosts_entries(&st, Some("c1"));
+        assert_eq!(
+            entries,
+            "192.168.122.79 k8s-master\n192.168.122.80 worker-one",
+            "显式 Node 名优先，无法推断的中文机器名与别集群成员跳过"
+        );
+        assert_eq!(node_name_of(&st.machines[2]), "", "非法 DNS 名不作为 Node 名默认");
+        assert_eq!(cluster_hosts_entries(&st, None), "");
     }
 }

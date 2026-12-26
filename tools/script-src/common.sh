@@ -357,19 +357,128 @@ prepull_pause_image() {
 
 # ---------- 节点准备公共函数（init 与 node-prep 共用） ----------
 
+# /etc/hosts 是否已有映射：wip="*" 匹配任意非 127.0.0.1/::1 的 IP；
+# 否则要求首字段精确等于 wip。路径可用 HOSTS_FILE 覆盖（测试用）
+hosts_has_mapping() {
+    local wip="$1" hostname="$2" hosts_file="${3:-${HOSTS_FILE:-/etc/hosts}}"
+    [ -f "$hosts_file" ] || return 1
+    awk -v wip="$wip" -v wh="$hostname" '
+        /^[[:space:]]*#/ { next }
+        { sub(/#.*/, "")
+          if ($1 == "127.0.0.1" || $1 == "::1") next
+          if (wip == "*" || $1 == wip)
+              for (i = 2; i <= NF; i++) if ($i == wh) found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' "$hosts_file"
+}
+
+# 幂等补本机 /etc/hosts 自解析：已有指向该主机名的非 localhost 行就不动
+# （尊重用户/前面步骤手工写的 IP 映射）；Fedora/云镜像常只有 localhost 行，
+# 改名后本机解析不到自己，kubeadm/kubelet 会告警甚至异常。
+ensure_self_hosts_entry() {
+    local hostname="$1" ip="" hosts_file="${HOSTS_FILE:-/etc/hosts}"
+    [ -n "$hostname" ] && [ "$hostname" != "localhost" ] || return 0
+    [ -f "$hosts_file" ] || return 0
+    if hosts_has_mapping "*" "$hostname" "$hosts_file"; then
+        return 0
+    fi
+    # 本机主 IP 取默认路由 src；无路由（如未完成静态 IP 配置）时退回 127.0.1.1
+    if command -v ip >/dev/null 2>&1; then
+        ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null \
+            | awk '{ for (i = 1; i <= NF; i++) if ($i == "src") { print $(i+1); exit } }') || true
+    fi
+    [ -n "$ip" ] || ip="127.0.1.1"
+    printf '%s %s\n' "$ip" "$hostname" >> "$hosts_file"
+    echo "[ok] /etc/hosts self-resolution added: $ip $hostname"
+}
+
+# ---------- hosts-add: 批量写入集群节点 /etc/hosts 解析 ----------
+# 用法: hosts-add 'IP1 host1' 'IP2 host2' ... 或传一整段多行文本
+# （每行一条 'IP 主机名 [别名...]'；GUI 的文本参数会整体 shell_quote 成一个参数）
+# 幂等：同名旧行（含 127.0.1.1）移除后按新映射重写，localhost 行与其它条目不动
+do_hosts_add() {
+    need_root
+    local hosts_file="${HOSTS_FILE:-/etc/hosts}"
+    [ -f "$hosts_file" ] || : > "$hosts_file"
+    local -a pairs=()
+    local arg line ip h seen=" " f
+    for arg in "$@"; do
+        while IFS= read -r line; do
+            [ -n "${line//[[:space:]]/}" ] || continue
+            read -r -a f <<< "$line"
+            [ "${#f[@]}" -ge 2 ] || die "hosts-add: expected 'IP HOSTNAME', got: '$line'"
+            ip="${f[0]}"
+            [[ "$ip" =~ ^[0-9A-Fa-f:.]+$ ]] || die "hosts-add: invalid IP '$ip'"
+            for h in "${f[@]:1}"; do
+                [[ "$h" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
+                    || die "hosts-add: invalid hostname '$h'"
+                case " $seen " in *" $ip $h "*) continue ;; esac
+                seen+="$ip $h "
+                pairs+=("$ip $h")
+            done
+        done <<< "$arg"
+    done
+    [ "${#pairs[@]}" -gt 0 ] || die "hosts-add: no entries given"
+    local managed="" pair
+    for pair in "${pairs[@]}"; do
+        managed+="${pair#* }"$'\n'
+    done
+    local bak="$hosts_file.k8s-bak" tmp
+    cp -a "$hosts_file" "$bak"
+    tmp=$(mktemp)
+    MANAGED="$managed" awk '
+        BEGIN { n = split(ENVIRON["MANAGED"], names, "\n"); for (i = 1; i <= n; i++) if (names[i] != "") want[names[i]] = 1 }
+        /^[[:space:]]*#/ { print; next }
+        {
+            line = $0; sub(/#.*/, "", line)
+            nf = split(line, fields, /[[:space:]]+/)
+            drop = 0
+            if (nf >= 2 && fields[1] != "127.0.0.1" && fields[1] != "::1") {
+                for (i = 2; i <= nf; i++) if (want[fields[i]]) { drop = 1; break }
+            }
+            if (!drop) print $0
+        }
+    ' "$hosts_file" > "$tmp"
+    local added=0
+    for pair in "${pairs[@]}"; do
+        ip="${pair%% *}"; h="${pair#* }"
+        if hosts_has_mapping "$ip" "$h" "$tmp"; then
+            continue
+        fi
+        printf '%s\n' "$pair" >> "$tmp"
+        added=$((added + 1))
+    done
+    cat "$tmp" > "$hosts_file"
+    rm -f "$tmp"
+    echo "[ok] /etc/hosts synced (${#pairs[@]} mappings, $added added; backup: $bak)"
+}
+
 # 节点名即 k8s Node 名：云镜像默认主机名全一样，第二个 worker join 会撞 Node 对象；
-# k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过
+# k8s-ops.sh drain/uncordon 也按 Node 名操作。幂等：已同名则跳过。
+# hostnamectl 在 SSH+sudo / 精简镜像 / 容器里可能因为缺 systemd-hostnamed 或 D-Bus
+# 失败，回退写 /etc/hostname + hostname，并校验实际生效，防止静默留下 localhost。
 set_hostname() {
-    local hostname="$1"
+    local hostname="$1" hn_err=""
     [ -n "$hostname" ] || return 0
     [[ "$hostname" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] \
         || die "hostname must be a lowercase DNS name (letters/digits/dots/hyphens): '$hostname'"
     if [ "$(hostname)" = "$hostname" ]; then
         echo "hostname already '$hostname', unchanged"
     else
-        hostnamectl set-hostname "$hostname"
+        if ! { hn_err=$(hostnamectl set-hostname "$hostname" 2>&1) \
+            && [ "$(hostname)" = "$hostname" ]; }; then
+            if [ -n "$hn_err" ]; then
+                echo "[warn] hostnamectl: $hn_err" >&2
+            fi
+            echo "[warn] hostnamectl did not apply '$hostname'; falling back to /etc/hostname + hostname" >&2
+            printf '%s\n' "$hostname" > "${HOSTNAME_FILE:-/etc/hostname}"
+            hostname "$hostname"
+        fi
+        [ "$(hostname)" = "$hostname" ] \
+            || die "failed to set hostname to '$hostname' (hostnamectl and /etc/hostname fallback both failed)"
         echo "[ok] hostname set to '$hostname' (this becomes the k8s Node name)"
     fi
+    ensure_self_hosts_entry "$hostname"
 }
 
 # ---------- node-prep: worker/次节点前置（hostname + swap），控制面由 init 覆盖 ----------

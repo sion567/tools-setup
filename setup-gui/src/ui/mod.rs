@@ -53,6 +53,16 @@ pub(crate) fn draw_top_bar(app: &mut App, root: &mut egui::Ui) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(format!("机器 {} 台", app.state.machines.len()));
+                // 全局停止入口：作业跨页面共享（装机向导/运维台/K8s管理），不必切页找停止按钮
+                let total: usize = app.running.values().sum();
+                if total > 0
+                    && ui
+                        .button(format!("■ 停止全部作业({total})"))
+                        .on_hover_text("取消所有机器上的运行中作业（含运维台 / K8s 管理 / 装机向导）")
+                        .clicked()
+                {
+                    app.jobs.cancel_all();
+                }
             });
         });
         ui.add_space(4.0);
@@ -1116,7 +1126,7 @@ fn run_confirm(app: &mut App, action: ConfirmAction) {
             let pool = app.pool.clone();
             app.jobs.spawn_future(async move { pool.drop_machine(&id).await });
             app.mark_dirty();
-            app.toast("机器已删除");
+            app.toast("机器已从列表移除（不影响远程机器）");
         }
         ConfirmAction::CleanupStaleVmMachines(host_id) => {
             let removed = crate::ui::kvm::cleanup_stale_vm_machines(app, &host_id);

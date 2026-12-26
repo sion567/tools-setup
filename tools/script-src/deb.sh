@@ -948,6 +948,7 @@ Usage: sudo bash setup-deb.sh <action> [options]
   containerd-install     install/upgrade containerd >= 1.7 (CRI v1; no config change)
   containerd-config      configure containerd (config_path + SystemdCgroup + China pause; hosts.toml only on legacy migration)
   node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
+  hosts-add 'IP NAME' ...  sync cluster node mappings into /etc/hosts (idempotent)
   precheck               read-only environment check before init (CRI/pause/registry/proxy/swap)
   init [-a IP] [-c CIDR] [--hostname N] [--disable-swap]   initialize the control plane
   cni [flannel|calico]   apply CNI (default flannel; calico = NetworkPolicy)
@@ -977,6 +978,7 @@ main() {
         containerd-install) do_containerd_install "$@" ;;
         containerd-config) do_containerd_config "$@" ;;
         node-prep) do_node_prep "$@" ;;
+        hosts-add) do_hosts_add "$@" ;;
         precheck) do_precheck ;;
         init)    do_init "$@" ;;
         cni)     do_cni ;;

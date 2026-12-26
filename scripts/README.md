@@ -49,8 +49,12 @@ sudo bash setup-deb.sh containerd-install && sudo bash setup-deb.sh containerd-c
 sudo bash setup-deb.sh precheck          # init 前只读环境预检（仓库/CRI/pause/代理）
 
 # 5. 初始化控制面 / 装 CNI / 加入节点
-sudo bash setup-deb.sh init -a <本机IP> -c 10.244.0.0/16
+# 节点名 = 主机名：init / node-prep 务必传唯一 --hostname（留空会沿用镜像默认 localhost）
+sudo bash setup-deb.sh init -a <本机IP> -c 10.244.0.0/16 --hostname k8s-master
+# 集群跨节点 /etc/hosts 解析（在每台机器上写全部节点映射，幂等、改前备份）
+sudo bash setup-deb.sh hosts-add '192.168.122.79 k8s-master' '192.168.122.80 k8s-worker1'
 sudo bash setup-deb.sh cni flannel
+sudo bash setup-deb.sh node-prep -n k8s-worker1 --disable-swap   # 在 worker 上执行
 sudo bash setup-deb.sh join              # 在 worker 上执行
 
 # 6. 集群跑起来之后的 day-2 运维

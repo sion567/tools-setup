@@ -1085,3 +1085,55 @@ EOF
     assert_contains "[ok] reboot requested for vm1" "$OUT" "输出成功提示"
 }
 
+# ---------- 云镜像缓存维护：cache-list / cache-delete ----------
+
+@test "t_vm_cache_os_info_recognizes_common_images" {
+    run_fn vm_cache_os_info ".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
+    assert_eq 0 "$RC" "Fedora 识别成功"
+    assert_eq "Fedora Cloud|44|x86_64|qcow2" "$OUT" "Fedora 名称/版本/架构/格式"
+
+    run_fn vm_cache_os_info ".cache-noble-server-cloudimg-amd64.img"
+    assert_eq "Ubuntu|24.04|x86_64|img" "$OUT" "Ubuntu 代号反推版本"
+
+    run_fn vm_cache_os_info ".cache-debian-13-generic-amd64.qcow2.part"
+    assert_eq "Debian|13|x86_64|qcow2" "$OUT" ".part 残留按原名解析格式"
+}
+
+@test "t_cache_list_reports_metadata" {
+    mkdir -p "$VM_DIR"
+    printf 'x' > "$VM_DIR/.cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
+    printf 'y' > "$VM_DIR/vm1.qcow2"
+    stub stat <<'STUB_STAT'
+#!/usr/bin/env bash
+if [ "$2" = "%s|%Y|%y" ]; then
+    echo "608174080|1766640000|2026-12-25 10:20:30.000000000 +0800"
+    exit 0
+fi
+echo "608174080"
+STUB_STAT
+    stub qemu-img <<'STUB_QEMU_IMG'
+#!/usr/bin/env bash
+echo '{ "virtual-size": 10737418240 }'
+STUB_QEMU_IMG
+    run_fn do_cache_list
+    assert_eq 0 "$RC" "cache-list 成功"
+    assert_contains "---VM-CACHE---" "$OUT" "机器可读标记"
+    local f=".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
+    assert_contains "$f|Fedora Cloud|44|x86_64|qcow2|2026-12-25 10:20:30|580M|608174080|10G|1766640000|$VM_DIR/$f" "$OUT" "完整元数据行"
+    assert_eq 0 "$(grep -c -- 'vm1.qcow2' <<< "$OUT" || true)" "普通磁盘不混入缓存列表"
+}
+
+@test "t_cache_delete_only_removes_cache_files" {
+    mkdir -p "$VM_DIR"
+    printf 'x' > "$VM_DIR/.cache-foo.qcow2"
+    printf 'y' > "$VM_DIR/vm1.qcow2"
+    run_fn do_cache_delete "../etc/passwd"
+    assert_eq 1 "$RC" "拒绝目录穿越"
+    run_fn do_cache_delete "vm1.qcow2"
+    assert_eq 1 "$RC" "拒绝非 .cache-* 文件"
+    run_fn do_cache_delete ".cache-foo.qcow2"
+    assert_eq 0 "$RC" "删除缓存成功"
+    [ ! -e "$VM_DIR/.cache-foo.qcow2" ] || { echo "  FAIL 缓存文件未删除" >&2; return 1; }
+    [ -e "$VM_DIR/vm1.qcow2" ] || { echo "  FAIL 普通磁盘被误删" >&2; return 1; }
+}
+

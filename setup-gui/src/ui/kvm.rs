@@ -445,25 +445,24 @@ pub(crate) fn param_dynamic_default(
             .as_ref()
             .map(|p| p.primary_iface.trim().to_string())
             .filter(|s| !s.is_empty()),
-        // k8s Node 名（=主机名）默认取机器名：合法 DNS 名才预填（中文/空格名不猜）
+        // k8s Node 名（=主机名）默认取机器名：与 ensure_params 共用同一逻辑
         ("k8s-node-prep", "hostname") | ("init", "hostname") => app
             .state
             .machine(machine_id)
-            .map(|m| m.name.trim().to_lowercase())
-            .filter(is_valid_node_name),
+            .and_then(|m| crate::steps::dynamic_param_default(m, step_id, key)),
+        // 集群 hosts 解析：按所属集群成员自动预填 "<IP> <Node 名>" 行
+        ("k8s-hosts", "entries") => app
+            .state
+            .machine(machine_id)
+            .and_then(|m| {
+                let entries = crate::ui::k8s_mgmt::cluster_hosts_entries(
+                    &app.state,
+                    m.cluster_id.as_deref(),
+                );
+                (!entries.is_empty()).then_some(entries)
+            }),
         _ => None,
     }
-}
-
-/// 与脚本 set_hostname 同规则的轻量校验：小写 DNS 名（字母/数字/点/连字符），
-/// 首尾字母数字、≤63 段长。仅用于预填判断，最终以脚本侧校验为准
-fn is_valid_node_name(name: &String) -> bool {
-    let n = name.as_str();
-    !n.is_empty()
-        && n.len() <= 63
-        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && n.chars().last().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
 }
 
 /// 保存某宿主机的 os-variant 候选（kvm-oslist 作业收尾时调用）。
@@ -907,14 +906,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                             .small(),
                         );
                         if ui
-                            .small_button("从列表删除")
+                            .small_button("从列表移除")
                             .on_hover_text("把这台机器从机器列表移除（不影响远程主机/虚拟机本身）")
                             .clicked()
                         {
                             app.confirm = Some(crate::app::ConfirmDialog {
-                                title: format!("删除机器 {name}"),
+                                title: format!("移除机器 {name}"),
                                 body: format!("将从列表移除 {name}（不影响远程机器本身）。"),
-                                yes_label: "删除".into(),
+                                yes_label: "移除".into(),
                                 action: crate::app::ConfirmAction::DeleteMachine(sel.clone()),
                             });
                         }
@@ -1302,8 +1301,8 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                 });
                             }
                             if ui
-                                .small_button("删除")
-                                .on_hover_text("永久删除 VM + 磁盘（不可恢复）")
+                                .small_button("销毁")
+                                .on_hover_text("永久删除 VM 定义 + 磁盘（不可恢复；不是从列表移除）")
                                 .clicked()
                             {
                                 set_step_param(app, &mid, "kvm-destroy", "name", &vm.name);
@@ -1313,7 +1312,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                         chrono::Local::now().format("%Y%m%d-%H%M%S")
                                     );
                                     app.confirm = Some(crate::app::ConfirmDialog {
-                                        title: format!("删除虚拟机 {}（先打快照）", vm.name),
+                                        title: format!("销毁虚拟机 {}（先打快照）", vm.name),
                                         body: format!(
                                             "将先打快照「{tag}」，成功后删除 VM「{}」的定义和磁盘（irreversible）。\n\
                                              快照失败则不会动原 VM。\n执行：kvm-setup.sh snapshot {} {tag} && kvm-setup.sh destroy {} -y",
@@ -1328,7 +1327,7 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                     });
                                 } else {
                                     app.confirm = Some(crate::app::ConfirmDialog {
-                                        title: format!("删除虚拟机 {}", vm.name),
+                                        title: format!("销毁虚拟机 {}", vm.name),
                                         body: format!(
                                             "将删除 VM「{}」的定义和磁盘镜像（irreversible）。\n执行：kvm-setup.sh destroy {} -y",
                                             vm.name, vm.name

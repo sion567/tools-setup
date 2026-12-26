@@ -126,6 +126,8 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-delete <name> <tag>         delete a snapshot
   clone <src> -n <new> [-y]    full disk clone of a shut-off VM (virt-clone)
   autostart <name> on|off   control auto-start at host boot
+  cache-list               machine-readable cloud image cache list (---VM-CACHE--- block)
+  cache-delete <filename>  delete one .cache-* file from $VM_DIR (GUI cache maintenance)
   uninstall [-y] [--purge-disks]   remove the KVM stack itself
 
 Typical flow: setup-ip.sh -> setup-proxy.sh -> install -> [bridge] -> create

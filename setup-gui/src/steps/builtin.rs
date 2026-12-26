@@ -1203,6 +1203,30 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
                 控制面的同名事项在「初始化控制面」卡片里".into(),
             native: false,
         },
+        // ---- k8s-hosts（集群 /etc/hosts 解析：init/node-prep 只补本机，本步补齐跨节点互认） ----
+        StepDef {
+            id: "k8s-hosts".into(),
+            group: GROUP_K8S.into(),
+            title: "配置集群 hosts 解析".into(),
+            order: 47,
+            families: both.clone(),
+            roles: vec![],
+            script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+            template: "bash {script} hosts-add {entries}".into(),
+            params: vec![
+                ParamDef::text("entries", "hosts 映射（每行 IP 主机名）", "", None, false)
+                    .with_help("留空自动取所属集群全部成员的 IP 与 Node 名；也可手填，每行一条 'IP 主机名'"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "幂等同步全集群 IP↔主机名映射到本机 /etc/hosts（改前备份）；\
+                init/节点准备已自动补本机自解析，本步补跨节点互认，防止 kubeadm/kubelet/flannel 解析不到对端".into(),
+            native: false,
+        },
         // ---- init-precheck（init 前只读预检：把镜像仓库/CRI/pause/代理问题提前暴露） ----
         StepDef {
             id: "init-precheck".into(),

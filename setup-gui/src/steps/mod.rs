@@ -77,6 +77,38 @@ fn seed_default(step_id: &str, p: &ParamDef, settings: &Settings) -> String {
     settings_param_default(step_id, &p.key, settings).unwrap_or_else(|| p.default_value())
 }
 
+/// 动态参数默认值：只依赖 Machine，供 ensure_params（连跑/预览/单步执行）与
+/// step_card 渲染共用。此前只有卡片渲染时带入，一键连跑不展开卡片就会漏掉，
+/// 导致 init / node-prep 没传 --hostname、节点名落成 localhost。
+pub fn dynamic_param_default(machine: &Machine, step_id: &str, key: &str) -> Option<String> {
+    dynamic_param_default_from_name(&machine.name, step_id, key)
+}
+
+fn dynamic_param_default_from_name(
+    machine_name: &str,
+    step_id: &str,
+    key: &str,
+) -> Option<String> {
+    match (step_id, key) {
+        // k8s Node 名（=主机名）默认取机器名：合法 DNS 名才预填（中文/空格名不猜）
+        ("k8s-node-prep", "hostname") | ("init", "hostname") => {
+            let n = machine_name.trim().to_lowercase();
+            is_valid_node_name(&n).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+/// 与脚本 set_hostname 同规则的轻量校验：小写 DNS 名（字母/数字/点/连字符），
+/// 首尾字母数字、≤63 字符。仅用于预填判断，最终以脚本侧校验为准
+pub fn is_valid_node_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars().last().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
 /// 新建机器默认勾选：探测 + 换源。其余步骤按需在向导里勾，不再有“用途模板”。
 pub fn apply_default_steps(machine: &mut Machine, reg: &[StepDef], settings: &Settings) {
     machine.enabled_steps = [builtin::NATIVE_DETECT.to_string(), "mirror".to_string()]
@@ -107,9 +139,13 @@ const FAMILY_PRECHECK: &[(&str, &str, crate::model::Family)] = &[
 
 pub fn ensure_params(machine: &mut Machine, step_id: &str, reg: &[StepDef], settings: &Settings) {
     if let Some(step) = find_step(reg, step_id) {
+        let machine_name = machine.name.clone();
         let entry = machine.params.entry(step_id.to_string()).or_default();
         for p in &step.params {
-            entry.entry(p.key.clone()).or_insert_with(|| seed_default(step_id, p, settings));
+            entry.entry(p.key.clone()).or_insert_with(|| {
+                dynamic_param_default_from_name(&machine_name, step_id, &p.key)
+                    .unwrap_or_else(|| seed_default(step_id, p, settings))
+            });
         }
         // 家族级自动预勾（见 FAMILY_PRECHECK）：迁移一次性，用户事后取消不被回改。
         // 无 contains_key 过滤——静态播种刚把默认值填进来了，靠标记守卫即可
@@ -172,6 +208,32 @@ mod tests {
     }
 
     #[test]
+    fn ensure_params_seeds_dynamic_hostname_for_batch() {
+        let reg = builtin::builtin_steps();
+        let settings = Settings::default();
+        // 连跑不展开步骤卡片时也要填主机名，否则节点名落成 localhost
+        let mut m = Machine::new("K8S-Master", "192.168.122.79");
+        ensure_params(&mut m, "init", &reg, &settings);
+        ensure_params(&mut m, "k8s-node-prep", &reg, &settings);
+        assert_eq!(m.params["init"]["hostname"], "k8s-master");
+        assert_eq!(m.params["k8s-node-prep"]["hostname"], "k8s-master");
+        let init = builtin::command_for(
+            find_step(&reg, "init").unwrap(), &m.params["init"], None,
+        ).unwrap();
+        assert!(init.contains("--hostname k8s-master"), "{init}");
+
+        // 中文/空格机器名不猜，留空由用户手填
+        let mut bad = Machine::new("主节点 1", "192.168.122.80");
+        ensure_params(&mut bad, "k8s-node-prep", &reg, &settings);
+        assert_eq!(bad.params["k8s-node-prep"]["hostname"], "");
+
+        // 用户显式清空过（卡片渲染后写回空串）不被覆盖
+        m.params.get_mut("init").unwrap().insert("hostname".into(), String::new());
+        ensure_params(&mut m, "init", &reg, &settings);
+        assert_eq!(m.params["init"]["hostname"], "");
+    }
+
+    #[test]
     fn init_rhel_family_auto_prechecks_firewall_and_selinux() {
         use crate::model::{DistroInfo, Family};
         let distro = |family: Family| DistroInfo {
@@ -231,7 +293,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 80, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张
+        assert_eq!(reg.len(), 81, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
@@ -240,7 +302,7 @@ mod tests {
                 | "registry-accelerator" => builtin::GROUP_DOCKER,
                 "k8s" | "containerd-install" | "proxy-containerd" | "containerd-config"
                 | "k8s-registry-private" | "k8s-registry-accelerator" | "k8s-node-prep"
-                | "init-precheck" | "init" | "cni" | "join-cp" | "join-worker" | "reset"
+                | "k8s-hosts" | "init-precheck" | "init" | "cni" | "join-cp" | "join-worker" | "reset"
                 | "k8s-update" => builtin::GROUP_K8S,
                 "kops-status" | "kops-etcd-backup" | "kops-etcd-restore"
                 | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"

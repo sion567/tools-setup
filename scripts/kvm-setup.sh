@@ -1316,6 +1316,8 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-delete <name> <tag>         delete a snapshot
   clone <src> -n <new> [-y]    full disk clone of a shut-off VM (virt-clone)
   autostart <name> on|off   control auto-start at host boot
+  cache-list               machine-readable cloud image cache list (---VM-CACHE--- block)
+  cache-delete <filename>  delete one .cache-* file from $VM_DIR (GUI cache maintenance)
   uninstall [-y] [--purge-disks]   remove the KVM stack itself
 
 Typical flow: setup-ip.sh -> setup-proxy.sh -> install -> [bridge] -> create
@@ -2542,6 +2544,105 @@ IP. Fix once inside the clone:
 EOF
 }
 
+# ---------- cache-list / cache-delete：云镜像缓存维护 ----------
+# create --cloud 下载的镜像按 "$VM_DIR/.cache-<URL basename>" 保存，长期积累会占
+# 几十 GB。GUI「运维台 → 虚拟机缓存」调 cache-list 展示 + cache-delete 清理。
+# cache-list 输出 ---VM-CACHE--- 块，每行 11 列以 | 分隔：
+#   filename|os|version|arch|format|mtime|size|bytes|vsize|epoch|path
+# 取不到的字段用 '-'，绝不因单个文件信息缺失让整份清单失败。
+
+vm_cache_os_info() { # $1=缓存文件名 -> "OS|版本|架构|格式"
+    local f="${1#.cache-}" ext arch="-" os="Unknown" ver="-" raw="$1"
+    [[ "$raw" == *.part ]] && raw="${raw%.part}"
+    f="${raw#.cache-}"
+    ext="${f##*.}"
+    [ "$ext" = "$f" ] && ext="-"
+    case "$f" in
+        *amd64*|*x86_64*|*X86_64*) arch="x86_64" ;;
+        *aarch64*|*arm64*|*ARM64*) arch="aarch64" ;;
+    esac
+    case "$f" in
+        Fedora-Cloud-Base-*|Fedora-Cloud-*|fedora-*)
+            os="Fedora Cloud"
+            if [[ "$f" =~ [Ff]edora[^0-9]*([0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi ;;
+        ubuntu-*|Ubuntu-*|noble-*|jammy-*|focal-*|plucky-*|questing-*|resolute-*)
+            os="Ubuntu"
+            if [[ "$f" =~ ([0-9]+)\.([0-9]+) ]]; then ver="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; fi
+            case "$f" in
+                noble-*)   [ "$ver" = "-" ] && ver="24.04" ;;
+                jammy-*)   [ "$ver" = "-" ] && ver="22.04" ;;
+                focal-*)   [ "$ver" = "-" ] && ver="20.04" ;;
+                plucky-*)  [ "$ver" = "-" ] && ver="25.04" ;;
+                questing-*) [ "$ver" = "-" ] && ver="25.10" ;;
+                resolute-*) [ "$ver" = "-" ] && ver="26.04" ;;
+            esac ;;
+        debian-*|Debian-*|bookworm-*|trixie-*|bullseye-*|forky-*)
+            os="Debian"
+            if [[ "$f" =~ [Dd]ebian[^0-9]*([0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi
+            case "$f" in
+                bookworm-*) [ "$ver" = "-" ] && ver="12" ;;
+                trixie-*)   [ "$ver" = "-" ] && ver="13" ;;
+                bullseye-*) [ "$ver" = "-" ] && ver="11" ;;
+                forky-*)    [ "$ver" = "-" ] && ver="14" ;;
+            esac ;;
+        Rocky-*|rocky-*) os="Rocky Linux"
+            if [[ "$f" =~ [Rr]ocky[^0-9]*([0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi ;;
+        AlmaLinux-*|almalinux-*) os="AlmaLinux"
+            if [[ "$f" =~ [Aa]lma[Ll]inux[^0-9]*([0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi ;;
+        CentOS-*|centos-*) os="CentOS Stream"
+            if [[ "$f" =~ [Cc]ent[Oo][Ss][^0-9]*([0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi ;;
+        openSUSE-*|opensuse-*) os="openSUSE"
+            if [[ "$f" =~ [Tt]umbleweed ]]; then ver="Tumbleweed"
+            elif [[ "$f" =~ [Ll]eap[^0-9]*([0-9]+\.[0-9]+) ]]; then ver="${BASH_REMATCH[1]}"; fi ;;
+        Windows-*|windows-*|win*) os="Windows" ;;
+    esac
+    printf '%s|%s|%s|%s\n' "$os" "$ver" "$arch" "$ext"
+}
+
+do_cache_list() {
+    need_root "$@"
+    local d="${VM_DIR:-/var/lib/libvirt/images}" p name info os ver arch fmt
+    local stat_out raw_bytes epoch mtime_full mtime="-" sz_readable="-" vsize="-" vbytes
+    echo '---VM-CACHE---'
+    [ -d "$d" ] || return 0
+    while IFS= read -r p; do
+        [[ -n "$p" && -f "$p" ]] || continue
+        name=${p##*/}
+        info=$(vm_cache_os_info "$name")
+        IFS='|' read -r os ver arch fmt <<< "$info"
+        stat_out=$(stat -c '%s|%Y|%y' -- "$p" 2>/dev/null || true)
+        if IFS='|' read -r raw_bytes epoch mtime_full <<< "$stat_out" \
+            && [ -n "$raw_bytes" ] && [[ "$raw_bytes" =~ ^[0-9]+$ ]]; then
+            sz_readable=$(human_size "$raw_bytes")
+            mtime="${mtime_full:0:19}"
+        else
+            raw_bytes="-"; epoch="-"
+        fi
+        vsize="-"
+        if command -v qemu-img >/dev/null 2>&1; then
+            vbytes=$(qemu-img info --output=json "$p" 2>/dev/null \
+                | sed -n 's/.*"virtual-size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+                | grep -m1 . || true)
+            [ -n "$vbytes" ] && vsize=$(human_size "$vbytes")
+        fi
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$name" "$os" "$ver" "$arch" "$fmt" "$mtime" \
+            "$sz_readable" "$raw_bytes" "$vsize" "$epoch" "$p"
+    done < <(ls -1t "$d"/.cache-* 2>/dev/null)
+}
+
+do_cache_delete() {
+    need_root "$@"
+    local name="${1:-}" d="${VM_DIR:-/var/lib/libvirt/images}" p
+    [ -n "$name" ] || die "usage: cache-delete <cache-filename>"
+    [[ "$name" == .cache-* && "$name" != */* && "$name" != '.' && "$name" != '..' ]] \
+        || die "cache-delete: only .cache-* files under $VM_DIR can be deleted: '$name'"
+    p="$d/$name"
+    [ -f "$p" ] || die "cache file not found: $p"
+    rm -f -- "$p"
+    echo "[ok] deleted cache: $name"
+}
+
 # ---------- 主流程 ----------
 main() {
     local action="${1:-help}"
@@ -2573,6 +2674,8 @@ main() {
         snapshot-restore) do_snapshot_restore "$@" ;;
         snapshot-delete) do_snapshot_delete "$@" ;;
         clone)    do_clone "$@" ;;
+        cache-list)   do_cache_list "$@" ;;
+        cache-delete) do_cache_delete "$@" ;;
         version|-V|--version) echo "kvm-setup.sh v$VERSION" ;;
         help|-h|--help)
             case "${1:-}" in

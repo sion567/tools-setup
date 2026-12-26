@@ -222,22 +222,29 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     // ---- 连跑控制 ----
     ui.horizontal(|ui| {
         ui.checkbox(&mut app.continue_on_fail, "失败继续");
-        if ui.button("连跑勾选步骤").clicked() {
-            let m2 = app.state.machine(&machine_id).cloned();
-            if let Some(m2) = m2 {
-                // 与分组导航同一可见性谓词：本页隐藏的步骤（备份/KVM/K8s管理）不进队列
-                let steps: Vec<String> = app
-                    .registry
+        ui.checkbox(
+            &mut app.auto_detect_after_queue,
+            "完成后重新探测",
+        )
+        .on_hover_text("连跑队列全部完成后自动补跑一次「探测 + 连通性体检」，刷新系统/网络现状");
+        // 与分组导航同一可见性谓词：本页隐藏的步骤（备份/KVM/K8s管理）不进队列
+        let steps: Vec<String> = app
+            .state
+            .machine(&machine_id)
+            .map(|m2| {
+                app.registry
                     .iter()
-                    .filter(|s| wizard_step_visible(s, &m2) && m2.enabled_steps.contains(&s.id))
+                    .filter(|s| wizard_step_visible(s, m2) && m2.enabled_steps.contains(&s.id))
                     .map(|s| s.id.clone())
-                    .collect();
-                if steps.is_empty() {
-                    app.toast("没有勾选任何步骤");
-                } else {
-                    // start_run_queue 会替换该机器的队列；不动其他机器的队列
-                    app.start_run_queue(&machine_id, steps);
-                }
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ui.button(format!("连跑勾选步骤（{}）", steps.len())).clicked() {
+            if steps.is_empty() {
+                app.toast("没有勾选任何步骤");
+            } else {
+                // start_run_queue 会替换该机器的队列；不动其他机器的队列
+                app.start_run_queue(&machine_id, steps);
             }
         }
         let queued = app.run_queue.get(&machine_id).map(|q| q.len()).unwrap_or(0);

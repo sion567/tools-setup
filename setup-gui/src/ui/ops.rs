@@ -27,6 +27,7 @@ pub enum OpsSub {
     Patrol,
     Syspeek,
     Charts,
+    VmCache,
 }
 
 // ---------- K8s 数据 ----------
@@ -139,6 +140,22 @@ pub struct RegistryData {
     pub cache_up: bool,
 }
 
+// ---------- 虚拟机缓存 ----------
+#[derive(Clone, Debug)]
+pub struct VmCacheRow {
+    pub name: String,
+    pub os: String,
+    pub version: String,
+    pub arch: String,
+    pub format: String,
+    pub mtime: String,
+    pub size: String,
+    pub bytes: String,
+    pub vsize: String,
+    pub epoch: String,
+    pub path: String,
+}
+
 // ---------- 状态 ----------
 #[derive(Default)]
 pub struct OpsState {
@@ -191,6 +208,12 @@ pub struct OpsState {
     /// 下拉框当前选中项（= 最近加入的一台，作操作反馈；不直接参与分发）
     pub files_sel: String,
     pub files_pulled: Option<(String, Vec<u8>)>, // (默认文件名, 内容) → UI 线程弹保存框
+    /// 虚拟机缓存维护：选中的宿主机（机器树下拉框）
+    pub vm_cache_sel: String,
+    /// machine_id -> 缓存清单（刷新后覆盖）
+    pub vm_cache_data: BTreeMap<String, Vec<VmCacheRow>>,
+    /// "mid:list" 拉取中
+    pub vm_cache_loading: BTreeSet<String>,
 }
 
 // ---------- 命令 ----------
@@ -514,6 +537,36 @@ pub fn parse_registry_status(out: &str) -> RegistryData {
     d
 }
 
+/// 解析 `kvm-setup.sh cache-list` 的 ---VM-CACHE--- 块。
+/// 行格式：name|os|version|arch|format|mtime|size|bytes|vsize|epoch|path
+pub fn parse_vm_cache_list(out: &str) -> Vec<VmCacheRow> {
+    let mut rows = Vec::new();
+    for l in extract_after(out, "---VM-CACHE---").lines() {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with("---") {
+            continue;
+        }
+        let p: Vec<&str> = t.split('|').collect();
+        if p.len() < 11 || !p[0].starts_with(".cache-") {
+            continue;
+        }
+        rows.push(VmCacheRow {
+            name: p[0].into(),
+            os: p[1].into(),
+            version: p[2].into(),
+            arch: p[3].into(),
+            format: p[4].into(),
+            mtime: p[5].into(),
+            size: p[6].into(),
+            bytes: p[7].into(),
+            vsize: p[8].into(),
+            epoch: p[9].into(),
+            path: p[10].into(),
+        });
+    }
+    rows
+}
+
 // ---------- 作业完成处理（handle_finished 里 ops- 前缀统一入口） ----------
 
 pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: bool) {
@@ -549,6 +602,16 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
             // 删完自动重拉一次状态：catalog 立即如实更新（磁盘释放要等 GC）
             app.ops.registry_loading.insert(format!("{mid}:status"));
             run_ops_cmd(app, mid, "私服状态", REG_STATUS_CMD, "ops-reg-status", 60);
+        }
+        "ops-vmcache-list" => {
+            app.ops.vm_cache_loading.remove(&format!("{mid}:list"));
+            app.ops.vm_cache_data.insert(mid.to_string(), parse_vm_cache_list(out));
+        }
+        "ops-vmcache-del" => {
+            // 删完自动重拉清单，页面立刻反映磁盘释放
+            if ok {
+                run_vm_cache_cmd(app, mid, "cache-list", "虚拟机缓存列表", "ops-vmcache-list");
+            }
         }
         "ops-file" => { /* 结果已写日志 */ }
         _ => {}
@@ -933,6 +996,29 @@ fn run_k8sops_action(
     run_ops_cmd_uploads(app, machine_id, title, &inner, tag, timeout_secs, uploads);
 }
 
+/// 运维台虚拟机缓存：上传 kvm-setup.sh 后执行子命令（cache-list / cache-delete）
+fn run_vm_cache_cmd(
+    app: &mut App,
+    machine_id: &str,
+    args: &str,
+    title: &str,
+    tag: &str,
+) {
+    let script = crate::scripts::ScriptName::KvmSetup;
+    let uploads = vec![(
+        script.file_name().to_string(),
+        script.content().as_bytes().to_vec(),
+    )];
+    // 远端家目录动态解析，不用 home_cache（sudo 下 $HOME 会被强制改成 /root）
+    let inner = format!(
+        "H=$(eval echo ~\"$SUDO_USER\" 2>/dev/null || echo \"$HOME\"); \
+         bash \"$H/.config/linux-setup-gui/{}\" {}",
+        script.file_name(),
+        args
+    );
+    run_ops_cmd_uploads(app, machine_id, title, &inner, tag, 120, uploads);
+}
+
 /// K8s管理页：只读测试当前集群环境（k8s-ops.sh status：节点/Pod/kubelet/etcd/证书）
 pub fn run_k8sops_env_test(app: &mut App, machine_id: &str) {
     run_k8sops_action(app, machine_id, "status", "测试当前环境", "ops-env-test", 120);
@@ -975,6 +1061,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             (OpsSub::Docker, "Docker 运维"),
             (OpsSub::Registry, "私服运维"),
             (OpsSub::Maint, "集群维护"),
+            (OpsSub::VmCache, "虚拟机缓存"),
             (OpsSub::Files, "文件分发/采集"),
             (OpsSub::Patrol, "定时巡检"),
         ];
@@ -996,6 +1083,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         OpsSub::Docker => render_docker(app, ui),
         OpsSub::Registry => render_registry(app, ui),
         OpsSub::Maint => render_maint(app, ui),
+        OpsSub::VmCache => render_vm_cache(app, ui),
         OpsSub::Files => render_files(app, ui),
         OpsSub::Patrol => render_patrol(app, ui),
     }
@@ -1014,9 +1102,14 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             .show(ui.ctx(), |ui| {
                 // egui 0.38：TopBottomPanel 并入 Panel；show_inside 改名 show（传父 ui）
                 egui::Panel::bottom("pod_log_close_row").show(ui, |ui| {
+                    // right_to_left：先声明的靠右，所以视觉顺序是「复制」「关闭」
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("关闭").clicked() {
                             app.ops.k8s_logs_view = None;
+                        }
+                        if ui.button("复制").on_hover_text("复制全部日志到剪贴板").clicked() {
+                            ui.ctx().copy_text(body.clone());
+                            app.toast("已复制 Pod 日志");
                         }
                     });
                 });
@@ -1283,6 +1376,19 @@ fn k8s_pull(app: &mut App, mid: &str, what: &str) {
 /// 资源区块标题：名字（数量）+ 右侧「刷新」按钮（拉取中置灰）。
 /// 展开时区块里没有数据给一句弱提示，避免“按了开关却什么都没有”的困惑
 fn k8s_section_header(app: &mut App, ui: &mut egui::Ui, mid: &str, what: &str, title: &str, count: usize) {
+    k8s_section_header_with(app, ui, mid, what, title, count, |_| {});
+}
+
+/// 区块标题行：标题 + 刷新 + 可选的同行控件（如 Pods 的节点过滤下拉）
+fn k8s_section_header_with(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    mid: &str,
+    what: &str,
+    title: &str,
+    count: usize,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
     let loading = app.ops.k8s_loading.contains(&format!("{mid}:{what}"));
     ui.horizontal(|ui| {
         ui.heading(format!("{title}（{count}）"));
@@ -1296,6 +1402,7 @@ fn k8s_section_header(app: &mut App, ui: &mut egui::Ui, mid: &str, what: &str, t
         if loading {
             ui.label(egui::RichText::new("拉取中…").weak());
         }
+        extra(ui);
     });
 }
 
@@ -1510,34 +1617,35 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
 
     // Pods
     if app.ops.k8s_shown.contains("pods") {
-        k8s_section_header(app, ui, &mid, "pods", "Pods", data.pods.len());
+        // 节点过滤下拉（全部 = 不限）与「Pods(x) 刷新」同一行
+        let mut node_opts: Vec<String> = data.pods.iter().map(|p| p.node.clone()).collect();
+        node_opts.extend(data.nodes.iter().map(|n| n.name.clone()));
+        node_opts.retain(|n| !n.is_empty());
+        node_opts.sort();
+        node_opts.dedup();
+        let mut pod_node = app.ops.k8s_pod_node.clone();
+        k8s_section_header_with(app, ui, &mid, "pods", "Pods", data.pods.len(), |ui| {
+            ui.label("节点：");
+            egui::ComboBox::from_id_salt(("k8s_pod_node", mid.as_str()))
+                .selected_text(if pod_node.is_empty() {
+                    "全部".to_string()
+                } else {
+                    pod_node.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pod_node, String::new(), "全部");
+                    for n in &node_opts {
+                        ui.selectable_value(&mut pod_node, n.clone(), n.as_str());
+                    }
+                });
+        });
+        app.ops.k8s_pod_node = pod_node;
         if data.pods.is_empty() {
             if !app.ops.k8s_loading.contains(&format!("{mid}:pods")) {
                 ui.label(egui::RichText::new("（无数据：点「刷新」拉取）").weak());
             }
             ui.separator();
         } else {
-        // 节点过滤下拉（全部 = 不限）
-        let mut node_opts: Vec<String> = data.pods.iter().map(|p| p.node.clone()).collect();
-        node_opts.extend(data.nodes.iter().map(|n| n.name.clone()));
-        node_opts.retain(|n| !n.is_empty());
-        node_opts.sort();
-        node_opts.dedup();
-        ui.horizontal(|ui| {
-            ui.label("节点：");
-            egui::ComboBox::from_id_salt(("k8s_pod_node", mid.as_str()))
-                .selected_text(if app.ops.k8s_pod_node.is_empty() {
-                    "全部".to_string()
-                } else {
-                    app.ops.k8s_pod_node.clone()
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut app.ops.k8s_pod_node, String::new(), "全部");
-                    for n in &node_opts {
-                        ui.selectable_value(&mut app.ops.k8s_pod_node, n.clone(), n.as_str());
-                    }
-                });
-        });
         let pods: Vec<_> = data
             .pods
             .iter()
@@ -1547,7 +1655,8 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("（该节点下没有 Pod）").weak());
         } else {
         // TableBuilder：表头冻结，正文滚动时 NS/名称/状态… 一直可见。
-        // 各列给足最小宽度：auto 列空间不足会被压缩，操作列两个按钮挤成换行
+        // 操作列按钮统一放 horizontal 布局：当前与以后新增多少个按钮都不换行，
+        // 列宽给足最小宽度避免按钮被挤到列外
         egui_extras::TableBuilder::new(ui)
             .id_salt(("k8s_pods", mid.as_str()))
             .vscroll(true)
@@ -1564,7 +1673,7 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
             .column(egui_extras::Column::auto().at_least(60.0)) // 就绪
             .column(egui_extras::Column::auto().at_least(55.0)) // 重启
             .column(egui_extras::Column::auto().at_least(170.0)) // 节点
-            .column(egui_extras::Column::auto().at_least(160.0)) // 操作
+            .column(egui_extras::Column::auto().at_least(220.0)) // 操作（按钮横排不换行）
             .header(20.0, |mut h| {
                 for t in ["NS", "名称", "状态", "就绪", "重启", "节点", "操作"] {
                     h.col(|ui| {
@@ -1604,27 +1713,29 @@ fn render_k8s(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(egui::RichText::new(p.node.as_str()).weak());
                         });
                         row.col(|ui| {
-                            if ui.small_button("日志").clicked() {
-                                let cmd = k8s_logs_cmd(&p.ns, &p.name);
-                                run_ops_cmd(app, &mid, &format!("日志 {}", p.name), &cmd, "ops-pod-logs", 60);
-                            }
-                            if ui
-                                .small_button("重建")
-                                .on_hover_text("删除 Pod；受 Deployment/daemonset 管控时自动重建")
-                                .clicked()
-                            {
-                                let cmd = format!("kubectl delete pod '{}' -n '{}'", p.name, p.ns);
-                                k8s_action(
-                                    app,
-                                    &mid,
-                                    &format!("重建 Pod {}", p.name),
-                                    &cmd,
-                                    Some((
-                                        format!("重建 Pod {}", p.name),
-                                        format!("删除 Pod {}/{}（受控的会自动重建）。确认？", p.ns, p.name),
-                                    )),
-                                );
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("日志").clicked() {
+                                    let cmd = k8s_logs_cmd(&p.ns, &p.name);
+                                    run_ops_cmd(app, &mid, &format!("日志 {}", p.name), &cmd, "ops-pod-logs", 60);
+                                }
+                                if ui
+                                    .small_button("重建")
+                                    .on_hover_text("删除 Pod；受 Deployment/daemonset 管控时自动重建")
+                                    .clicked()
+                                {
+                                    let cmd = format!("kubectl delete pod '{}' -n '{}'", p.name, p.ns);
+                                    k8s_action(
+                                        app,
+                                        &mid,
+                                        &format!("重建 Pod {}", p.name),
+                                        &cmd,
+                                        Some((
+                                            format!("重建 Pod {}", p.name),
+                                            format!("删除 Pod {}/{}（受控的会自动重建）。确认？", p.ns, p.name),
+                                        )),
+                                    );
+                                }
+                            });
                         });
                     });
                 }
@@ -1995,6 +2106,16 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
         let sel = app.ops.syspeek_sel.clone();
         if sel.is_empty() {
             ui.label(egui::RichText::new("（先选择机器）").weak());
+        } else {
+            let running = app.running.get(&sel).copied().unwrap_or(0);
+            if running > 0
+                && ui
+                    .small_button(format!("停止({running})"))
+                    .on_hover_text("取消这台机器上正在运行的作业（含其他页面发起的）")
+                    .clicked()
+            {
+                app.jobs.cancel_all_for_machine(&sel);
+            }
         }
     });
     ui.separator();
@@ -2032,9 +2153,9 @@ fn render_syspeek(app: &mut App, ui: &mut egui::Ui) {
         go(
             app, ui, &sel,
             "目录占用 TOP",
-            "du -sh /* 后按大小排序：哪个顶层目录最占空间（根下扫描可能要几十秒）",
-            "du -sh /* 2>/dev/null | sort -rh | head -20",
-            300,
+            "排除 /proc /sys /dev /run 后 du -sh /* 排序；最多扫 45 秒，避免扫描网络挂载或海量小文件长期卡住",
+            "timeout 45 du -sh --exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run /* 2>/dev/null | sort -rh | head -20",
+            60,
         );
         go(
             app, ui, &sel,
@@ -2807,6 +2928,100 @@ fn render_patrol(app: &mut App, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("巡检期间机器步骤状态里的「探测」会刷新；成功不弹提示（避免打扰），失败标红并弹提示。").weak());
 }
 
+// ---------- 虚拟机缓存维护 ----------
+
+fn render_vm_cache(app: &mut App, ui: &mut egui::Ui) {
+    ui.heading("虚拟机缓存维护");
+    ui.label(
+        egui::RichText::new(
+            "查看 KVM 宿主机上已下载的云镜像缓存（/var/lib/libvirt/images/.cache-*）：\
+             文件名、系统名/版本、架构、格式、下载时间、实际大小、虚拟容量与路径；\
+             含 .part 未完成残留。删除只清理缓存，不动已有虚拟机磁盘。",
+        )
+        .weak(),
+    );
+    ui.separator();
+
+    if app.ops.vm_cache_sel.is_empty() {
+        app.ops.vm_cache_sel = app.selected.clone().unwrap_or_default();
+    }
+    let mid = app.ops.vm_cache_sel.clone();
+    ui.horizontal(|ui| {
+        ui.label("宿主机：");
+        machine_combo(ui, "vmcache_machine", &app.state.machines, &mut app.ops.vm_cache_sel);
+        if ui.button("刷新").on_hover_text("拉取所选机器上的最新缓存清单").clicked() {
+            if mid.is_empty() {
+                app.toast("请先选择一台 KVM 宿主机");
+            } else {
+                app.ops.vm_cache_loading.insert(format!("{mid}:list"));
+                run_vm_cache_cmd(app, &mid, "cache-list", "虚拟机缓存列表", "ops-vmcache-list");
+            }
+        }
+        if let Some(rows) = app.ops.vm_cache_data.get(&mid) {
+            let total: u64 = rows.iter().filter_map(|r| r.bytes.parse::<u64>().ok()).sum();
+            ui.label(format!("{} 个缓存，合计 {}", rows.len(), human_size(total as usize)));
+        }
+    });
+    if mid.is_empty() {
+        ui.label("选择机器后点「刷新」");
+        return;
+    }
+    let loading = app.ops.vm_cache_loading.contains(&format!("{mid}:list"));
+    if loading {
+        ui.label("正在拉取缓存清单…");
+    }
+    let rows = app.ops.vm_cache_data.get(&mid).cloned().unwrap_or_default();
+    if rows.is_empty() && !loading {
+        ui.label("（暂无缓存，或尚未刷新）");
+        return;
+    }
+    egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+        egui::Grid::new(("vm_cache", mid.as_str()))
+            .num_columns(9)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("文件名").strong());
+                ui.label(egui::RichText::new("系统").strong());
+                ui.label(egui::RichText::new("版本").strong());
+                ui.label(egui::RichText::new("架构").strong());
+                ui.label(egui::RichText::new("格式").strong());
+                ui.label(egui::RichText::new("时间").strong());
+                ui.label(egui::RichText::new("大小").strong());
+                ui.label(egui::RichText::new("虚拟容量").strong());
+                ui.label(egui::RichText::new("操作").strong());
+                ui.end_row();
+
+                for r in &rows {
+                    ui.label(&r.name).on_hover_text(&r.path);
+                    ui.label(&r.os);
+                    ui.label(&r.version);
+                    ui.label(&r.arch);
+                    ui.label(&r.format);
+                    ui.label(&r.mtime);
+                    ui.label(&r.size).on_hover_text(format!(
+                        "{} bytes (epoch {})", r.bytes, r.epoch
+                    ));
+                    ui.label(&r.vsize);
+                    if ui
+                        .small_button("删除")
+                        .on_hover_text(format!("删除缓存 {}", r.name))
+                        .clicked()
+                    {
+                        let args = format!("cache-delete {}", crate::util::shell_quote(&r.name));
+                        run_vm_cache_cmd(
+                            app,
+                            &mid,
+                            &args,
+                            &format!("删除缓存 {}", r.name),
+                            "ops-vmcache-del",
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
 // ---------- 测试 ----------
 
 #[cfg(test)]
@@ -2814,6 +3029,27 @@ mod tests {
     use super::*;
 
     // REG_STATUS_CMD 的行格式：容器原生管道行 + DU/REPO/REGDOWN/CACHEUP 标记行
+    #[test]
+    fn parse_vm_cache_list_rows() {
+        let out = concat!(
+            "[warn] something\n",
+            "---VM-CACHE---\n",
+            ".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2|Fedora Cloud|44|x86_64|",
+            "qcow2|2026-12-25 10:20:30|580M|608174080|10G|1766640000|",
+            "/var/lib/libvirt/images/.cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2\n",
+            "vm1.qcow2|Unknown|-|-|qcow2|-|-|-|-|-|/var/lib/libvirt/images/vm1.qcow2\n"
+        );
+        let rows = parse_vm_cache_list(out);
+        assert_eq!(rows.len(), 1, "只收 .cache-* 行");
+        assert_eq!(rows[0].name, ".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2");
+        assert_eq!(rows[0].os, "Fedora Cloud");
+        assert_eq!(rows[0].version, "44");
+        assert_eq!(rows[0].size, "580M");
+        assert_eq!(rows[0].vsize, "10G");
+        assert_eq!(rows[0].epoch, "1766640000");
+        assert!(parse_vm_cache_list("no marker here").is_empty());
+    }
+
     #[test]
     fn parse_registry_status_basic() {
         let out = "junk\n---OPS:REG-STATUS---\nregistry|registry:3.1.4|Up 10 minutes|0.0.0.0:5000->5000/tcp\n\
