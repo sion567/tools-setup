@@ -1001,3 +1001,58 @@ STUBEOF
         "旧标记快照不被轮转 + 本次新增标记快照，共 2 份"
     assert_contains "etcd-snapshot-pre-upgrade-" "$OUT" "新快照文件名带 pre-upgrade 标记"
 }
+
+# ---------- 冒烟 DNS 检查：必须查集群内 FQDN；RBAC 诊断用斜杠形式 ----------
+
+# 裸名 kubernetes.default 不在 CoreDNS 权威区（cluster.local），会经 forward 落到
+# 上游公网 DNS 吃 NXDOMAIN——f2 实测 CoreDNS 明明健康却误报 DNS 失败。查询用
+# kubernetes.default.svc.cluster.local 才是判据
+@test "t_smoke_dns_check_queries_cluster_fqdn_and_passes" {
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo "0"
+STUBEOF
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$TMP_DIR/kubectl.log"
+case "$1 $2" in
+    "logs k8s-smoke-dns")
+        printf 'Server:\t\t10.96.0.10\nName:      kubernetes.default.svc.cluster.local\nAddress 1: 10.96.0.10 kube-dns.kube-system.svc.cluster.local\n' ;;
+esac
+exit 0
+STUBEOF
+    stub ctr <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+    FAKE_CMDS="kubectl ctr" FAKE_ONLY=1 ENV_PROXY_FILE="$TMP_DIR/no-env" \
+        run_fn smoke_dns_check
+    assert_eq 0 "$RC" "dns 检查通过 rc 0"
+    assert_contains "[ok] dns: kubernetes.default.svc.cluster.local resolved" "$OUT" "通过文案带 FQDN"
+    assert_contains "nslookup kubernetes.default.svc.cluster.local" "$(cat "$TMP_DIR/kubectl.log")" "查询用集群内 FQDN"
+}
+
+@test "t_smoke_dns_check_failure_diag_uses_slash_form" {
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo "0"
+STUBEOF
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$TMP_DIR/kubectl.log"
+case "$1 $2" in
+    "logs k8s-smoke-dns") printf 'Server:\t\t10.96.0.10\nNXDOMAIN for kubernetes.default.svc.cluster.local\n' ;;
+esac
+exit 0
+STUBEOF
+    stub ctr <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0
+STUBEOF
+    FAKE_CMDS="kubectl ctr" FAKE_ONLY=1 ENV_PROXY_FILE="$TMP_DIR/no-env" \
+        run_fn smoke_dns_check
+    assert_eq 1 "$RC" "dns 失败 rc 1"
+    assert_contains "[FAIL] dns test" "$OUT" "失败文案"
+    assert_contains "get clusterrole/system:coredns clusterrolebinding/system:coredns" \
+        "$(cat "$TMP_DIR/kubectl.log")" "RBAC 诊断用斜杠形式（裸排会把中间词当名字）"
+}

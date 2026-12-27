@@ -958,6 +958,39 @@ do_node_prep() {
     cni_binaries
 }
 
+# 把 /opt/cni/bin 的插件镜像到 containerd CRI 生效的 cni.bin_dir。
+# 两者不是一回事：kubelet/CNI 约定在 /opt/cni/bin，但 CRI 插件路径由 config.toml
+# 的 bin_dir 决定——发行版自带配置常指向别处（Fedora 包默认 /usr/libexec/cni）。
+# cni_binaries 只保证 /opt/cni/bin 时，CRI 照样找不到插件：所有非 hostNetwork Pod
+# 卡 ContainerCreating，报 failed to find plugin "flannel" in path [/usr/libexec/cni/]
+# （f2/f3 实测）。往已配置目录加文件不需要重启 containerd，kubelet 下次建 sandbox
+# 即生效；bin_dir 未配置（containerd 上游默认就是 /opt/cni/bin）或与目标一致时不动作。
+mirror_cni_to_bin_dir() {
+    local conf="${CONTAINERD_CONFIG:-/etc/containerd/config.toml}"
+    [ -f "$conf" ] || return 0
+    local dir
+    # awk 全量读入（exit 保证无 SIGPIPE）且恒退出 0，无匹配时 dir 为空即可，不必吞错；
+    # 只取 bin_dir 行第一个引号串的内层（路径可能含空格，不能按词切）
+    dir=$(awk '/bin_dir[ \t]*=/ && match($0, /"[^"]+"/) { print substr($0, RSTART+1, RLENGTH-2); exit }' "$conf")
+    [ -n "$dir" ] || return 0
+    local target="${CNI_BIN_DIR:-/opt/cni/bin}"
+    if [ "$dir" = "$target" ]; then return 0; fi
+    if [ -e "$dir/loopback" ]; then return 0; fi
+    mkdir -p "$dir"
+    local f
+    for f in "$target"/*; do
+        if [ -e "$f" ]; then
+            cp -a "$f" "$dir/"
+        fi
+    done
+    if [ -e "$dir/loopback" ]; then
+        echo "[ok] cni binaries mirrored -> $dir (containerd CRI bin_dir)"
+    else
+        echo "[warn] cni bin_dir $dir has no plugins (source $target empty?)"
+    fi
+    return 0
+}
+
 # ---------- 集群内地址豁免代理（kubeadm/kubectl 专用） ----------
 # kubeadm/kubectl 是 Go 工具，会读 http(s)_proxy 环境变量；集群网段/节点地址
 # 走外网代理必然失败（代理路由不回内网）。SSH 会话的环境是连接建立时注入的，
@@ -2040,19 +2073,22 @@ cni_binaries() {
     mkdir -p "$dir"
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries already in $dir"
-        return 0
-    fi
-    log_net "dnf install containernetworking-plugins" "$(PKG)" install -y containernetworking-plugins
-    # Fedora 的包把插件放在 /usr/libexec/cni，kubelet 默认目录是 /opt/cni/bin
-    local src="${CNI_SRC_DIR:-/usr/libexec/cni}"
-    if [ -d "$src" ]; then
-        cp -a "$src"/* "$dir/" 2>/dev/null || true
-    fi
-    if [ -e "$dir/loopback" ]; then
-        echo "[ok] cni binaries installed -> $dir"
     else
-        echo "[warn] cni binaries not found in $dir (loopback missing)"
+        log_net "dnf install containernetworking-plugins" "$(PKG)" install -y containernetworking-plugins
+        # Fedora 的包把插件放在 /usr/libexec/cni，kubelet 默认目录是 /opt/cni/bin
+        local src="${CNI_SRC_DIR:-/usr/libexec/cni}"
+        if [ -d "$src" ]; then
+            cp -a "$src"/* "$dir/" 2>/dev/null || true
+        fi
+        if [ -e "$dir/loopback" ]; then
+            echo "[ok] cni binaries installed -> $dir"
+        else
+            echo "[warn] cni binaries not found in $dir (loopback missing)"
+        fi
     fi
+    # /opt/cni/bin 就绪不代表 containerd 找得到：CRI 读 config.toml 的 bin_dir
+    # （Fedora 默认 /usr/libexec/cni），按生效路径镜像一份
+    mirror_cni_to_bin_dir
     return 0
 }
 

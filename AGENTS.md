@@ -110,7 +110,10 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
   rhel 装 containernetworking-plugins 后复制 `/usr/libexec/cni/*`，deb 装 kubernetes-cni
   直落 /opt/cni/bin）。缺失会让所有非 hostNetwork Pod 卡 `ContainerCreating`
   （loopback plugin not found），而 hostNetwork 的控制面/flannel/kube-proxy 看似正常——
-  "半好半坏"就是这个。
+  "半好半坏"就是这个。且 /opt/cni/bin 就绪≠containerd 找得到：CRI 读 config.toml 的
+  `bin_dir`（Fedora 包默认 `/usr/libexec/cni`），`cni_binaries` 结尾会调
+  `mirror_cni_to_bin_dir` 按生效路径镜像插件（只加文件、不用重启 containerd）；
+  f2/f3 实测过报 failed to find plugin "flannel" in path [/usr/libexec/cni/]。
 
 ### 2. containerd 版本 / 配置分支（1.7+ 与 2.x 并存）
 

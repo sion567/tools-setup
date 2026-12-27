@@ -937,6 +937,41 @@ smoke_dns_resolved() {
     '
 }
 
+# DNS 判定独立成函数（可单测）。查询必须用集群内 FQDN：kubeadm 默认 Corefile 的
+# kubernetes 插件只对 cluster.local 区域权威，裸名 kubernetes.default 会经 forward
+# 落到上游公网 DNS 吃 NXDOMAIN（f2 实测：CoreDNS 明明健康却误报 DNS 失败），
+# 不能当 CoreDNS 健康判据。失败时打完整诊断并清场，由调用方 die。
+smoke_dns_check() {
+    smoke_prepull "docker.io/library/$SMOKE_DNS_IMAGE"
+    kubectl run k8s-smoke-dns --image="$SMOKE_DNS_IMAGE" --restart=Never \
+        -- nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 || true
+    kubectl wait --for=condition=ready pod/k8s-smoke-dns --timeout=60s >/dev/null 2>&1 || true
+    local dns_out
+    dns_out=$(kubectl logs k8s-smoke-dns 2>/dev/null || true)
+    if printf '%s\n' "$dns_out" | smoke_dns_resolved; then
+        echo "[ok] dns: kubernetes.default.svc.cluster.local resolved (CoreDNS working)"
+        return 0
+    fi
+    echo "[FAIL] dns test: kubernetes.default.svc.cluster.local not resolved (CoreDNS pod Running?)"
+    echo "--- CoreDNS pods / service ---"
+    kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide 2>&1 || true
+    kubectl -n kube-system get svc kube-dns -o wide 2>&1 || true
+    echo "--- CoreDNS logs (tail 30) ---"
+    kubectl -n kube-system logs -l k8s-app=kube-dns --tail=30 --prefix=true 2>&1 || true
+    echo "--- CoreDNS Corefile / RBAC ---"
+    kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' 2>&1 || true
+    echo ""
+    # 多资源 get 用斜杠形式：裸排会把中间的 clusterrolebinding 当成 clusterrole 的
+    # 名字去查（AGENTS.md「kubectl 多资源」同坑，get 与 delete 同理）
+    kubectl get clusterrole/system:coredns clusterrolebinding/system:coredns 2>&1 || true
+    echo "--- k8s-smoke-dns pod / logs / events ---"
+    kubectl get pod k8s-smoke-dns -o wide 2>&1 || true
+    printf '%s\n' "$dns_out" | sed '/^$/d' | tail -n 15 || true
+    kubectl describe pod k8s-smoke-dns 2>/dev/null | sed -n '/Events:/,$p' | tail -n 10 || true
+    smoke_cleanup
+    return 1
+}
+
 # 静默预拉镜像到 k8s.io 命名空间（代理从 /etc/environment 现读，避免冷拉取拖慢冒烟）
 smoke_prepull() {
     local ref="$1" env_file="${ENV_PROXY_FILE:-/etc/environment}" sp="" sn=""
@@ -1083,30 +1118,7 @@ do_smoke_test() {
     fi
 
     # 4. DNS（busybox 解析集群内域名 = CoreDNS 工作正常）
-    smoke_prepull "docker.io/library/$SMOKE_DNS_IMAGE"
-    kubectl run k8s-smoke-dns --image="$SMOKE_DNS_IMAGE" --restart=Never \
-        -- nslookup kubernetes.default >/dev/null 2>&1 || true
-    kubectl wait --for=condition=ready pod/k8s-smoke-dns --timeout=60s >/dev/null 2>&1 || true
-    local dns_out
-    dns_out=$(kubectl logs k8s-smoke-dns 2>/dev/null || true)
-    if printf '%s\n' "$dns_out" | smoke_dns_resolved; then
-        echo "[ok] dns: kubernetes.default resolved (CoreDNS working)"
-    else
-        echo "[FAIL] dns test: kubernetes.default not resolved (CoreDNS pod Running?)"
-        echo "--- CoreDNS pods / service ---"
-        kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide 2>&1 || true
-        kubectl -n kube-system get svc kube-dns -o wide 2>&1 || true
-        echo "--- CoreDNS logs (tail 30) ---"
-        kubectl -n kube-system logs -l k8s-app=kube-dns --tail=30 --prefix=true 2>&1 || true
-        echo "--- CoreDNS Corefile / RBAC ---"
-        kubectl -n kube-system get cm coredns -o jsonpath='{.data.Corefile}' 2>&1 || true
-        echo ""
-        kubectl get clusterrole system:coredns clusterrolebinding system:coredns 2>&1 || true
-        echo "--- k8s-smoke-dns pod / logs / events ---"
-        kubectl get pod k8s-smoke-dns -o wide 2>&1 || true
-        printf '%s\n' "$dns_out" | sed '/^$/d' | tail -n 15 || true
-        kubectl describe pod k8s-smoke-dns 2>/dev/null | sed -n '/Events:/,$p' | tail -n 10 || true
-        smoke_cleanup
+    if ! smoke_dns_check; then
         die "dns test failed"
     fi
 

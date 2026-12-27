@@ -107,8 +107,8 @@ assert_rc0() { # $1=说明 其余=命令
         assert_rc0 "$prod function set == fragment function set" cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 83 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 83 functions"
-    assert_eq 84 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 84 functions"
+    assert_eq 84 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 84 functions"
+    assert_eq 85 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 85 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
         assert_eq 120 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 120 functions"
     fi

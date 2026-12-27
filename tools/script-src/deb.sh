@@ -737,14 +737,17 @@ cni_binaries() {
     mkdir -p "$dir"
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries already in $dir"
-        return 0
-    fi
-    log_net "apt install kubernetes-cni" apt-get install -y kubernetes-cni
-    if [ -e "$dir/loopback" ]; then
-        echo "[ok] cni binaries installed -> $dir"
     else
-        echo "[warn] cni binaries not found in $dir (loopback missing)"
+        log_net "apt install kubernetes-cni" apt-get install -y kubernetes-cni
+        if [ -e "$dir/loopback" ]; then
+            echo "[ok] cni binaries installed -> $dir"
+        else
+            echo "[warn] cni binaries not found in $dir (loopback missing)"
+        fi
     fi
+    # /opt/cni/bin 就绪不代表 containerd 找得到：CRI 读 config.toml 的 bin_dir，
+    # 发行版配置可能指向别处，按生效路径镜像一份
+    mirror_cni_to_bin_dir
     return 0
 }
 

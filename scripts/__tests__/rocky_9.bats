@@ -85,6 +85,8 @@ _rocky() { # Rocky Linux 9.5 (Blue Onyx)
 
 @test "t_rocky_cni_binaries_copied_from_libexec" {
     _stub_dnf
+    # 钉住 CONTAINERD_CONFIG 到不存在的临时路径：镜像逻辑只认显式配置，不读宿主机
+    export CONTAINERD_CONFIG="$TMP_DIR/containerd-config.toml"
     run_fn cni_binaries
     assert_eq 0 "$RC" "cni_binaries rc"
     assert_contains "cni binaries installed -> $CNI_BIN_DIR" "$OUT" "reports the target"
@@ -92,6 +94,47 @@ _rocky() { # Rocky Linux 9.5 (Blue Onyx)
     assert_contains "install -y containernetworking-plugins" "$(cat "$TMP_DIR/dnf.log")" "package installed"
     run_fn cni_binaries
     assert_contains "cni binaries already in $CNI_BIN_DIR" "$OUT" "second run has nothing to do"
+}
+
+# ---------- CNI bin_dir 镜像：CRI 读 config.toml 的 bin_dir，与 /opt/cni/bin 不是一回事 ----------
+
+# 发行版 config.toml 把 bin_dir 指向别处（Fedora 包默认 /usr/libexec/cni）时，装完必须
+# 镜像过去，否则 containerd 侧找不到 flannel，所有非 hostNetwork Pod 卡 ContainerCreating
+# （f2/f3 实测：failed to find plugin "flannel" in path [/usr/libexec/cni/]）
+@test "t_rocky_cni_binaries_mirror_to_cri_bin_dir" {
+    _stub_dnf
+    export CONTAINERD_CONFIG="$TMP_DIR/containerd-config.toml"
+    local cri_bin="$TMP_DIR/cri-cni"
+    printf 'bin_dir = "%s"\n' "$cri_bin" > "$CONTAINERD_CONFIG"
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "cni_binaries rc"
+    assert_contains "cni binaries installed -> $CNI_BIN_DIR" "$OUT" "target populated"
+    assert_contains "cni binaries mirrored -> $cri_bin" "$OUT" "mirrored into CRI bin_dir"
+    assert_eq "bridge host-local loopback portmap" "$(ls "$cri_bin" | sort | paste -sd' ' -)" "plugins mirrored"
+
+    # 目标已镜像过 → 静默跳过
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "second run rc"
+    assert_not_contains "mirrored" "$OUT" "second run skips mirror"
+}
+
+@test "t_rocky_cni_mirror_noop_without_bin_dir_or_config" {
+    # 无 config.toml / 配置里没有 bin_dir：CRI 用上游默认（=/opt/cni/bin），无需镜像；
+    # bin_dir 与目标目录一致时同样 no-op
+    _stub_dnf
+    export CONTAINERD_CONFIG="$TMP_DIR/containerd-config.toml"
+    rm -f "$CONTAINERD_CONFIG"
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "rc without config"
+    assert_not_contains "mirrored" "$OUT" "missing config is a no-op"
+    printf 'config_path = "/etc/containerd/certs.d"\n' > "$CONTAINERD_CONFIG"
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "rc without bin_dir"
+    assert_not_contains "mirrored" "$OUT" "no bin_dir is a no-op"
+    printf 'bin_dir = "%s"\n' "$CNI_BIN_DIR" > "$CONTAINERD_CONFIG"
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "rc with bin_dir == target"
+    assert_not_contains "mirrored" "$OUT" "same dir is a no-op"
 }
 
 # ---------- 预检：firewalld 在跑、SELinux Enforcing 都要提示 ----------

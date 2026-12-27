@@ -2858,7 +2858,53 @@ fn pull_file(app: &mut App) {
         let result = async {
             let conn = pool.get(&m).await?;
             let mut g = conn.lock().await;
-            g.download_file(&remote).await
+            match g.download_file(&remote).await {
+                Ok(bytes) => Ok(bytes),
+                Err(sftp_err) => {
+                    // SFTP 以登录用户身份打开文件；脚本侧 log.sh 刻意把运行日志 chmod 600
+                    // （root 私有），/var/log/linux-setup 下这类文件 SFTP 必被拒。
+                    // 回退 sudo cat 读文本——输出走 exec 的 String 管道，只适合文本类
+                    // root 私有文件；可读文件仍走 SFTP（保真二进制）。
+                    let sudo = !m.root_login();
+                    let no_pass = m.login_password().map(|p| p.is_empty()).unwrap_or(true);
+                    anyhow::ensure!(
+                        !sudo || !no_pass,
+                        "SFTP 打开 {remote} 失败: {sftp_err}；该文件属 root 私有，且没有可用的 sudo 密码，无法回退 sudo 读取（可在命令台执行: sudo cat {remote}）"
+                    );
+                    let cmd = if sudo {
+                        format!("sudo -S -p '' -E cat {}", crate::util::shell_quote(&remote))
+                    } else {
+                        format!("cat {}", crate::util::shell_quote(&remote))
+                    };
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+                    let (_stx, srx) = tokio::sync::mpsc::channel(4);
+                    let req = crate::ssh::ExecRequest {
+                        command: cmd,
+                        stdin_data: if sudo {
+                            m.login_password()
+                                .map(|p| format!("{p}\n"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        pty: false,
+                        timeout: std::time::Duration::from_secs(120),
+                        no_output_watchdog: None,
+                        cancel: None,
+                    };
+                    let outcome = g.exec_stream(&req, tx, srx).await?;
+                    let mut text = String::new();
+                    while let Some(chunk) = rx.recv().await {
+                        text.push_str(&chunk);
+                    }
+                    anyhow::ensure!(
+                        outcome.ok(),
+                        "sudo 读取 {remote} 失败: {}",
+                        outcome.summary()
+                    );
+                    Ok(text.into_bytes())
+                }
+            }
         }
         .await;
         match result {

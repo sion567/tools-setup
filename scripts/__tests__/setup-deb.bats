@@ -820,3 +820,34 @@ EOF
     assert_contains "update" "$(cat "$TMP_DIR/apt.log")" "refreshes apt index after switch"
 }
 
+
+# ---------- CNI bin_dir 镜像：CRI 读 config.toml 的 bin_dir，与 /opt/cni/bin 不是一回事 ----------
+
+# kubernetes-cni 装到 /opt/cni/bin 后，若 config.toml 的 bin_dir 指向别处，要把插件镜像
+# 过去（common.sh mirror_cni_to_bin_dir；f2/f3 实测 Fedora bin_dir=/usr/libexec/cni，
+# CRI 找不到 flannel，所有非 hostNetwork Pod 卡 ContainerCreating）
+@test "t_deb_cni_binaries_mirror_to_cri_bin_dir" {
+    export CNI_BIN_DIR="$TMP_DIR/cni-bin"
+    export CONTAINERD_CONFIG="$TMP_DIR/containerd-config.toml"
+    local cri_bin="$TMP_DIR/cri-cni"
+    printf 'bin_dir = "%s"\n' "$cri_bin" > "$CONTAINERD_CONFIG"
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$TMP_DIR/apt.log"
+if [ "$1" = "install" ] && [ "$3" = "kubernetes-cni" ]; then
+    mkdir -p "$CNI_BIN_DIR"
+    for p in loopback bridge host-local portmap; do : > "$CNI_BIN_DIR/$p"; done
+fi
+exit 0
+STUBEOF
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "cni_binaries rc"
+    assert_contains "cni binaries installed -> $CNI_BIN_DIR" "$OUT" "target populated"
+    assert_contains "cni binaries mirrored -> $cri_bin" "$OUT" "mirrored into CRI bin_dir"
+    assert_eq "bridge host-local loopback portmap" "$(ls "$cri_bin" | sort | paste -sd' ' -)" "plugins mirrored"
+
+    # 目标已镜像过 → 静默跳过
+    run_fn cni_binaries
+    assert_eq 0 "$RC" "second run rc"
+    assert_not_contains "mirrored" "$OUT" "second run skips mirror"
+}
