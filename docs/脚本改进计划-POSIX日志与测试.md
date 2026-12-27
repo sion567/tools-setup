@@ -10,6 +10,16 @@
 > §7 是与《Kubernetes 版本升级与基本维护命令手册》的衔接——那部分先做，日志和测试跟着补。
 > **可以直接上手的部分：§3.12 底座接入操作单（12 步）、§4.11 测试侧操作单，以及附录 A / B / C 的完整文件。** 附录里的每个文件都在一份临时副本里按这两份操作单落盘并跑过全量（27 套 / 410 用例全绿，见 §5.1）。
 
+> **实施状态（2026-12-26，本文档已并入仓库并继续演进）**：附录 A–C 的内容已全部落地到仓库 HEAD
+> （15 个脚本接入日志底座、P1–P5/P9 落地、ShellCheck 门禁收紧到 warning），§6 各条已修复；
+> 同日《升级维护手册》9.1 剩余项落地（upgrade-precheck / repo-switch / k8s-update 跨 minor 闸 /
+> 降级跳 minor 硬闸 / upgrade-node 默认 drain / pki 备份 / daemon-reload / 升级后验收）。
+> 全量现为 **27 套 / 432 用例（416 实跑 ok + 16 skip）**。此后**仓库 HEAD 是唯一权威实现**，
+> 附录只是定稿快照：`tools/extract-doc-files.sh` 重抽取会用旧内容覆盖 HEAD，用前先对照 git diff。
+> 附录中已同步的增量：log.sh 的 `log_env_proxy` errexit 修复与 net-rollback 诊断行、test_log.bats
+> 新增 `t_log_env_proxy_empty_env_file_survives_errexit`、extract-doc-files.sh 的 `mkdir -p` 与快照
+> 警示；**test_mock_kubeadm / debian_13 / rocky_9 / bats-helper 的 9.2 增量未回填附录**（以 HEAD 为准）。
+
 ## 0. 结论先行
 
 ### 0.1 三个目的对应的答案
@@ -1546,7 +1556,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }
@@ -1568,6 +1580,9 @@ nmcli -t -f NAME,DEVICE,STATE con show
 netplan status
 ls -l /etc/netplan
 journalctl -u NetworkManager -u systemd-networkd -n 30 --no-pager
+cat /run/linux-setup-net-rollback/state 2>/dev/null
+cat /run/linux-setup-net-rollback/apply.log 2>/dev/null
+cat /run/linux-setup-net-rollback/last.log 2>/dev/null
 D
             ;;
         kvm) cat <<'D'
@@ -1575,6 +1590,9 @@ virsh list --all
 systemctl is-active libvirtd virtqemud
 journalctl -u libvirtd -u virtqemud -n 30 --no-pager
 df -h /var/lib/libvirt
+cat /run/linux-setup-net-rollback/state 2>/dev/null
+cat /run/linux-setup-net-rollback/apply.log 2>/dev/null
+cat /run/linux-setup-net-rollback/last.log 2>/dev/null
 D
             ;;
         containerd) cat <<'D'
@@ -2488,6 +2506,11 @@ _demo_net() {
     log_init demo
     log_net "curl flannel" true
 }
+_demo_envproxy_only() {   # 只调 log_env_proxy：夹具自带 set -Eeuo pipefail，能抓「赋值失败中止」类回归
+    log_init demo
+    log_env_proxy probe
+    echo "REACHED"
+}
 DEMOS
 }
 teardown() {
@@ -2694,6 +2717,19 @@ EOF
     assert_contains "proxy [curl flannel] session: http_proxy=http://sessproxy:8080 https_proxy= no_proxy=localhost,127.0.0.1 |" "$(evt_of)" "session proxy recorded"
     assert_contains "file($ENV_PROXY_FILE): http_proxy=\"http://fileuser:***@10.0.0.9:3128\" no_proxy=\"localhost,10.0.0.0/8\"" "$(evt_of)" "env-file proxy recorded, password masked"
     assert_contains "run   [curl flannel] true" "$(evt_of)" "log_net still runs the command through log_cmd"
+}
+
+@test "t_log_env_proxy_empty_env_file_survives_errexit" {
+    # 回归：环境文件里一行代理都没有（没跑过代理接入的直连机器）时，grep 无匹配返回 1，
+    # set -e + pipefail 会把整条赋值判失败、直接中止脚本。run_fn 的子 shell 不开 -e 抓不到，
+    # 所以走 demo 夹具（自带 set -Eeuo pipefail 的真实 bash）实跑。
+    export ENV_PROXY_FILE="$TMP_DIR/env_empty"
+    : > "$ENV_PROXY_FILE"
+    run_demo _demo_envproxy_only
+    assert_eq 0 "$RC" "rc (empty env file must not abort the script)"
+    assert_contains "REACHED" "$OUT" "script keeps running after log_env_proxy"
+    assert_contains "proxy [probe] session:" "$(evt_of)" "event line written even with nothing to record"
+    assert_contains "| file($ENV_PROXY_FILE):" "$(evt_of)" "empty file section still recorded"
 }
 
 # ---------------------------------------------------------------- 接入后的验收
@@ -3520,8 +3556,8 @@ EOF
 }
 
 # ---- 以下按《升级维护手册》9.2 的目标行为占位：落地时把断言写全、去掉 skip（规格见改进文档 §7.2 / §7.3）----
-@test "t_kubeadm_install_pkgs_unlock_scope" { skip "手册 9.2 P1-3：只解锁本次实际安装的包，去掉 --allow-change-held-packages"; }
-@test "t_kubeadm_upgrade_control_sequence" { skip "手册 9.2 P1-1：仅首控制面校验 → precheck → etcd 备份 → … → hold"; }
+@test "t_kubeadm_install_pkgs_unlock_scope" { skip "手册 9.2 P1-3 剩余：仍带 --allow-change-held-packages（按实际安装面解锁已做）"; }
+@test "t_kubeadm_upgrade_control_sequence" { skip "手册 9.2 P1-1 已大半落地：首控制面校验/etcd 备份/drain(5m)/uncordon 见 k8s-ops.bats t_upgrade_control_full_flow_backup_apply_drain_uncordon；这里只剩 upgrade-precheck 未落地"; }
 @test "t_upgrade_node_role_order" { skip "手册 9.2 P1-1：控制面 / Worker 各自的顺序，默认 drain"; }
 @test "t_upgrade_target_refuses_downgrade_and_minor_skip" { skip "改进文档 §7.3-4：装包之前拒绝降级和跳 minor"; }
 @test "t_k8s_update_refuses_minor_bump" { skip "改进文档 §7.3-3：k8s-update -k <新系列> 不能跨 minor"; }
@@ -4487,12 +4523,19 @@ _openeuler() { # openEuler 24.03 LTS
 # 用法: bash extract-doc-files.sh <文档> <仓库根目录>
 #   path=<路径>            整文件写入（覆盖同名文件——先确认工作区干净）
 #   path=<路径> append     追加到该文件末尾
+# 注意：附录是文档定稿时的快照，实现已并入仓库并继续演进；重抽取会用旧内容**覆盖** HEAD。
+# 只在对照 git diff 确认没有覆盖到新实现后，才把抽取结果留在工作区。
 # 只用 POSIX awk（mawk / gawk / busybox 都能跑）。
 set -Eeuo pipefail
 doc=${1:?usage: extract-doc-files.sh <doc.md> <repo-root>}
 root=${2:?usage: extract-doc-files.sh <doc.md> <repo-root>}
 [ -f "$doc" ] || { echo "not found: $doc" >&2; exit 1; }
 [ -d "$root" ] || { echo "not a directory: $root" >&2; exit 1; }
+
+# 目标目录不存在时 awk 的 > 会直接失败；先把每个 path= 的父目录建出来
+# （文档里没有任何 path= 块时 grep 无匹配，|| true 兜住 pipefail，让 END 报 extracted 0）
+grep -oE '^````[a-z]+ path=[^ ]+' "$doc" | sed -E 's/^````[a-z]+ path=//' \
+    | while IFS= read -r p; do mkdir -p "$(dirname "$root/$p")"; done || true
 
 awk -v root="$root" '
     # 围栏开始：四个反引号 + 语言 + path=路径 [append]

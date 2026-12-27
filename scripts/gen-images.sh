@@ -219,7 +219,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }

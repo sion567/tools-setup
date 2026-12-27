@@ -14,7 +14,7 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：27 套 Bats 桩测试（`*.bats`，444 用例，其中 21 条 `skip`，不碰系统、不联网）。
+- `scripts/__tests__/`：27 套 Bats 桩测试（`*.bats`，432 用例，其中 16 条 `skip`，不碰系统、不联网）。
   入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
@@ -167,3 +167,19 @@ config 关键字段、kubelet 日志）；`verify_containerd_cri` 失败保留 p
   下次 create 报 already exists）。用 `TYPE/NAME` 斜杠形式或分条命令。
 - 可重复执行的编排子命令（smoke-test 等）把**清理放开头**：上一次运行可能被
   总超时/强杀截断在清理之前，不能假设它正常退出过、清理已完成。
+
+### 7. 升级 / 恢复（k8s-ops.sh 落地 9.2 后的硬约束，别在改动时破坏）
+
+- **`kubeadm upgrade apply` 只在第一个控制平面跑**（`do_upgrade_control` 有校验）；
+  其余控制面与 Worker 走 `upgrade-node`，而 `upgrade-node` 在首控制面上会直接拒绝。
+- **`k8s-update` 不能跨 minor**：两家族（deb/rhel）都有闸——已装 kubeadm 的系列与
+  `-k` 目标不同就拒绝；`resolve_upgrade_target` 在装包之前拒绝降级与跳 minor。
+  跨 minor 的入口只有 `repo-switch -k` → `upgrade-precheck -k` → `upgrade-control`。
+- **etcd 恢复先移清单再停 kubelet**；恢复二进制优先 `etcdutl`（3.6+ 的 `etcdctl`
+  已没有 `snapshot restore`），restore 默认带 `--bump-revision/--mark-compacted`；
+  `etcd-backup --pre-upgrade` 的快照不参与轮转（升级观察窗口的回滚依赖）。
+- **改包之后 `daemon-reload` 再重启 kubelet**（kubeadm 会重写 systemd 单元）；
+  升级动作结尾有验收（节点 Ready + kubelet 版本），不过按 `[STATUS] failed` 收尾、
+  不打 changed——别把它改回无条件成功。
+- **出网命令照 §GUI 远端执行语义 从 /etc/environment 现读代理**：升级链里的
+  `kubeadm upgrade plan/apply`、pause 预拉走 `log_net`，别改成裸命令。

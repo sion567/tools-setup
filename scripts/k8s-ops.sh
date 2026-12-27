@@ -271,7 +271,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }
@@ -599,10 +601,11 @@ install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
     done
     case "$PKG" in
         apt)
-            # 解锁面=安装面：只 unhold 本次要装的包，其余保持 hold（手册锁定原则）；
-            # --allow-change-held-packages 兜底防 install 因 hold 报错
+            # 解锁面=安装面：只 unhold 本次要装的包，其余保持 hold（手册锁定原则）。
+            # 不带 --allow-change-held-packages：万一 unhold 没生效，让 apt 显式报 held 错，
+            # 而不是带着别人的版本锁悄悄装
             apt-mark unhold $upkg >/dev/null 2>&1 || true
-            log_net "apt install k8s packages" apt-get install -y --allow-change-held-packages $pkgs
+            log_net "apt install k8s packages" apt-get install -y $pkgs
             apt-mark hold $upkg >/dev/null 2>&1 || true
             ;;
         dnf|yum)
@@ -692,7 +695,9 @@ do_drain() {
     fi
 
     confirm_word drain "drain evicts all non-DaemonSet pods from '$node' (workloads move to other nodes)"
-    local drain_opts=(--ignore-daemonsets --delete-emptydir-data)
+    # --timeout=5m（手册第四/八节）：被 PDB 卡住的 drain 在 5 分钟后显式失败，
+    # 而不是挂死整台流程（卡住时查 kubectl get pdb -A）
+    local drain_opts=(--ignore-daemonsets --delete-emptydir-data --timeout=5m)
     if [ "$force" = "1" ]; then drain_opts+=(--force); fi
     kubectl drain "$node" "${drain_opts[@]}"
     echo "[ok] node '$node' drained"
@@ -1219,11 +1224,12 @@ do_delete() {
 do_etcd_backup() {
     need_root
     need_control_plane
-    local dir="$BACKUP_DIR_DEFAULT" keep=$KEEP_DEFAULT
+    local dir="$BACKUP_DIR_DEFAULT" keep=$KEEP_DEFAULT tag=""
     while [ $# -gt 0 ]; do
         case $1 in
             -k) keep=$2; shift ;;
-            -*) die "etcd-backup: unknown option $1 (usage: etcd-backup [DIR] [-k N])" ;;
+            --pre-upgrade) tag="-pre-upgrade" ;;
+            -*) die "etcd-backup: unknown option $1 (usage: etcd-backup [DIR] [-k N] [--pre-upgrade])" ;;
             *)  dir=$1 ;;
         esac
         shift
@@ -1243,13 +1249,17 @@ do_etcd_backup() {
     # snapshot status 在 etcd 3.6+ 属 etcdutl（etcdctl 已移除），探测后执行
     snapshot_cmd_in_pod snapshot status "$tmp"
 
-    out="$dir/etcd-snapshot-$(date +%Y%m%d-%H%M%S).db"
+    out="$dir/etcd-snapshot${tag}-$(date +%Y%m%d-%H%M%S).db"
     mv "$tmp" "$out"
     echo "[ok] snapshot saved: $out ($(du -h "$out" | awk '{print $1}'))"
 
-    # 保留最新 keep 份
+    # 保留最新 keep 份。pre-upgrade 标记的快照不参与轮转（改进文档 §7.3-6）：
+    # 那是升级前手动点名的回滚依赖，手册 4.3 要求批次之间留观察窗口，
+    # 这期间照常做的日常备份不能把它挤掉。
+    # find -printf 按 mtime 倒序（GNU find，替代 ls|grep；无匹配时输出为空）
     local old
-    old=$(ls -1t "$dir"/etcd-snapshot-*.db 2>/dev/null | tail -n +$((keep + 1)) || true)
+    old=$(find "$dir" -maxdepth 1 -name 'etcd-snapshot-*.db' ! -name '*-pre-upgrade-*' \
+        -printf '%T@\t%p\n' 2>/dev/null | LC_ALL=C sort -rn | cut -f2- | tail -n +$((keep + 1))) || true
     if [ -n "$old" ]; then
         echo "Removing old snapshots (keeping $keep):"
         echo "$old" | sed 's/^/  /'
@@ -1358,9 +1368,15 @@ go back BEFORE endpoint health. Pass --force only if you know this procedure."
         rmdir "$mnt" 2>/dev/null || true
         die "ctr images mount failed for $img (is containerd running? is the image unpacked?)"
     fi
-    # sed -n '1p' 读完全部输入：find 在整个镜像层上找文件、输出可能很长，
-    # head -n1 会提前退出让 find 收 SIGPIPE(141)，在 pipefail 下炸掉整个脚本
-    etcd_bin=$(find "$mnt" -type f \( -name etcdutl -o -name etcdctl \) 2>/dev/null | sed -n '1p')
+    # awk 读完全部输入、END 里输出：find 在整个镜像层上找文件、输出可能很长，
+    # head -n1 会提前退出让 find 收 SIGPIPE(141)，在 pipefail 下炸掉整个脚本。
+    # 命中顺序由目录遍历决定，不能赌一次 find 先给谁：3.6+ 镜像里 etcdutl/etcdctl
+    # 并存时必须优先 etcdutl（3.6 起 etcdctl 已没有 snapshot restore）
+    etcd_bin=$(find "$mnt" -type f \( -name etcdutl -o -name etcdctl \) 2>/dev/null \
+        | awk '/\/etcdutl$/{u=$0} /\/etcdctl$/{if (c=="") c=$0} END{ if (u!="") print u; else print c }')
+    case "$etcd_bin" in
+        *etcdctl) log_warn "no etcdutl in image $img; falling back to etcdctl snapshot restore (etcd <= 3.5, no bump-revision flags)" ;;
+    esac
     local restore_flags=()
     case "$etcd_bin" in
         *etcdutl) restore_flags=(--bump-revision 1000000000 --mark-compacted) ;;
@@ -1506,6 +1522,24 @@ resolve_upgrade_target() { # $1=series(可能为空) -> 设置全局 UP/FULL/CUR
         echo "[STATUS] skipped"
         exit 0
     fi
+    # 装 kubeadm 包之前先拦（手册第八节、改进文档 §7.3-4）：本脚本是先装目标版本的
+    # kubeadm、再 upgrade apply——传更低的系列会先把 kubeadm 降级，传跳过 minor 的
+    # 系列会让 kubelet 先越过 apiserver，等 apply 失败已经晚了。官方只支持逐 minor 升级。
+    local c1 c2 c3 t1 t2 t3
+    c1=$(printf '%s' "${CURRENT#v}" | awk -F. '{print $1}')
+    c2=$(printf '%s' "${CURRENT#v}" | awk -F. '{print $2}')
+    c3=$(printf '%s' "${CURRENT#v}" | awk -F. '{print $3}')
+    t1=$(printf '%s' "$UP" | awk -F. '{print $1}')
+    t2=$(printf '%s' "$UP" | awk -F. '{print $2}')
+    t3=$(printf '%s' "$UP" | awk -F. '{print $3}')
+    if [ "${t1:-0}" -lt "${c1:-0}" ] \
+        || { [ "$t1" -eq "$c1" ] && [ "${t2:-0}" -lt "${c2:-0}" ]; } \
+        || { [ "$t1" -eq "$c1" ] && [ "$t2" -eq "$c2" ] && [ "${t3:-0}" -lt "${c3:-0}" ]; }; then
+        die "refusing to downgrade: current $CURRENT -> target v$UP (kubeadm packages would be rolled back before 'upgrade apply' rejects it)"
+    fi
+    if [ "${t1:-0}" -gt "${c1:-0}" ] || [ "${t2:-0}" -gt "$((c2 + 1))" ]; then
+        die "refusing to skip minors: current $CURRENT -> target v$UP (upgrade one minor at a time: v$c1.$c2 -> v$c1.$((c2 + 1)); see 'upgrade-precheck' before crossing)"
+    fi
     echo "Target: v$UP (from $CURRENT)"
 }
 
@@ -1515,6 +1549,44 @@ first_control_plane() {
     kubectl get nodes -l node-role.kubernetes.io/control-plane \
         -o custom-columns=N:.metadata.name,C:.metadata.creationTimestamp --no-headers 2>/dev/null \
         | LC_ALL=C sort -k2 | awk 'NR == 1 { print $1 }'
+}
+
+# 本集群 control-plane 节点数（查不到时输出空串，调用方据此跳过）。awk END 输出，读完全部输入。
+control_plane_count() {
+    kubectl get nodes -l node-role.kubernetes.io/control-plane --no-headers 2>/dev/null \
+        | awk 'END { print NR }'
+}
+
+# 升级后验收（手册 4.3 每批验证点、改进文档 §7.3-9）：节点回到 Ready、kubelet 版本到位。
+# 不通过返回非零——调用方以 [STATUS] failed 收尾，不打 changed（升级已发生但验收没过，
+# 不能让队列当成功推进）。Ready 等待有界：最长 12 x 5s。sleep 在桩测试里是 no-op。
+verify_node_after_upgrade() { # $1=node $2=target_upstream(如 1.38.2)
+    local node=$1 want=$2 try=0 ready="" ok=0
+    if ! has_cluster_access; then
+        echo "[WARN] no cluster credentials; skipped post-upgrade acceptance (verify manually: kubectl get node $node -o wide)"
+        return 0
+    fi
+    setup_kube
+    while [ "$try" -lt 12 ]; do
+        try=$((try + 1))
+        ready=$(kubectl get node "$node" --no-headers 2>/dev/null | awk '{print $2}')
+        case "$ready" in
+            Ready|Ready,*) ok=1; break ;;
+        esac
+        sleep 5
+    done
+    if [ "$ok" -ne 1 ]; then
+        echo "[fail] node $node not Ready after upgrade (status: ${ready:-unreachable}); check: kubectl get node $node -o wide, crictl ps, journalctl -u kubelet"
+        return 1
+    fi
+    local ver
+    ver=$(kubectl get node "$node" -o jsonpath='{.status.nodeInfo.kubeletVersion}' 2>/dev/null)
+    if [ "$ver" != "v$want" ]; then
+        echo "[fail] kubelet on $node reports ${ver:-<none>}, expected v$want (package upgraded but restart failed? check: systemctl status kubelet)"
+        return 1
+    fi
+    echo "[ok] acceptance: $node Ready, kubelet v$want"
+    return 0
 }
 
 do_upgrade_control() {
@@ -1545,9 +1617,21 @@ should use 'upgrade-node' instead (see manual section 5.2)"
 
     confirm_word upgrade "control-plane components will be upgraded to v$UP (apiserver restarts, cluster version goes with it)"
 
-    # 升级前 etcd 快照（手册第三节：次版本必须、补丁建议；回滚唯一依赖）
+    # 升级前先备份 /etc/kubernetes/pki（手册 9.3 手工路线要求）：一条 tar 的事，
+    # 失败要在动任何东西之前停下
+    local pki_dir pki_stamp
+    pki_dir="${K8S_PKI_BACKUP_DIR:-/var/backups/k8s-pki}"
+    pki_stamp=$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$pki_dir"
+    echo "Backing up /etc/kubernetes/pki -> $pki_dir/pki-pre-upgrade-$pki_stamp.tar.gz ..."
+    tar -C "${K8S_ETC_DIR:-/etc/kubernetes}" -czf "$pki_dir/pki-pre-upgrade-$pki_stamp.tar.gz" pki \
+        || die "pki backup failed (check $pki_dir); nothing has been changed yet"
+    log_chg "backup" "${K8S_ETC_DIR:-/etc/kubernetes}/pki" "$pki_dir/pki-pre-upgrade-$pki_stamp.tar.gz"
+
+    # 升级前 etcd 快照（手册第三节：次版本必须、补丁建议；回滚唯一依赖）。
+    # 带 --pre-upgrade 标记：不参与日常轮转，观察窗口内不会被例行备份挤掉
     echo "Backing up etcd before upgrade ..."
-    do_etcd_backup
+    do_etcd_backup --pre-upgrade
 
     echo "Running preflight: kubeadm upgrade plan ..."
     log_net "kubeadm upgrade plan" kubeadm upgrade plan
@@ -1559,6 +1643,9 @@ should use 'upgrade-node' instead (see manual section 5.2)"
 
     # 控制面 kubelet 升级前先 drain（官方要求；CoreDNS 等负载可能在控制面节点上）
     if has_cluster_access; then
+        if [ "$(control_plane_count)" = "1" ]; then
+            echo "[WARN] single control-plane cluster: draining evicts CoreDNS, cluster DNS goes down until uncordon (expected here)"
+        fi
         echo "Draining self before kubelet upgrade ..."
         kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=5m \
             || die "drain failed (check PDB: kubectl get pdb -A); if you stop here, remember \
@@ -1569,6 +1656,7 @@ should use 'upgrade-node' instead (see manual section 5.2)"
 
     echo "Installing kubelet/kubectl v$UP ..."
     install_k8s_pkgs "$FULL" kubelet kubectl
+    systemctl daemon-reload   # kubeadm 重写了 kubelet 的单元/环境文件，不 reload 重启的还是旧配置
     systemctl restart kubelet
 
     if has_cluster_access; then
@@ -1576,6 +1664,10 @@ should use 'upgrade-node' instead (see manual section 5.2)"
         kubectl uncordon "$node" || true
     fi
     echo "[ok] control plane upgraded: $(kubeadm version -o short)"
+    if ! verify_node_after_upgrade "$node" "$UP"; then
+        echo "[STATUS] failed"
+        exit 1
+    fi
     kubectl get node "$node" -o wide 2>/dev/null || true
     echo "[STATUS] changed"
 }
@@ -1584,28 +1676,43 @@ do_upgrade_node() {
     need_root
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     detect_pkg
-    local series="" drain=0
+    # 默认 drain：手册 4.2/5.2 的节点顺序就是 drain -> 升级 -> uncordon。
+    # --no-drain 给单节点集群 / 不需要排空的场景；--drain 保留为兼容旧调用（现在默认就是 drain）
+    local series="" drain=1
     while [ $# -gt 0 ]; do
         case $1 in
-            -k)      series=$2; shift ;;
-            -y)      ASSUME=1 ;;
-            --drain) drain=1 ;;
-            *)       die "upgrade-node: unknown option $1 (usage: upgrade-node [-k SERIES] [--drain] [-y])" ;;
+            -k)         series=$2; shift ;;
+            -y)         ASSUME=1 ;;
+            --drain)    : ;;
+            --no-drain) drain=0 ;;
+            *)          die "upgrade-node: unknown option $1 (usage: upgrade-node [-k SERIES] [--no-drain] [-y])" ;;
         esac
         shift
     done
     resolve_upgrade_target "$series"
+
+    # 角色顺序（手册 5.1/5.2）：upgrade apply 只跑在首控制面（走 upgrade-control）；
+    # 在首控制面上误跑 upgrade-node 会在 apply 之前动 kubeadm 包，直接拦下
+    local node first_cp
+    node=$(uname -n)
+    if has_cluster_access && is_control_plane; then
+        first_cp=$(first_control_plane)
+        if [ -n "$first_cp" ] && [ "$first_cp" = "$node" ]; then
+            die "this node ($node) is the FIRST control plane: run 'upgrade-control' here \
+(apply must come before anything else); upgrade-node is for the other control planes and workers"
+        fi
+    fi
     confirm_word upgrade "kubelet/kubeadm on this node will be upgraded to v$UP (kubelet restarts, local pods rescheduled by the cluster)"
 
-    local node; node=$(uname -n)
     if [ "$drain" -eq 1 ]; then
         if has_cluster_access; then
             echo "Draining self before upgrade ..."
             setup_kube
-            kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data || die "drain failed; fix it before upgrading"
+            kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=5m \
+                || die "drain failed (check PDB: kubectl get pdb -A); fix it, or rerun with --no-drain"
         else
-            echo "[WARN] --drain requested but no cluster credentials on this node (no admin.conf/KUBECONFIG);"
-            echo "       drain this node from the control plane first, then run upgrade-node"
+            echo "[WARN] drain is the default but there are no cluster credentials on this node (no admin.conf/KUBECONFIG);"
+            echo "       skipping drain (drain this node from the control plane first if needed)"
         fi
     fi
 
@@ -1615,15 +1722,202 @@ do_upgrade_node() {
     kubeadm upgrade node
     echo "Installing kubelet/kubectl v$UP ..."
     install_k8s_pkgs "$FULL" kubelet kubectl
+    systemctl daemon-reload   # kubeadm upgrade node 重写了 kubelet 的单元/环境文件
     systemctl restart kubelet
 
     if [ "$drain" -eq 1 ] && has_cluster_access; then
         echo "Uncordoning self ..."
         setup_kube
-        kubectl uncordon "$node"
+        kubectl uncordon "$node" || true
     fi
     echo "[ok] node upgraded: kubelet $(kubelet --version | awk '{print $2}')"
+    if ! verify_node_after_upgrade "$node" "$UP"; then
+        echo "[STATUS] failed"
+        exit 1
+    fi
     echo "[STATUS] changed"
+}
+
+# ============================================================
+# upgrade-precheck —— 跨 minor 升级前的本机前置检查（只读，不改系统）
+# ============================================================
+# 手册 5.0 + 改进文档 §7.3-1/2/11：cgroup v2、时间同步、containerd 按【目标系列】分档、
+# CRI 实测、CNI 在位、版本偏差（不降级/不跳 minor）、目标镜像清单、pause 对齐。
+# 汇总表：每项检查什么 / 实际值 / 结论；终端打一遍，文件里由日志模块留全量。
+# 弃用 API 没有离线检查手段，打印提示人工对照 release notes。
+# 用法顺序（手册 5.0.1）：repo-switch -k <目标> -> upgrade-precheck -k <目标> -> upgrade-control
+do_upgrade_precheck() {
+    need_root
+    command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found (upgrade-precheck runs on an existing node)"
+    command -v containerd >/dev/null 2>&1 || die "containerd not found"
+    command -v crictl >/dev/null 2>&1 || die "crictl not found"
+    detect_pkg
+    local series=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift ;;
+            *)  die "upgrade-precheck: unknown option $1 (usage: upgrade-precheck [-k SERIES])" ;;
+        esac
+        shift
+    done
+    local cur cur_series
+    cur=$(kubeadm version -o short) || die "cannot read kubeadm version"   # e.g. v1.37.2
+    cur_series=$(printf '%s' "${cur#v}" | awk -F. '{print $1"."$2}')
+    [ -n "$series" ] || series=$cur_series
+    local t_minor
+    t_minor=$(printf '%s' "$series" | awk -F. '{print $2}')
+    [[ "$t_minor" =~ ^[0-9]+$ ]] || die "cannot parse series '$series' (expected e.g. 1.38)"
+
+    echo "== upgrade preflight: $cur -> v$series.x =="
+    local fails=0 warns=0
+
+    # 1) cgroup v2：K8s 1.35 起官方弃用 cgroup v1，kubelet 默认拒启
+    local cg
+    cg=$(stat -fc %T /sys/fs/cgroup 2>/dev/null) || true   # stat 失败 = 拿不到，按缺失报
+    if [ "$cg" = "cgroup2fs" ]; then
+        echo "[ok]   cgroup v2 : cgroup2fs"
+    else
+        echo "[fail] cgroup v2 : got '${cg:-unknown}'; kubelet >= 1.35 needs cgroup2fs (migrate to cgroup v2 first)"
+        fails=$((fails + 1))
+    fi
+
+    # 2) 时间同步（口径同 do_precheck：证书有效期 / bootstrap token 都吃时钟偏差）
+    if command -v timedatectl >/dev/null 2>&1; then
+        if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
+            echo "[ok]   time sync : NTP synchronized"
+        else
+            echo "[warn] time sync : not reported synchronized (check chrony/timesyncd)"
+            warns=$((warns + 1))
+        fi
+    fi
+
+    # 3) containerd 按目标系列分档（kubeadm >= 1.36 只配 containerd 2.x；不是按已装 kubeadm）
+    local cv cmaj cmin need_desc cd_ok=0
+    cv=$(containerd --version 2>/dev/null | awk 'NR==1 {print $3}' | tr -d ',v')   # "v1.7.27" -> 1.7.27
+    cmaj=${cv%%.*}
+    cmin=${cv#*.}; cmin=${cmin%%.*}
+    if [ "$t_minor" -ge 36 ]; then
+        need_desc=">= 2.0 (k8s v$series requires containerd 2.x)"
+        case "$cmaj" in 2|3) cd_ok=1 ;; esac
+    else
+        need_desc=">= 1.7"
+        if [ "${cmaj:-0}" -gt 1 ] || { [ "$cmaj" -eq 1 ] && [ "${cmin:-0}" -ge 7 ]; }; then cd_ok=1; fi
+    fi
+    if [ -n "$cv" ] && [ "$cd_ok" -eq 1 ]; then
+        echo "[ok]   containerd: $cv ($need_desc)"
+        if [ "$cmaj" -eq 1 ]; then
+            echo "[warn] containerd: 1.x is EOL upstream; plan a move to containerd.io 2.x"
+            warns=$((warns + 1))
+        fi
+    else
+        echo "[fail] containerd: ${cv:-not found} but v$series needs containerd $need_desc"
+        fails=$((fails + 1))
+    fi
+
+    # 4) CRI 实测：插件状态不代表 runtime 服务已注册（AGENTS 高频坑），以 crictl info 为准
+    if crictl info >/dev/null 2>&1; then
+        echo "[ok]   CRI       : crictl info ok"
+    else
+        echo "[fail] CRI       : crictl info failed (containerd down? config broken? journalctl -u containerd)"
+        fails=$((fails + 1))
+    fi
+
+    # 5) CNI 在位：二进制（缺失=非 hostNetwork Pod 全卡 ContainerCreating）+ flannel DaemonSet
+    #    目录与 rhel 家族 cni_binaries 的 CNI_BIN_DIR/CNI_SRC_DIR 同名，可环境变量重定向（测试用）
+    if [ -x "${CNI_BIN_DIR:-/opt/cni/bin}/loopback" ] || [ -x "${CNI_SRC_DIR:-/usr/libexec/cni}/loopback" ]; then
+        echo "[ok]   CNI bin   : loopback plugin present"
+    else
+        echo "[fail] CNI bin   : ${CNI_BIN_DIR:-/opt/cni/bin}/loopback missing (cni binaries not installed?)"
+        fails=$((fails + 1))
+    fi
+    if has_cluster_access; then
+        setup_kube
+        if kubectl -n kube-flannel get ds kube-flannel-ds >/dev/null 2>&1; then
+            echo "[ok]   CNI ds    : kube-flannel-ds present"
+        else
+            echo "[warn] CNI ds    : kube-flannel-ds not found (a different CNI? confirm its v$series compatibility yourself)"
+            warns=$((warns + 1))
+        fi
+    fi
+
+    # 6) 版本偏差：不降级、不跳 minor（与 resolve_upgrade_target 的闸同一口径，这里先报给人看）
+    local c_min
+    c_min=$(printf '%s' "${cur#v}" | awk -F. '{print $2}')
+    if [ "$t_minor" -lt "$c_min" ]; then
+        echo "[fail] version   : v$series is OLDER than running $cur (downgrade is not supported)"
+        fails=$((fails + 1))
+    elif [ "$t_minor" -gt "$((c_min + 1))" ]; then
+        echo "[fail] version   : v$series skips minors from $cur (upgrade one minor at a time)"
+        fails=$((fails + 1))
+    else
+        echo "[ok]   version   : $cur -> v$series.x (in-window)"
+    fi
+
+    # 7) 目标镜像清单：kubeadm 会预拉的新 tag 是否在本地镜像库里（§7.3-1）
+    local parsed t_up imgs="" have="" repo img total=0 missing=0
+    t_up=""
+    if parsed=$(resolve_series_version "$series"); then
+        read -r t_up _ <<<"$parsed"
+    else
+        echo "[fail] images    : cannot resolve latest patch of v$series (repo still on the old series? run repo-switch -k $series first)"
+        fails=$((fails + 1))
+    fi
+    if [ -n "$t_up" ]; then
+        # || true：无凭据时 kubectl 空、grep -m1 无匹配 rc 1，pipefail 下会让整条赋值中止
+        repo=$(kubectl -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' 2>/dev/null \
+            | grep -m1 'imageRepository' | awk '{gsub(/"/, "", $2); print $2}') || true
+        [ -n "$repo" ] || repo="registry.k8s.io"
+        imgs=$(kubeadm config images list --kubernetes-version "v$t_up" --image-repository "$repo" 2>/dev/null) || true
+        if [ -n "$imgs" ]; then
+            have=$(ctr -n k8s.io images ls -q 2>/dev/null) || true
+            while IFS= read -r img; do
+                [ -n "$img" ] || continue
+                total=$((total + 1))
+                if ! grep -qxF -- "$img" <<<"$have"; then
+                    missing=$((missing + 1))
+                    echo "       [warn] not in local image store: $img"
+                fi
+            done <<<"$imgs"
+            if [ "$missing" -eq 0 ]; then
+                echo "[ok]   images    : all $total target images already in the local store"
+            else
+                echo "[warn] images    : $missing of $total missing locally ('upgrade apply' will pull them; \
+private registry? sync the new tags first: sync-images.sh push --pull-missing)"
+                warns=$((warns + 1))
+            fi
+            # pause 对齐（§7.3-2）：containerd 的 sandbox_image 应与目标版本的 pause 一致
+            local pause_want sandbox pt st
+            pause_want=$(printf '%s\n' "$imgs" | awk '/\/pause:/ {p=$0} END {if (p != "") print p}')
+            # -m1 单独写：合成短选项里 -m 会把后面的 oE 吃成计数参数（invalid max count）
+            sandbox=$(grep -hE -o -m1 '(sandbox_image|pinned_images\.sandbox)[[:space:]]*=[[:space:]]*"[^"]+"' \
+                "${CONTAINERD_CONFIG_FILE:-/etc/containerd/config.toml}" 2>/dev/null \
+                | sed -E 's/^.*"([^"]+)"$/\1/') || true   # 配置里没有该字段时 grep rc 1，兜掉
+            if [ -n "$pause_want" ] && [ -n "$sandbox" ]; then
+                pt=${pause_want##*/pause:}
+                st=${sandbox##*/pause:}
+                if [ "$pt" = "$st" ]; then
+                    echo "[ok]   pause     : sandbox_image matches target ($sandbox)"
+                else
+                    echo "[warn] pause     : sandbox_image is $sandbox, target needs pause:$pt \
+(run containerd-config after the upgrade to align)"
+                    warns=$((warns + 1))
+                fi
+            fi
+        else
+            echo "[warn] images    : 'kubeadm config images list' produced nothing (verify manually)"
+            warns=$((warns + 1))
+        fi
+    fi
+
+    echo "[info] deprecated API: no offline check — scan the v$series release notes before upgrade-control"
+
+    if [ "$fails" -gt 0 ]; then
+        echo "== preflight FAILED: $fails check(s) failed, $warns warning(s) =="
+        echo "[STATUS] failed"
+        exit 1
+    fi
+    echo "== preflight PASS: $warns warning(s) =="
+    echo "[STATUS] ok"
 }
 
 # ============================================================
@@ -1644,14 +1938,15 @@ Actions:
   uncordon NODE                 make node schedulable again
   smoke-test                    scheduling / Service / DNS test (auto cleanup)
   image-source [REF]            trace which registry/mirror serves an image (default nginx:1.31-alpine)
-  etcd-backup [DIR] [-k N]      etcd snapshot (default DIR=/var/backups/k8s-etcd, keep 5)
+  etcd-backup [DIR] [-k N] [--pre-upgrade]   etcd snapshot (default keep 5; --pre-upgrade snapshots are never rotated)
   etcd-verify FILE              validate a snapshot file
   etcd-restore FILE [-y] [--force]  DANGEROUS: stop control plane and restore etcd
   certs-check                   certificate expiry overview (control plane)
   certs-renew [-y]              renew all certificates (pki backed up first)
   upgrade-plan                  kubeadm upgrade plan (read-only)
-  upgrade-control [-k 1.34] [-y]    upgrade FIRST control plane only (etcd backup + apply + drain)
-  upgrade-node [-k 1.34] [--drain] [-y]  upgrade this node (kubeadm upgrade node)
+  upgrade-precheck [-k 1.38]    preflight checks for a minor upgrade (read-only; run AFTER repo-switch)
+  upgrade-control [-k 1.34] [-y]    upgrade FIRST control plane only (pki/etcd backup + apply + drain)
+  upgrade-node [-k 1.34] [--no-drain] [-y]  upgrade this node (drain by default; NOT on the first control plane)
   help                          this help
 
 Notes:
@@ -1685,6 +1980,7 @@ main() {
         certs-check)     do_certs_check "$@" ;;
         certs-renew)     do_certs_renew "$@" ;;
         upgrade-plan)    do_upgrade_plan "$@" ;;
+        upgrade-precheck) do_upgrade_precheck "$@" ;;
         upgrade-control) do_upgrade_control "$@" ;;
         upgrade-node)    do_upgrade_node "$@" ;;
         help|-h|--help)  usage ;;

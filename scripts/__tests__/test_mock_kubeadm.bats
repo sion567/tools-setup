@@ -432,9 +432,169 @@ EOF
     assert_contains "no package found for series v1.30 (pkgs.k8s.io keeps only the last 3 minors)" "$ERR" "explains the 3-minor window"
 }
 
-# ---- 以下按《升级维护手册》9.2 的目标行为占位：落地时把断言写全、去掉 skip（规格见改进文档 §7.2 / §7.3）----
-@test "t_kubeadm_install_pkgs_unlock_scope" { skip "手册 9.2 P1-3：只解锁本次实际安装的包，去掉 --allow-change-held-packages"; }
-@test "t_kubeadm_upgrade_control_sequence" { skip "手册 9.2 P1-1：仅首控制面校验 → precheck → etcd 备份 → … → hold"; }
-@test "t_upgrade_node_role_order" { skip "手册 9.2 P1-1：控制面 / Worker 各自的顺序，默认 drain"; }
-@test "t_upgrade_target_refuses_downgrade_and_minor_skip" { skip "改进文档 §7.3-4：装包之前拒绝降级和跳 minor"; }
-@test "t_k8s_update_refuses_minor_bump" { skip "改进文档 §7.3-3：k8s-update -k <新系列> 不能跨 minor"; }
+# ---- 9.2 升级链（规格原为 skip 占位，随落地逐条转实；规格见改进文档 §7.2 / §7.3）----
+# （原 skip 占位 t_kubeadm_install_pkgs_unlock_scope / t_kubeadm_upgrade_control_sequence /
+#   t_upgrade_node_role_order 已随 9.2 落地转为实装，断言见 k8s-ops.bats 的
+#   t_install_k8s_pkgs_unholds_only_requested_apt、
+#   t_upgrade_control_full_flow_backup_apply_drain_uncordon、
+#   t_upgrade_node_refuses_first_control_plane / t_upgrade_node_full_flow_*；
+#   t_k8s_update_refuses_minor_bump 是生成物动作，两家族对称用例在
+#   debian_13.bats / rocky_9.bats。）
+
+@test "t_upgrade_target_refuses_downgrade_and_minor_skip" {
+    # §7.3-4：装 kubeadm 包之前拒绝降级和跳 minor——脚本是先装目标版本的 kubeadm
+    # 再 upgrade apply，传低系列会先把 kubeadm 降级，等 apply 失败已经晚了
+    # shellcheck disable=SC2034
+    PKG=apt
+    export FAKE_KUBEADM_VERSION=1.38.2
+    export FAKE_APT_KUBEADM=1.37.4-1.1
+    run_fn resolve_upgrade_target 1.37
+    assert_eq 1 "$RC" "降级拒绝"
+    assert_contains "refusing to downgrade: current v1.38.2 -> target v1.37.4" "$ERR" "报错带当前与目标版本"
+
+    export FAKE_KUBEADM_VERSION=1.37.2
+    export FAKE_APT_KUBEADM=1.39.1-1.1
+    run_fn resolve_upgrade_target 1.39
+    assert_eq 1 "$RC" "跳 minor 拒绝"
+    assert_contains "refusing to skip minors" "$ERR" "报错说明逐 minor 升级"
+    assert_contains "v1.37 -> v1.38" "$ERR" "给出合法路径提示"
+
+    # 放行面：同系列更高补丁 + 跨一个 minor
+    export FAKE_APT_KUBEADM=1.37.3-1.1
+    run_fn resolve_upgrade_target 1.37
+    assert_eq 0 "$RC" "同系列更高补丁放行"
+    export FAKE_APT_KUBEADM=1.38.2-1.1
+    run_fn resolve_upgrade_target 1.38
+    assert_eq 0 "$RC" "跨一个 minor 放行"
+    unset FAKE_KUBEADM_VERSION FAKE_APT_KUBEADM
+}
+
+# ---------------------------------------------------------------- upgrade-precheck（手册 5.0、§7.3-1/2/11）
+_precheck_env() { # 共用桩：worker/控制面无关的只读检查；FAKE_* 控制各项结论
+    # shellcheck disable=SC2034
+    PKG=apt
+    export FAKE_KUBEADM_VERSION="${FAKE_KUBEADM_VERSION:-1.37.2}"
+    # CNI 二进制落点重定向到临时目录（k8s-ops.sh 的 precheck 读同名变量）
+    mkdir -p "$TMP_DIR/cni-bin"
+    printf '#!/bin/sh\n' > "$TMP_DIR/cni-bin/loopback"
+    chmod +x "$TMP_DIR/cni-bin/loopback"
+    export CNI_BIN_DIR="$TMP_DIR/cni-bin"
+    stub id <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    stub stat <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *%T*) printf '%s\n' "${FAKE_CGROUP:-cgroup2fs}" ;;
+esac
+exit 0
+EOF
+    stub containerd <<'EOF'
+#!/usr/bin/env bash
+# 默认 2.x：目标系列默认取当前（1.37），1.36+ 要求 containerd 2.x
+printf 'containerd github.com/containerd/containerd %s 8e5b673\n' "${FAKE_CONTAINERD_VERSION:-v2.1.3}"
+EOF
+    stub crictl <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *info*) exit "${FAKE_CRI_RC:-0}" ;;
+esac
+exit 0
+EOF
+    stub ctr <<'EOF'
+#!/usr/bin/env bash
+cat "$TMP_DIR/ctr-images.txt" 2>/dev/null
+exit 0
+EOF
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"get cm kubeadm-config"*) cat "$TMP_DIR/kubeadm-cm" 2>/dev/null; exit 0 ;;
+    *"kube-flannel"*) exit "${FAKE_FLANNEL_RC:-0}" ;;
+esac
+exit 0
+EOF
+}
+
+@test "t_upgrade_precheck_cgroup_v2" {
+    _precheck_env
+    export FAKE_CGROUP="cgroup2fs"
+    run_fn do_upgrade_precheck
+    assert_eq 0 "$RC" "cgroup v2 rc 0"
+    assert_contains "[ok]   cgroup v2 : cgroup2fs" "$OUT"
+    export FAKE_CGROUP="tmpfs"   # cgroup v1 / 混合层级
+    run_fn do_upgrade_precheck
+    assert_eq 1 "$RC" "cgroup v1 判失败"
+    assert_contains "[fail] cgroup v2 : got 'tmpfs'" "$OUT"
+    assert_contains "[STATUS] failed" "$OUT" "有失败项按 failed 收尾"
+}
+
+@test "t_upgrade_precheck_containerd_by_series" {
+    _precheck_env
+    # 目标 1.38：kubeadm >= 1.36 只配 containerd 2.x，1.x 拒绝（不按已装 kubeadm 判）
+    export FAKE_APT_KUBEADM=1.38.2-1.1
+    export FAKE_CONTAINERD_VERSION="v1.7.27"
+    run_fn do_upgrade_precheck -k 1.38
+    assert_eq 1 "$RC" "目标 1.38 拒绝 containerd 1.x"
+    assert_contains "v1.38 requires containerd 2.x" "$OUT"
+    export FAKE_CONTAINERD_VERSION="v2.1.3"
+    export FAKE_KUBEADM_VERSION=1.38.2
+    run_fn do_upgrade_precheck -k 1.38
+    assert_eq 0 "$RC" "containerd 2.x 放行"
+    # 目标 1.35：1.7 仍够（1.35 是最后一个支持 1.7 的系列），但要打 EOL 提示
+    export FAKE_KUBEADM_VERSION=1.35.1
+    export FAKE_APT_KUBEADM=1.35.3-1.1
+    export FAKE_CONTAINERD_VERSION="v1.7.27"
+    run_fn do_upgrade_precheck -k 1.35
+    assert_eq 0 "$RC" "目标 1.35 放行 containerd 1.7"
+    assert_contains "EOL upstream" "$OUT"
+    unset FAKE_KUBEADM_VERSION FAKE_APT_KUBEADM
+}
+
+@test "t_upgrade_precheck_images_for_target" {
+    _precheck_env
+    export FAKE_KUBEADM_VERSION=1.37.2
+    printf 'imageRepository: registry.aliyuncs.com/google_containers\n' > "$TMP_DIR/kubeadm-cm"
+    cat > "$TMP_DIR/kubeadm-images.txt" <<'EOF'
+registry.aliyuncs.com/google_containers/kube-apiserver:v1.37.2
+registry.aliyuncs.com/google_containers/kube-controller-manager:v1.37.2
+registry.aliyuncs.com/google_containers/pause:3.10
+EOF
+    cp "$TMP_DIR/kubeadm-images.txt" "$TMP_DIR/ctr-images.txt"
+    run_fn do_upgrade_precheck
+    assert_eq 0 "$RC" "目标镜像全部在场 rc 0"
+    assert_contains "all 3 target images already in the local store" "$OUT"
+    # 缺 2 张只 warn 不 fail；pause tag 与 sandbox_image 不一致也 warn（§7.3-2）
+    printf 'registry.aliyuncs.com/google_containers/kube-apiserver:v1.37.2\n' > "$TMP_DIR/ctr-images.txt"
+    printf '    sandbox_image = "registry.aliyuncs.com/google_containers/pause:3.9"\n' > "$TMP_DIR/containerd-config.toml"
+    CONTAINERD_CONFIG_FILE="$TMP_DIR/containerd-config.toml" run_fn do_upgrade_precheck
+    assert_eq 0 "$RC" "缺镜像 / pause 偏差只 warn，不判失败"
+    assert_contains "2 of 3 missing locally" "$OUT" "缺镜像逐条 warn 并计数"
+    assert_contains "not in local image store: registry.aliyuncs.com/google_containers/pause:3.10" "$OUT"
+    assert_contains "sandbox_image is registry.aliyuncs.com/google_containers/pause:3.9" "$OUT" \
+        "sandbox_image 与目标 pause 不一致要提示"
+    assert_contains "target needs pause:3.10" "$OUT"
+    unset FAKE_KUBEADM_VERSION
+}
+
+@test "t_upgrade_precheck_version_skew_and_repo_hint" {
+    _precheck_env
+    export FAKE_KUBEADM_VERSION=1.37.2
+    # 跳 minor：precheck 报失败（硬闸在 resolve_upgrade_target，这里先报给人看）
+    export FAKE_APT_KUBEADM=1.39.1-1.1
+    FAKE_CONTAINERD_VERSION="v2.1.3"
+    run_fn do_upgrade_precheck -k 1.39
+    assert_eq 1 "$RC" "跳 minor 判失败"
+    assert_contains "[fail] version   : v1.39 skips minors from v1.37.2" "$OUT"
+    # 仓库没切到目标系列：解析不到目标补丁版，提示先跑 repo-switch（§7.3-1 的前置链）
+    export FAKE_APT_KUBEADM=1.30.0-1.1
+    run_fn do_upgrade_precheck -k 1.38
+    assert_contains "cannot resolve latest patch of v1.38" "$OUT"
+    assert_contains "repo-switch -k 1.38" "$OUT"
+    # 窗口内：报 ok
+    export FAKE_APT_KUBEADM=1.38.2-1.1
+    run_fn do_upgrade_precheck -k 1.38
+    assert_contains "[ok]   version   : v1.37.2 -> v1.38.x (in-window)" "$OUT"
+    unset FAKE_KUBEADM_VERSION FAKE_APT_KUBEADM
+}

@@ -67,6 +67,12 @@
    导出包里本就没有密码（密码在钥匙串里，换电脑需重新输入）。同期在 README 加一节
    **「无 GUI 应急路径」**：SSH + scripts/ CLI 全流程可操作——薄壳设计的天然兜底，
    保证管理员不可用时别人也能接手。
+7. **openEuler / 国产 RHEL 血统支持**（2026-12-26 评审遗留，已拍板：国产系统要支持）
+   `detect_distro` 已按 `ID_LIKE` 含 rhel/fedora/centos 放行 openEuler 等衍生版，但下游没跟上：
+   docker-ce 仓库路径（centos 目录 + `$releasever` 映射）、pkgs.k8s.io rpm 源在 openEuler 的
+   可用性、逗号风格的 `ID_LIKE="rhel, fedora"`、`/usr/share/dnf5/repos.d` 新布局；
+   openeuler.bats 的 §2.4 步骤 3/4 仍是 skip。按改进文档 §2.4 的接入步骤补齐下游适配并落测试；
+   短期兜底：装不了的动作（docker / k8s）提前 `die "not supported yet"`，别让用户走到 `dnf` 才失败。
 
 ## 中期规划（规模驱动：机器过了 30 台再动）
 

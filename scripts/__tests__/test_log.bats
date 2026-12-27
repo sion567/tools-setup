@@ -144,6 +144,11 @@ _demo_net() {
     log_init demo
     log_net "curl flannel" true
 }
+_demo_envproxy_only() {   # 只调 log_env_proxy：夹具自带 set -Eeuo pipefail，能抓「赋值失败中止」类回归
+    log_init demo
+    log_env_proxy probe
+    echo "REACHED"
+}
 DEMOS
 }
 teardown() {
@@ -350,6 +355,19 @@ EOF
     assert_contains "proxy [curl flannel] session: http_proxy=http://sessproxy:8080 https_proxy= no_proxy=localhost,127.0.0.1 |" "$(evt_of)" "session proxy recorded"
     assert_contains "file($ENV_PROXY_FILE): http_proxy=\"http://fileuser:***@10.0.0.9:3128\" no_proxy=\"localhost,10.0.0.0/8\"" "$(evt_of)" "env-file proxy recorded, password masked"
     assert_contains "run   [curl flannel] true" "$(evt_of)" "log_net still runs the command through log_cmd"
+}
+
+@test "t_log_env_proxy_empty_env_file_survives_errexit" {
+    # 回归：环境文件里一行代理都没有（没跑过代理接入的直连机器）时，grep 无匹配返回 1，
+    # set -e + pipefail 会把整条赋值判失败、直接中止脚本。run_fn 的子 shell 不开 -e 抓不到，
+    # 所以走 demo 夹具（自带 set -Eeuo pipefail 的真实 bash）实跑。
+    export ENV_PROXY_FILE="$TMP_DIR/env_empty"
+    : > "$ENV_PROXY_FILE"
+    run_demo _demo_envproxy_only
+    assert_eq 0 "$RC" "rc (empty env file must not abort the script)"
+    assert_contains "REACHED" "$OUT" "script keeps running after log_env_proxy"
+    assert_contains "proxy [probe] session:" "$(evt_of)" "event line written even with nothing to record"
+    assert_contains "| file($ENV_PROXY_FILE):" "$(evt_of)" "empty file section still recorded"
 }
 
 # ---------------------------------------------------------------- 接入后的验收

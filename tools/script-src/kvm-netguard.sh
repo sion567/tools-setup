@@ -12,10 +12,19 @@ chg_note() { # $1=动作 $2=对象 [结果]
 
 # 真跑：执行并记台账（dry-run 打印「将要做」，真跑打印「做了」）。
 # 自包含：导出给 net_guard_apply 的独立子进程，那里没有日志模块
+# （与 setup-ip.sh 的 run_chg 保持同一形态：DRY_RUN 放行 + 有 log_cmd 走 log_cmd）
 run_chg() { # $1=对象说明；其余=命令
     local what="$1"; shift
+    if (( ${DRY_RUN:-0} )); then
+        echo "[dry-run] $*"
+        return 0
+    fi
     local rc=0
-    "$@" || rc=$?
+    if [ "$(declare -F log_cmd)" = "log_cmd" ]; then
+        log_cmd "$what" "$@" || rc=$?
+    else
+        "$@" || rc=$?
+    fi
     chg_note "$what" "-> rc=$rc"
     return "$rc"
 }

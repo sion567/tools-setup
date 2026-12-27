@@ -288,7 +288,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }
@@ -1286,10 +1288,19 @@ chg_note() { # $1=动作 $2=对象 [结果]
 
 # 真跑：执行并记台账（dry-run 打印「将要做」，真跑打印「做了」）。
 # 自包含：导出给 net_guard_apply 的独立子进程，那里没有日志模块
+# （与 setup-ip.sh 的 run_chg 保持同一形态：DRY_RUN 放行 + 有 log_cmd 走 log_cmd）
 run_chg() { # $1=对象说明；其余=命令
     local what="$1"; shift
+    if (( ${DRY_RUN:-0} )); then
+        echo "[dry-run] $*"
+        return 0
+    fi
     local rc=0
-    "$@" || rc=$?
+    if [ "$(declare -F log_cmd)" = "log_cmd" ]; then
+        log_cmd "$what" "$@" || rc=$?
+    else
+        "$@" || rc=$?
+    fi
     chg_note "$what" "-> rc=$rc"
     return "$rc"
 }

@@ -179,13 +179,13 @@ EOF
     rm -f "$TMP_DIR/kubectl.log"
     ASSUME=1 run_fn do_drain node1 -y
     assert_eq 0 "$RC" "drain rc 0"
-    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data" \
+    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data --timeout=5m" \
         "$(sed -n 's/^kubectl //p' "$TMP_DIR/kubectl.log" | grep '^drain ')" \
-        "不带 --force 时没有空参数残留"
+        "--timeout=5m 常驻（PDB 卡住的 drain 显式失败，不挂死流程）；不带 --force 时没有空参数残留"
     rm -f "$TMP_DIR/kubectl.log"
     ASSUME=1 run_fn do_drain node1 --force -y
     assert_eq 0 "$RC" "drain --force rc 0"
-    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data --force" \
+    assert_eq "drain node1 --ignore-daemonsets --delete-emptydir-data --timeout=5m --force" \
         "$(sed -n 's/^kubectl //p' "$TMP_DIR/kubectl.log" | grep '^drain ')" \
         "--force 追加在末尾"
     run_fn do_drain node1 --bogus
@@ -668,7 +668,8 @@ STUBEOF
     assert_eq 0 "$RC" "apt 安装 rc 0"
     assert_eq "$(printf 'apt-mark unhold kubeadm\napt-mark hold kubeadm')" \
         "$(grep '^apt-mark' "$RECLOG")" "解锁面=安装面：只 unhold/hold 本次要装的包"
-    assert_contains "--allow-change-held-packages" "$(cat "$RECLOG")" "held 绕过旗标保留"
+    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" \
+        "不带 --allow-change-held-packages（unhold 没生效时让 apt 显式报 held 错）"
     assert_contains "kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" "钉版串完整"
     PKG=dnf
 }
@@ -758,7 +759,8 @@ case "$*" in
     *"get pods"*) printf 'etcd-cp1   cp1\n'; exit 0 ;;
     *"exec"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
     *"get nodes"*) echo "kubectl $*" >> "$RECLOG"; printf 'cp1    2026-01-01T00:00:00Z\n'; exit 0 ;;
-    *"get node "*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
+    *"status.nodeInfo.kubeletVersion"*) echo "kubectl $*" >> "$RECLOG"; printf 'v1.37.2\n'; exit 0 ;;
+    *"get node "*) echo "kubectl $*" >> "$RECLOG"; printf 'cp1    Ready   v1.37.2\n'; exit 0 ;;
     *"drain"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
     *"uncordon"*) echo "kubectl $*" >> "$RECLOG"; exit 0 ;;
 esac
@@ -774,9 +776,9 @@ STUBEOF
     rm -f "$RECLOG"
     export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
     # 先用真实 mkdir/touch 建好控制面环境文件（mkdir 桩装上后就建不了了）
-    mkdir -p "$TMP_DIR/manifests"
-    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf"
-    for c in mkdir mv rm du ls sleep; do
+    mkdir -p "$TMP_DIR/manifests" "$TMP_DIR/k8s-etc/pki"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf" "$TMP_DIR/k8s-etc/pki/ca.crt"
+    for c in mkdir mv rm du ls sleep tar; do
         stub "$c" <<STUBEOF
 #!/usr/bin/env bash
 echo "$c \$*" >> "\$RECLOG"
@@ -784,6 +786,7 @@ exit 0
 STUBEOF
     done
     K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        K8S_ETC_DIR="$TMP_DIR/k8s-etc" K8S_PKI_BACKUP_DIR="$TMP_DIR/pki-backup" \
         ASSUME=1 run_fn do_upgrade_control -k 1.37
     assert_eq 0 "$RC" "首控制面升级 rc 0"
     local log; log=$(cat "$RECLOG")
@@ -791,17 +794,35 @@ STUBEOF
     assert_contains "kubeadm upgrade apply v1.37.2" "$log" "apply 目标版本正确"
     assert_contains "kubectl drain cp1" "$log" "apply 后 drain 本节点"
     assert_contains "kubectl uncordon cp1" "$log" "重启后 uncordon"
-    assert_contains "apt-get install -y --allow-change-held-packages kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版"
-    assert_contains "apt-get install -y --allow-change-held-packages kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
+    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版（无 held 绕过旗标）"
+    assert_contains "apt-get install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
     assert_contains "snapshot save" "$log" "升级前自动备份 etcd"
-    # 顺序：备份 -> plan -> 装 kubeadm -> apply -> drain -> 装 kubelet -> restart -> uncordon
-    local apply_line drain_line install_kubelet_line restart_line
+    assert_contains "etcd-snapshot-pre-upgrade-" "$log" "升级前快照带 pre-upgrade 标记（不参与轮转）"
+    assert_contains "tar -C $TMP_DIR/k8s-etc -czf $TMP_DIR/pki-backup/pki-pre-upgrade-" "$log" "升级前备份 /etc/kubernetes/pki"
+    assert_contains "systemctl daemon-reload" "$log" "kubeadm 重写单元后 daemon-reload"
+    assert_contains "acceptance: cp1 Ready, kubelet v1.37.2" "$OUT" "升级后验收通过（stdout，不打进命令日志）"
+    # 顺序：pki 备份 -> etcd 备份 -> plan -> 装 kubeadm -> apply -> drain -> 装 kubelet
+    #       -> daemon-reload -> restart -> uncordon -> 验收
+    local apply_line drain_line install_kubelet_line restart_line pki_line etcd_line reload_line accept_line
+    pki_line=$(grep -n "^tar -C" "$RECLOG" | cut -d: -f1)
+    etcd_line=$(grep -n "snapshot save" "$RECLOG" | cut -d: -f1)
     apply_line=$(grep -n "kubeadm upgrade apply" "$RECLOG" | cut -d: -f1)
     drain_line=$(grep -n "kubectl drain cp1" "$RECLOG" | cut -d: -f1)
     install_kubelet_line=$(grep -n "kubelet=1.37.2-1.1" "$RECLOG" | cut -d: -f1)
+    reload_line=$(grep -n "systemctl daemon-reload" "$RECLOG" | cut -d: -f1)
     restart_line=$(grep -n "systemctl restart kubelet" "$RECLOG" | cut -d: -f1)
-    [ -n "$apply_line" ] && [ -n "$drain_line" ] && [ -n "$install_kubelet_line" ] && [ -n "$restart_line" ] || {
-        echo "  FAIL [$BATS_TEST_DESCRIPTION] 关键动作缺失（apply=$apply_line drain=$drain_line kubelet=$install_kubelet_line restart=$restart_line）" >&2
+    accept_line=$(grep -n "status.nodeInfo.kubeletVersion" "$RECLOG" | cut -d: -f1)
+    [ -n "$apply_line" ] && [ -n "$drain_line" ] && [ -n "$install_kubelet_line" ] && [ -n "$restart_line" ] \
+        && [ -n "$pki_line" ] && [ -n "$etcd_line" ] && [ -n "$reload_line" ] && [ -n "$accept_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 关键动作缺失（pki=$pki_line etcd=$etcd_line apply=$apply_line drain=$drain_line kubelet=$install_kubelet_line reload=$reload_line restart=$restart_line accept=$accept_line）" >&2
+        return 1
+    }
+    [ "$pki_line" -lt "$etcd_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] pki 备份必须在 etcd 备份之前" >&2
+        return 1
+    }
+    [ "$etcd_line" -lt "$apply_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 备份必须在 apply 之前" >&2
         return 1
     }
     [ "$drain_line" -gt "$apply_line" ] || {
@@ -812,10 +833,171 @@ STUBEOF
         echo "  FAIL [$BATS_TEST_DESCRIPTION] 升 kubelet 必须在 drain 之后" >&2
         return 1
     }
-    [ "$restart_line" -gt "$install_kubelet_line" ] || {
-        echo "  FAIL [$BATS_TEST_DESCRIPTION] restart kubelet 必须在装包之后" >&2
+    [ "$restart_line" -gt "$reload_line" ] && [ "$reload_line" -gt "$install_kubelet_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] daemon-reload 必须在装包与 restart kubelet 之间" >&2
+        return 1
+    }
+    [ "$accept_line" -gt "$restart_line" ] || {
+        echo "  FAIL [$BATS_TEST_DESCRIPTION] 验收必须在 restart kubelet 之后" >&2
         return 1
     }
     # shellcheck disable=SC2034
     PKG=dnf
+}
+
+# ---------- upgrade-node：角色顺序 + 默认 drain + daemon-reload + 验收（手册 5.1/5.2、§7.3-5/9） ----------
+_upgrade_node_env() { # 共用桩：worker 节点 w1 视角，kubectl 全部记日志并按参数应答
+    # 被测脚本读取的全局变量
+    # shellcheck disable=SC2034
+    PKG=apt
+    # shellcheck disable=SC2034
+    FAKE_CMDS="apt-get"
+    stub id <<'STUBEOF'
+#!/usr/bin/env bash
+echo 0
+STUBEOF
+    stub uname <<'STUBEOF'
+#!/usr/bin/env bash
+echo "${FAKE_NODE_NAME:-w1}"
+STUBEOF
+    stub kubeadm <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubeadm $*" >> "$RECLOG"
+case "$*" in
+    *"version -o short"*) printf 'v1.37.0\n' ;;
+    *"upgrade node"*) : ;;
+esac
+exit 0
+STUBEOF
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub apt-cache <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'kubeadm |  1.37.2-1.1 | https://pkgs.k8s.io/\n'
+STUBEOF
+    stub apt-mark <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub kubelet <<'STUBEOF'
+#!/usr/bin/env bash
+printf 'kubelet v1.37.2\n'
+STUBEOF
+    stub systemctl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$RECLOG"
+exit 0
+STUBEOF
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$RECLOG"
+case "$*" in
+    *"get nodes"*) : ;;   # worker 视角：查不到 CP 行 -> first_control_plane 为空
+    *"status.nodeInfo.kubeletVersion"*) printf 'v1.37.2\n'; exit 0 ;;
+    *"get node "*) printf '%s    Ready   v1.37.2\n' "$(uname -n)"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    RECLOG="$TMP_DIR/upnode.log"
+    export RECLOG
+    rm -f "$RECLOG"
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+}
+
+@test "t_upgrade_node_refuses_first_control_plane" {
+    _upgrade_node_env
+    export FAKE_NODE_NAME=cp1   # 桩 uname 是子进程，必须导出
+    # 首控制面环境：admin.conf + etcd 清单都在，first_control_plane 查到本机
+    mkdir -p "$TMP_DIR/manifests"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf"
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+echo "kubectl $*" >> "$RECLOG"
+case "$*" in
+    *"get nodes"*) printf 'cp1    2026-01-01T00:00:00Z\n'; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    ASSUME=1 K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests" \
+        run_fn do_upgrade_node -k 1.37
+    assert_eq 1 "$RC" "首控制面拒绝 upgrade-node"
+    assert_contains "is the FIRST control plane" "$ERR" "报错指向 upgrade-control"
+    assert_not_contains "apt-get install" "$(cat "$RECLOG")" "拒绝发生在动任何包之前"
+}
+
+@test "t_upgrade_node_full_flow_default_drain_timeout_daemon_reload_acceptance" {
+    _upgrade_node_env
+    ASSUME=1 run_fn do_upgrade_node -k 1.37     # 不带 --drain：默认就 drain
+    assert_eq 0 "$RC" "worker 升级 rc 0"
+    local log; log=$(cat "$RECLOG")
+    assert_contains "kubectl drain w1 --ignore-daemonsets --delete-emptydir-data --timeout=5m" "$log" \
+        "默认 drain 且带 --timeout=5m（§7.3-5）"
+    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版"
+    assert_contains "apt-get install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
+    assert_contains "systemctl daemon-reload" "$log" "kubeadm upgrade node 重写单元后 daemon-reload"
+    assert_contains "kubectl uncordon w1" "$log" "默认 drain 后要 uncordon"
+    assert_contains "acceptance: w1 Ready, kubelet v1.37.2" "$OUT" "升级后验收通过（stdout）"
+    local drain_line install_line reload_line restart_line uncordon_line accept_line
+    drain_line=$(grep -n "kubectl drain w1" "$RECLOG" | head -n1 | cut -d: -f1)
+    install_line=$(grep -n "apt-get install" "$RECLOG" | head -n1 | cut -d: -f1)
+    reload_line=$(grep -n "systemctl daemon-reload" "$RECLOG" | cut -d: -f1)
+    restart_line=$(grep -n "systemctl restart kubelet" "$RECLOG" | cut -d: -f1)
+    uncordon_line=$(grep -n "kubectl uncordon w1" "$RECLOG" | cut -d: -f1)
+    accept_line=$(grep -n "status.nodeInfo.kubeletVersion" "$RECLOG" | cut -d: -f1)
+    [ "$drain_line" -lt "$install_line" ] || { echo "  FAIL [顺序] drain 必须在装包之前" >&2; return 1; }
+    [ "$reload_line" -gt "$install_line" ] && [ "$restart_line" -gt "$reload_line" ] || {
+        echo "  FAIL [顺序] daemon-reload 必须在装包与 restart 之间" >&2; return 1; }
+    [ "$uncordon_line" -gt "$restart_line" ] || { echo "  FAIL [顺序] uncordon 必须在 restart 之后" >&2; return 1; }
+    [ "$accept_line" -gt "$restart_line" ] || { echo "  FAIL [顺序] 验收必须在 restart 之后" >&2; return 1; }
+}
+
+@test "t_upgrade_node_no_drain_opts_out_and_skips_uncordon" {
+    _upgrade_node_env
+    ASSUME=1 run_fn do_upgrade_node -k 1.37 --no-drain
+    assert_eq 0 "$RC" "--no-drain rc 0"
+    local log; log=$(cat "$RECLOG")
+    assert_not_contains "kubectl drain" "$log" "--no-drain 不排空"
+    assert_not_contains "kubectl uncordon" "$log" "没排空就不 uncordon"
+    assert_contains "acceptance: w1 Ready, kubelet v1.37.2" "$OUT" "验收照跑（stdout）"
+}
+
+@test "t_etcd_backup_pre_upgrade_snapshot_survives_rotation" {
+    # §7.3-6：升级前快照带 pre-upgrade 标记，轮转只收敛日常快照、不碰标记快照
+    stub_etcd_env
+    ETCD_DATA_DIR="$TMP_DIR/etcd-data"
+    mkdir -p "$ETCD_DATA_DIR" "$TMP_DIR/backups" "$TMP_DIR/manifests"
+    touch "$TMP_DIR/manifests/etcd.yaml" "$TMP_DIR/admin.conf"
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
+    export K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR/manifests"
+    # 两份日常快照 + 一份更早的 pre-upgrade 快照；ls/mv/rm 全走真实（目录在 TMP_DIR 里）。
+    # mtime 用 touch -d 定死：同一秒连续 touch 的纳秒排序在个别文件系统上不可靠
+    : > "$TMP_DIR/backups/etcd-snapshot-20260101-000000.db"
+    : > "$TMP_DIR/backups/etcd-snapshot-20260102-000000.db"
+    : > "$TMP_DIR/backups/etcd-snapshot-pre-upgrade-20260101-120000.db"
+    touch -d '2026-01-01 00:00:00' "$TMP_DIR/backups/etcd-snapshot-20260101-000000.db"
+    touch -d '2026-01-02 00:00:00' "$TMP_DIR/backups/etcd-snapshot-20260102-000000.db"
+    touch -d '2026-01-01 12:00:00' "$TMP_DIR/backups/etcd-snapshot-pre-upgrade-20260101-120000.db"
+    stub kubectl <<'STUBEOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"etcdutl version"*) exit 0 ;;
+    *"get pods"*) printf 'etcd-node1   node1\n'; exit 0 ;;
+    *"snapshot save"*) : > "${!#}"; exit 0 ;;   # hostPath：Pod 里写 = 宿主机上写
+    *"exec"*) exit 0 ;;
+esac
+exit 1
+STUBEOF
+    run_fn do_etcd_backup "$TMP_DIR/backups" -k 1 --pre-upgrade
+    assert_eq 0 "$RC" "etcd-backup --pre-upgrade rc 0"
+    assert_eq 1 "$(ls "$TMP_DIR/backups"/etcd-snapshot-2*.db 2>/dev/null | wc -l)" "日常快照收敛到 keep=1"
+    assert_eq "etcd-snapshot-20260102-000000.db" "$(cd "$TMP_DIR/backups" && ls etcd-snapshot-2*.db)" \
+        "留下的是最新一份日常快照"
+    assert_eq 2 "$(find "$TMP_DIR/backups" -maxdepth 1 -name '*pre-upgrade*' | wc -l)" \
+        "旧标记快照不被轮转 + 本次新增标记快照，共 2 份"
+    assert_contains "etcd-snapshot-pre-upgrade-" "$OUT" "新快照文件名带 pre-upgrade 标记"
 }

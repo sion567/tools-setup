@@ -87,8 +87,9 @@ pub fn is_kvm_basic_step(id: &str) -> bool {
 /// K8s 集群级步骤：归属「K8s 管理」页（按组=集群编排），装机向导隐藏。
 /// 划界原则 = 作用对象：这些动作作用于集群（init 一次、join 依赖 init、
 /// 升级有官方顺序），不是单机动作；装包/容器运行时留在向导（见 GROUP_K8S）。
-/// 升级五步原先在 GROUP_K8S_OPS，排水/解除排水是升级伴生动作一起迁移。
-pub const K8S_MGMT_STEPS: [&str; 14] = [
+/// 升级五步原先在 GROUP_K8S_OPS，排水/解除排水是升级伴生动作一起迁移；
+/// upgrade-precheck 是升级链的每节点前置（repo-switch 在向导 GROUP_K8S），一起放管理页。
+pub const K8S_MGMT_STEPS: [&str; 15] = [
     "k8s-node-prep",
     "init-precheck",
     "init",
@@ -96,6 +97,7 @@ pub const K8S_MGMT_STEPS: [&str; 14] = [
     "join-cp",
     NATIVE_JOIN_WORKER,
     "reset",
+    "kops-upgrade-precheck",
     "kops-upgrade-plan",
     "kops-upgrade-control",
     "kops-drain",
@@ -1443,6 +1445,29 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         native: false,
     };
 
+    let repo_switch = StepDef {
+        id: "repo-switch".into(),
+        group: GROUP_K8S.into(),
+        title: "切 K8s 软件源到目标系列".into(),
+        order: 219,
+        families: both.clone(),
+        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
+        template: "bash {script} repo-switch -k {series}".into(),
+        params: vec![param_k8s_series(
+            "跨 minor 升级第一步：把本机 pkgs.k8s.io 源切到目标系列并刷新索引（每个节点都要做）",
+        )],
+        needs_root: true,
+        pty: false,
+        confirm_token: None,
+        danger: Danger::Normal,
+        caps: CapFlags::default(),
+        suggest_skip_if_direct: false,
+        description: "只改 kubernetes 源文件并刷新包索引，不装/不卸任何包（幂等，重跑同内容）；\
+            切完后走「K8s 管理」页的 upgrade-precheck → upgrade-control → upgrade-node \
+            完成受控升级；系列内补丁升级仍用「更新 K8s 组件」".into(),
+        native: false,
+    };
+
     let k8s_update = StepDef {
         id: "k8s-update".into(),
         group: GROUP_K8S.into(),
@@ -1451,20 +1476,22 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         families: both.clone(),
         roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
         template: "bash {script} k8s-update -k {series}".into(),
-        params: vec![param_k8s_series("与安装时同系列 = 补丁升级；换系列 = 升级二进制版本")],
+        params: vec![param_k8s_series("必须与本机已装系列一致（脚本会拒绝跨 minor）")],
         needs_root: true,
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
         caps: CapFlags::default(),
         suggest_skip_if_direct: false,
-        description: "kubelet/kubeadm/kubectl 升级到所选系列最新（deb: 解锁→升级→再锁版本；\
-            rhel: --disableexcludes 绕过 repo 排除）。注意：只更新二进制，\
-            控制面集群本体升级仍需受控的 kubeadm upgrade apply".into(),
+        description: "系列内补丁升级 kubelet/kubeadm/kubectl（deb: 解锁→升级→再锁版本；\
+            rhel: --disableexcludes 绕过 repo 排除）。本机已装 kubeadm 的系列与所选不同时\
+            脚本直接拒绝——跨 minor 必须走受控升级链：repo-switch → upgrade-precheck → \
+            upgrade-control（仅首控制面）→ upgrade-node。只更新二进制，\
+            控制面集群本体升级仍需 kubeadm upgrade apply".into(),
         native: false,
     };
 
-    v.extend([index_update, sys_update, docker_update, k8s_update, kernel_update]);
+    v.extend([index_update, sys_update, docker_update, repo_switch, k8s_update, kernel_update]);
 
     // ---- K8s day-2 运维（k8s-ops.sh，v1.0；order 240+，按需勾选）----
     // 与发行版无关的单脚本（不区分 deb/rhel），控制面动作限定 roles。
@@ -1531,6 +1558,18 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_certs_renew.description = "kubeadm certs renew all（先整份备份 /etc/kubernetes/pki）+ 重启 kubelet，\
         控制面短暂抖动后自动恢复".into();
 
+    // 与 certs-renew 同序号：靠插入顺序排在其后、upgrade-plan（245）之前
+    let mut kops_upgrade_precheck = kops("kops-upgrade-precheck", "升级前置检查 (只读)", 244);
+    kops_upgrade_precheck.template = "bash {script} upgrade-precheck -k {series}".into();
+    kops_upgrade_precheck.params = vec![param_kops_series(
+        "目标系列（留当前系列=按当前系列检查）；切源（repo-switch）之后跑才有目标版本的包索引",
+    )];
+    kops_upgrade_precheck.roles = vec![];
+    kops_upgrade_precheck.description = "跨 minor 升级前的本机只读预检：cgroup v2、时间同步、\
+        containerd 按目标系列分档（1.36+ 要求 2.x）、crictl 实测 CRI、CNI 二进制与 flannel、\
+        版本偏差（拒绝降级/跳 minor）、目标镜像是否已在本地镜像库、pause 与 sandbox_image 对齐；\
+        全过打 [STATUS] ok，有失败项 [STATUS] failed 且退出码 1".into();
+
     let mut kops_upgrade_plan = kops("kops-upgrade-plan", "查看 K8s 升级计划", 245);
     kops_upgrade_plan.template = "bash {script} upgrade-plan".into();
     kops_upgrade_plan.description = "kubeadm upgrade plan（只读）；自动刷新包索引保证版本列表是新的".into();
@@ -1541,9 +1580,10 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         "官方升级路径: 先控制面后 worker，逐系列小步走；kubeadm 装包/钉版/锁版本脚本自动处理",
     )];
     kops_upgrade_control.danger = Danger::Warn;
-    kops_upgrade_control.description = "官方流程: 升级前自动备份 etcd -> 装新 kubeadm -> \
-        kubeadm upgrade apply -> drain 本节点 -> 装新 kubelet/kubectl 并重启 -> uncordon；\
-        仅允许在第一个控制面节点执行（其余控制面用 upgrade-node --drain），\
+    kops_upgrade_control.description = "官方流程: 备份 /etc/kubernetes/pki -> etcd 快照（带 \
+        pre-upgrade 标记、不参与轮转）-> 装新 kubeadm -> kubeadm upgrade apply -> drain 本节点 \
+        (5m 超时) -> 装新 kubelet/kubectl -> daemon-reload + 重启 -> uncordon -> 验收 \
+        (节点 Ready + kubelet 版本)；仅允许在第一个控制面节点执行（其余控制面用 upgrade-node），\
         已在该系列最新补丁时自动 [STATUS] skipped".into();
 
     let mut kops_drain = kops("kops-drain", "排水节点 (cordon+drain)", 247);
@@ -1556,7 +1596,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_drain.confirm_token = Some("drain".into());
     kops_drain.danger = Danger::Warn;
     kops_drain.description = "在控制面上远程排水其他节点（驱逐的业务 Pod 会在别处重建）；\
-        --ignore-daemonsets --delete-emptydir-data 固定带上（GUI 代答确认词 drain）".into();
+        --ignore-daemonsets --delete-emptydir-data --timeout=5m 固定带上（GUI 代答确认词 drain）".into();
 
     let mut kops_uncordon = kops("kops-uncordon", "解除节点排水", 248);
     kops_uncordon.template = "bash {script} uncordon {node}".into();
@@ -1567,13 +1607,14 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_upgrade_node.template = "bash {script} upgrade-node -k {series} {drain} -y".into();
     kops_upgrade_node.params = vec![
         param_kops_series(""),
-        ParamDef::checkbox("drain", "升级前排水本机（需集群凭据）", false, "--drain")
-            .with_help("worker 节点通常没有 admin.conf——从控制面先排水，或勾选后脚本自动跳过并提示"),
+        ParamDef::checkbox("drain", "不排水本机 (--no-drain)", false, "--no-drain")
+            .with_help("默认升级前排水（5m 超时）+ 升级后自动恢复调度；单节点集群排水会短暂中断集群 DNS，勾这个跳过"),
     ];
     kops_upgrade_node.roles = vec![];
     kops_upgrade_node.danger = Danger::Warn;
-    kops_upgrade_node.description = "kubeadm upgrade node + 装新 kubelet/kubectl + 重启 kubelet；\
-        控制面必须先升（upgrade-control）".into();
+    kops_upgrade_node.description = "默认排水 -> kubeadm upgrade node -> 装新 kubelet/kubectl -> \
+        daemon-reload + 重启 -> 恢复调度 -> 验收（节点 Ready + kubelet 版本）；\
+        在第一个控制面节点上执行会被拒绝（那里用 upgrade-control）；控制面必须先升".into();
 
     // ---- 控制面兼跑业务（机器不够的经典玩法：单节点/小集群让 master 也调度业务 Pod）----
     let mut kops_workload_on = kops("kops-workload-on", "控制面兼跑业务 (去调度污点)", 254);
@@ -1630,8 +1671,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     kops_delete.description = "kubectl delete（GUI 代答确认词 delete）；删 deploy/ns 会连带终止其下 Pod".into();
 
     v.extend([kops_status, kops_backup, kops_restore, kops_certs_check, kops_certs_renew,
-              kops_upgrade_plan, kops_upgrade_control, kops_drain, kops_uncordon, kops_upgrade_node,
-              kops_pods, kops_describe, kops_logs, kops_delete,
+              kops_upgrade_precheck, kops_upgrade_plan, kops_upgrade_control, kops_drain,
+              kops_uncordon, kops_upgrade_node, kops_pods, kops_describe, kops_logs, kops_delete,
               kops_workload_on, kops_workload_off]);
 
     // ---- KVM 系列（apt 系与 dnf/yum 系宿主机，x86_64 / aarch64）----

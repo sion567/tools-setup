@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 81, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张
+        assert_eq!(reg.len(), 83, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张 + repo-switch + kops-upgrade-precheck
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
@@ -303,10 +303,10 @@ mod tests {
                 "k8s" | "containerd-install" | "proxy-containerd" | "containerd-config"
                 | "k8s-registry-private" | "k8s-registry-accelerator" | "k8s-node-prep"
                 | "k8s-hosts" | "init-precheck" | "init" | "cni" | "join-cp" | "join-worker" | "reset"
-                | "k8s-update" => builtin::GROUP_K8S,
+                | "repo-switch" | "k8s-update" => builtin::GROUP_K8S,
                 "kops-status" | "kops-etcd-backup" | "kops-etcd-restore"
-                | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-plan"
-                | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"
+                | "kops-certs-check" | "kops-certs-renew" | "kops-upgrade-precheck"
+                | "kops-upgrade-plan" | "kops-upgrade-control" | "kops-drain" | "kops-uncordon"
                 | "kops-upgrade-node" | "kops-pods" | "kops-describe"
                 | "kops-logs" | "kops-delete" | "kops-workload-on" | "kops-workload-off"
                 => builtin::GROUP_K8S_OPS,
@@ -387,7 +387,7 @@ mod tests {
             .find(|(g, _)| g.as_str() == builtin::GROUP_K8S_OPS)
             .unwrap()
             .1;
-        assert_eq!(k8s_ops.len(), 16);
+        assert_eq!(k8s_ops.len(), 17);
         assert!(grouped.iter().all(|(g, ids)| g.as_str() == builtin::GROUP_K8S_OPS || ids.is_empty()));
     }
 }

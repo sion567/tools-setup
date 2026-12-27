@@ -139,3 +139,53 @@ EOF
 @test "t_rocky_selinux_permissive_flag_sets_config" {
     skip "待 --selinux-permissive 的落点支持路径覆盖：setenforce 0 + config 文件，重启后仍是 Permissive"
 }
+
+# ---------- repo-switch / k8s-update 跨 minor 闸（手册 5.0.1、9.3 禁区；改进文档 §7.3-3） ----------
+@test "t_repo_switch_dnf_baseurl_and_gpgkey" {
+    _stub_dnf
+    _rocky
+    K8S_YUM_REPO="$TMP_DIR/kubernetes.repo"
+    run_fn do_repo_switch -k 1.38
+    assert_eq 0 "$RC" "repo-switch rc 0"
+    assert_contains "baseurl=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/" "$(cat "$K8S_YUM_REPO")" \
+        "baseurl 指向目标系列"
+    assert_contains "gpgkey=https://pkgs.k8s.io/core:/stable:/v1.38/rpm/repodata/repomd.xml.key" \
+        "$(cat "$K8S_YUM_REPO")" "gpgkey 随系列一起切"
+    assert_contains "exclude=kubelet kubeadm kubectl cri-tools" "$(cat "$K8S_YUM_REPO")" "exclude 版本锁保留"
+    assert_contains "[ok] kubernetes repo switched to v1.38" "$OUT" "只切源，不装包"
+    assert_contains "dnf makecache" "$(cat "$TMP_DIR/dnf.log")" "刷新了包索引"
+    assert_not_contains "upgrade" "$(cat "$TMP_DIR/dnf.log")" "全程没有升级任何包"
+}
+
+@test "t_k8s_update_refuses_minor_bump" {
+    # §7.3-3：与 deb 家族对称——已装 kubeadm 1.36 时，-k 1.37 / -k 1.35 拒绝；同系列放行
+    _stub_dnf
+    _rocky
+    stub kubeadm <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"version -o short"*) printf 'v1.36.1\n' ;;
+esac
+exit 0
+EOF
+    run_fn do_k8s_update -k 1.37
+    assert_eq 1 "$RC" "向上跨 minor 拒绝"
+    assert_contains "k8s-update refuses to cross minors: installed kubeadm is v1.36, -k targets v1.37" "$ERR"
+    assert_not_contains "upgrade" "$(cat "$TMP_DIR/dnf.log")" "拒绝路径不升级任何包"
+    run_fn do_k8s_update -k 1.35
+    assert_eq 1 "$RC" "向下跨 minor 同样拒绝"
+    # 同系列补丁：闸放行
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    stub kubelet <<'EOF'
+#!/usr/bin/env bash
+printf 'Kubelet Version: v1.36.1\n'
+EOF
+    : > "$TMP_DIR/dnf.log"
+    K8S_YUM_REPO="$TMP_DIR/kubernetes.repo" run_fn do_k8s_update -k 1.36
+    assert_eq 0 "$RC" "同系列补丁放行"
+    assert_contains "dnf update -y kubelet kubeadm kubectl --disableexcludes=kubernetes" \
+        "$(cat "$TMP_DIR/dnf.log")" "放行后正常升包（pkg_upgrade：dnf4 走 update，exclude 显式绕过）"
+}

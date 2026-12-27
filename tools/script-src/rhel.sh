@@ -159,7 +159,7 @@ do_mirror() {
     cp -a /etc/yum.repos.d "$bdir/" 2>/dev/null || true
     [ -d /usr/share/dnf5/repos.d ] && cp -a /usr/share/dnf5/repos.d "$bdir/" 2>/dev/null || true
     echo "Backed up repo configs -> $bdir"
-    log_chg "backup" /etc/yum.repos.d "-> $bdir"
+    log_chg "backup" /etc/yum.repos.d "$bdir"
 
     if [ "$DIST" = "fedora" ]; then
         # Fedora 默认用 metalink；国内镜像统一走 /fedora/...，标准 repo 里
@@ -290,13 +290,17 @@ EOF
 # ---------- k8s: kubelet/kubeadm/kubectl ----------
 # pkgs.k8s.io 官方 yum 源（幂等；install 与 k8s-update 共用）。
 # exclude= 写在 repo 文件里 = 版本锁，装卸都须显式绕过（excl_flags 按 dnf 代际分派）
+# pkgs.k8s.io yum 源文件路径（测试可通过环境变量重定向到临时目录）
+K8S_YUM_REPO="${K8S_YUM_REPO:-/etc/yum.repos.d/kubernetes.repo}"
+
 k8s_repo() {
     local series="$1"
     local base="https://pkgs.k8s.io/core:/stable:/v${series}/rpm"
     echo "Kubernetes yum repo (official pkgs.k8s.io, series v$series):"
     echo "  $base"
-    log_chg "write" /etc/yum.repos.d/kubernetes.repo "repo: $repo_url"
-    cat > /etc/yum.repos.d/kubernetes.repo <<EOF
+    mkdir -p "$(dirname "$K8S_YUM_REPO")"
+    log_chg "write" "$K8S_YUM_REPO" "base: $base"
+    cat > "$K8S_YUM_REPO" <<EOF
 [kubernetes]
 name=Kubernetes
 baseurl=$base/
@@ -380,7 +384,7 @@ do_docker_update() {
     echo "[ok] Docker updated (daemon restarts automatically; containers recover per restart policy)"
 }
 
-# ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
+# ---------- k8s-update: kubelet/kubeadm/kubectl 系列内补丁升级 ----------
 do_k8s_update() {
     need_root
     detect_distro
@@ -393,6 +397,20 @@ do_k8s_update() {
         shift
     done
 
+    # 跨 minor 闸（手册 9.3 禁区 / 改进文档 §7.3-3）：与 deb 家族对称。本机已装 kubeadm
+    # 且其系列 != 目标系列就拒绝——先装新系列包会让 kubelet 越过 apiserver（违反版本偏差）。
+    # 跨 minor 必须走 k8s-ops.sh 的升级链（repo-switch -> upgrade-precheck -> upgrade-control
+    # -> upgrade-node）；本机还没装 kubeadm（首次装机）不拦。
+    if command -v kubeadm >/dev/null 2>&1; then
+        local cur_series
+        cur_series=$(kubeadm version -o short 2>/dev/null | awk -F. '{print $1"."$2}')
+        if [ -n "$cur_series" ] && [ "$cur_series" != "v$series" ]; then
+            die "k8s-update refuses to cross minors: installed kubeadm is $cur_series, -k targets v$series. \
+Use the k8s-ops.sh upgrade flow instead (repo-switch -> upgrade-precheck -> upgrade-control -> upgrade-node); \
+k8s-update only installs patch updates within the installed series"
+        fi
+    fi
+
     k8s_repo "$series"
 
     "$(PKG)" makecache
@@ -404,6 +422,38 @@ do_k8s_update() {
     kubelet --version
     echo "[ok] k8s binaries updated"
     echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
+}
+
+# ---------- repo-switch: 只把 pkgs.k8s.io 源切到目标系列并刷新索引，不动任何包 ----------
+# 手册 5.0.1：跨 minor 升级的第一步是【每个节点】切本机源。本脚本只在自己所在的节点上运行，
+# 其余节点的源靠 GUI 逐台下发或照手册手工。装包不在这里：跨 minor 走 k8s-ops.sh 升级链
+# （k8s-update 的闸会拦），系列内补丁走 k8s-update。源文件写法复用 k8s_repo，不另抄一份。
+do_repo_switch() {
+    need_root
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift ;;
+            *) die "repo-switch: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
+    "$(PKG)" makecache
+
+    # 提示源与已装二进制的偏差（跨 minor 升级中间态属于预期，不算失败）
+    if command -v kubeadm >/dev/null 2>&1; then
+        local cur_series
+        cur_series=$(kubeadm version -o short 2>/dev/null | awk -F. '{print $1"."$2}')
+        if [ -n "$cur_series" ] && [ "$cur_series" != "v$series" ]; then
+            echo "[warn] repo now points to v$series but installed binaries are $cur_series \
+(expected while staging a minor upgrade; packages move only via the k8s-ops.sh upgrade flow)"
+        fi
+    fi
+    echo "[ok] kubernetes repo switched to v$series (no packages installed or removed)"
+    echo "[STATUS] changed"
 }
 
 # containerd 缺失或版本过旧时自动补齐：K8s 组按设计不强制依赖 Docker 组，
@@ -433,7 +483,7 @@ ensure_containerd() {
     repo_url=$(docker_ce_repo_url)
     echo "Fetching docker-ce repo for containerd.io: $repo_url"
     use_env_proxy
-    log_net "download k8s repo file" curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
+    log_net "download docker-ce repo file" curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
     "$(PKG)" makecache
@@ -822,7 +872,8 @@ Usage: sudo bash setup-rhel.sh <action> [options]
   update               upgrade all packages (kernel excluded)
   kernel-update        upgrade the kernel packages (REBOOT required)
   docker-update        upgrade Docker CE packages to latest
-  k8s-update [-k 1.34] upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
+  k8s-update [-k 1.34] patch updates within the installed series (refuses to cross minors)
+  repo-switch [-k 1.34] switch the kubernetes repo to a series, refresh index, install nothing
   containerd-install   install/upgrade containerd >= 1.7 (CRI v1; no config change)
   containerd-config    configure containerd (config_path + SystemdCgroup + China pause; hosts.toml only on legacy migration)
   node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
@@ -853,6 +904,7 @@ main() {
         kernel-update) do_kernel_update "$@" ;;
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
+        repo-switch)   do_repo_switch "$@" ;;
         containerd-install) do_containerd_install "$@" ;;
         containerd-config) do_containerd_config "$@" ;;
         node-prep) do_node_prep "$@" ;;

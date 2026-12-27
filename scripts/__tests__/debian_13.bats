@@ -159,3 +159,72 @@ _docker_repo() { detect_distro; setup_docker_apt_repo mirrors.aliyun.com; }
 @test "t_debian_derivative_mirror_layout" {
     skip "§2.4 第 3 步：镜像站没有该衍生版的仓库时要明确跳过换源并说明（现在只有代号回退）"
 }
+
+# ---------- repo-switch / k8s-update 跨 minor 闸（手册 5.0.1、9.3 禁区；改进文档 §7.3-3） ----------
+@test "t_repo_switch_deb822_points_to_target_series" {
+    _stub_apt_chain
+    mk_os_release name="Debian GNU/Linux" version_id=13 id=debian \
+        pretty="Debian GNU/Linux 13 (trixie)" codename=trixie
+    stub gpg <<'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && : > "$2"; shift; done
+exit 0
+EOF
+    K8S_APT_KEYRING="$TMP_DIR/apt/keyrings/kubernetes-apt-keyring.gpg"
+    K8S_APT_SOURCES="$TMP_DIR/apt/kubernetes.sources"
+    run_fn do_repo_switch -k 1.38
+    assert_eq 0 "$RC" "repo-switch rc 0"
+    assert_contains "URIs: https://pkgs.k8s.io/core:/stable:/v1.38/deb/" "$(cat "$K8S_APT_SOURCES")" \
+        "deb822 指向目标系列"
+    assert_contains "Signed-By: $K8S_APT_KEYRING" "$(cat "$K8S_APT_SOURCES")" "keyring 路径一致"
+    assert_contains "[ok] kubernetes repo switched to v1.38" "$OUT" "只切源并刷新索引，不装包"
+    assert_eq "[STATUS] changed" "$(printf '%s\n' "$OUT" | sed -n '$p')" "[STATUS] 收尾"
+    assert_not_contains "kubelet" "$(cat "$TMP_DIR/apt.log")" "全程没有动 kubelet 包"
+}
+
+@test "t_k8s_update_refuses_minor_bump" {
+    # §7.3-3：已装 kubeadm 1.36 时，-k 1.37 / -k 1.35 都拒绝，装包不得发生；同系列放行
+    _stub_apt_chain
+    mk_os_release name="Debian GNU/Linux" version_id=13 id=debian \
+        pretty="Debian GNU/Linux 13 (trixie)" codename=trixie
+    stub kubeadm <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"version -o short"*) printf 'v1.36.1\n' ;;
+esac
+exit 0
+EOF
+    run_fn do_k8s_update -k 1.37
+    assert_eq 1 "$RC" "向上跨 minor 拒绝"
+    assert_contains "k8s-update refuses to cross minors: installed kubeadm is v1.36, -k targets v1.37" "$ERR" "报错带两个版本"
+    assert_contains "repo-switch -> upgrade-precheck -> upgrade-control -> upgrade-node" "$ERR" "给出替代链路"
+    assert_not_contains "kubelet" "$(cat "$TMP_DIR/apt.log")" "拒绝路径不装包"
+    run_fn do_k8s_update -k 1.35
+    assert_eq 1 "$RC" "向下跨 minor 同样拒绝"
+    # 同系列补丁：闸放行，正常走到装包收尾
+    stub gpg <<'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && : > "$2"; shift; done
+exit 0
+EOF
+    stub apt-mark <<'EOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >> "$TMP_DIR/apt.log"
+exit 0
+EOF
+    stub systemctl <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$TMP_DIR/apt.log"
+exit 0
+EOF
+    stub kubelet <<'EOF'
+#!/usr/bin/env bash
+printf 'Kubelet Version: v1.36.1\n'
+EOF
+    : > "$TMP_DIR/apt.log"
+    K8S_APT_KEYRING="$TMP_DIR/apt/keyrings/k8s.gpg" K8S_APT_SOURCES="$TMP_DIR/apt/k8s.sources" \
+        run_fn do_k8s_update -k 1.36
+    assert_eq 0 "$RC" "同系列补丁放行"
+    assert_contains "apt-get install -y kubelet kubeadm kubectl cri-tools" "$(cat "$TMP_DIR/apt.log")" \
+        "放行后正常装包（无 --allow-change-held-packages）"
+}

@@ -1,6 +1,6 @@
 # Kubernetes 版本升级与基本维护命令手册
 
-**版本：v0.30**
+**版本：v0.31**
 
 > 适用场景：使用 kubeadm 部署的集群（控制平面 + Linux Worker 节点）  
 > 包管理器：`apt`（Debian/Ubuntu）与 `dnf`（RHEL/CentOS/Fedora，含 DNF4/DNF5 差异）  
@@ -9,6 +9,7 @@
 
 **版本历史**
 
+- v0.31：第九节 9.1 剩余项全部落地（脚本侧，2026-12-26 第二批）：新增 `upgrade-precheck`（cgroup v2/时间同步/containerd 按目标系列分档/CRI/CNI/版本偏差/目标镜像清单/pause 对齐；弃用 API 打提示人工对照）与 `repo-switch`（deb/rhel 两家族，复用 `k8s_repo` 只切源不装包）；`k8s-update` 加跨 minor 闸、`resolve_upgrade_target` 拒绝降级与跳 minor（装包之前）；`upgrade-node` 默认 drain（`--no-drain` 退出）+ 首控制面拒绝 + drain `--timeout=5m`（`do_drain` 同步）；`upgrade-control` 升级前自动备份 `/etc/kubernetes/pki`、etcd 快照带 `--pre-upgrade` 标记免轮转、装包后 `daemon-reload`、结尾按节点 Ready + kubelet 版本验收（不过按 `[STATUS] failed` 收尾）；单控制面 drain 打 CoreDNS 提示；去掉 `--allow-change-held-packages`；5.0.1 与 9.3 措辞同步。GUI 同步（2026-12-27）：`repo-switch` / `kops-upgrade-precheck` 两张步骤卡、升级区标题与排水复选框按新链路改写。手册化（2026-12-27）：5.1 步骤 4 展开 flannel 升级 runbook（重跑 `cni` / 手工改写两路线 + 验证块），4.3 新增 GUI 逐台编排顺序（六步序列表）。
 - v0.30：按真机包清单与代码核对修正 v0.29：核实 Debian trixie `etcd-client` 只含 `etcdctl`（`etcdutl` 在 `etcd-server` 包里，且该包会带出宿主机 `etcd.service`、可能与静态 Pod etcd 抢 2379/2380），方式 A 只承担 `snapshot save`、校验改用容器内 `etcdutl`，第七节恢复工具段同步并把 `etcd-server` 路线加警告降为备选；5.0 cgroup v1 按官方页改为「1.35 起弃用、kubelet 默认拒启（`failCgroupV1: false` 可绕过）」、containerd 2.x 门槛注明出处层级；步骤 5 注释补「仅 etcdutl 3.6+ 支持」，删「不成对被拒」（官方未写此约束），方式 B 的 `crictl exec` 提示改为「限制来自 distroless 无 shell」；第九节按代码核对修正：删 AGENTS.md 引用（无此条）、epoch 缺口改写为「awk 正则匹配不上带 epoch 串、提前 no package found」，缺口表补 HA 两项（`etcd_pod()` 未限定本节点、恢复清单无分段），P0 增补 bats 用例要求（etcd 链路零用例）、repo-switch 限定本机、`containerd_version_ok` 标注生成物流程，9.3 推进方式改为「首控制面手工按 5.1、其余控制面 `upgrade-node --drain`」；5.3 措辞「dnf versionlock 方式」→「dnf 方式」。
 - v0.29：5.0 前置检查写实 K8s 1.35+ 必须 cgroup v2（1.38 `FailCgroupV1` 默认 true）与 1.36+ containerd ≥2.0，并与《脚本升级日程与版本兼容台账》§6 P1 对齐；第三节方式 A 的 `snapshot status` 改为 `etcdutl`（etcd 3.6+ 已从 `etcdctl` 移除），方式 B 统一为 `etcdutl` 优先、容器 ID 取法改用 `sed -n '1p'` 且 `--state running` 小写；第七节步骤 5 的 `--bump-revision --mark-compacted` 由「出问题再追加」改为恢复时默认带，并写明两者必须成对；第八节 `kubectl convert` 措辞统一为「已从 kubectl 移除」；4.2 补 drain 后 `upgrade node` 失败时的 uncordon 提示；新增第九节「本仓库落地对应与实施顺序」（脚本/GUI 映射表、P0/P1 落地顺序、纯手工实施禁区）。
 - v0.28：DNS 中断说明删去“拉镜像”（kubelet/containerd 拉镜像走宿主机 DNS，不受 CoreDNS 影响，受影响的是集群内 Service 域名的服务发现）；5.0.1 写明切源要在每个节点上执行（首控制面、其余控制面、Worker 都要切），避免只在首节点切源后其余节点装包时才发现找不到版本；步骤 8 路径 2 补“降级前先把源切回旧 minor（或临时保留两个源）”，做过 5.0.1 后源只指向新系列、旧版本装不到。
@@ -498,6 +499,26 @@ kubectl get nodes
    - CoreDNS、Ingress、监控等系统组件 Pod 正常。
    - 关键业务接口/探针抽检正常。
 
+#### GUI 逐台编排顺序（脚本侧 9.2 落地后的标准序列）
+
+GUI 把升级步骤刻意设为**单步执行**（保留人工检查点），逐台编排就是按下面的序列重复下发；每一步的收尾看终端/任务日志里的 `[STATUS]` 行与验收输出（`acceptance: <node> Ready, kubelet vX.Y.Z`），**`[STATUS] failed` 的机器停下来查，不要推进下一台**：
+
+| 序 | 对谁 | GUI 动作（卡片） | 内部做什么 | 通过标志 |
+|---|---|---|---|---|
+| 1 | **每个节点**（含 Worker） | 向导「切 K8s 软件源到目标系列」`repo-switch -k <目标>` | 改本机 kubernetes 源文件 + 刷新索引，不动包 | `[STATUS] changed` |
+| 2 | **每个节点** | 管理页「升级前置检查 (只读)」`upgrade-precheck -k <目标>` | cgroup v2 / containerd 分档 / CRI / CNI / 版本偏差 / 目标镜像清单 | `[STATUS] ok`；failed 按提示修环境后重跑 |
+| 3 | **仅第一个控制平面**（4.1 判定） | 管理页「升级控制面 (仅首节点)」`upgrade-control -k <目标> -y` | pki 备份 → etcd 快照（pre-upgrade 标记）→ plan → 装 kubeadm → apply → drain(5m) → 装 kubelet → daemon-reload + 重启 → uncordon → 验收 | `[STATUS] changed` + `acceptance: … Ready`；中途失败会打印 uncordon 提醒，按 5.1 手工续 |
+| 4 | 其余控制面，**逐台**（上一台验收完再下一台） | 管理页 worker 区「升级本节点」`upgrade-node -k <目标> -y` | 默认 drain(5m) → upgrade node → 装 kubelet/kubectl → daemon-reload + 重启 → 恢复调度 → 验收 | 同上；首控制面上跑会被拒绝 |
+| 5 | Worker：金丝雀 1 台 → 按批次 | 同上（单节点集群勾「不排水本机」） | 同上 | 每批做一次本节开头的「每批验证点」 |
+| 6 | 仅首控制面、apply 之后一次 | 向导「安装 CNI」重跑（5.1 步骤 4 的 flannel runbook） | 重新下载+改写+apply flannel 清单 | rollout complete + 测试 Pod 网络抽检 |
+
+补充说明：
+
+- 步骤 1/2 是只读或低危动作，可在**批量页**勾选多台机器一次下发（GUI 步骤批量的既有能力）；步骤 3–5 保持单台单步，人工确认后再推下一台。
+- 跨 minor 时 `k8s-update`（「更新 K8s 组件」卡片）会被脚本拒绝——它只用于系列内补丁，别排进这个序列。
+- 单控制面集群：步骤 3 的 drain 会让 CoreDNS 跟着搬走，集群 DNS 中断到 uncordon 为止（脚本会打 `[WARN]`，属预期）；单节点集群步骤 5 勾「不排水本机」。
+- 中断续推：任何一台在 drain 后失败，重跑对应卡片前先确认节点状态（`kubectl get nodes`，Cordoned 则先手工 uncordon 或修好 PDB 后重跑，脚本 drain 成功后会继续走完剩余步骤）。
+
 ---
 
 ## 五、次版本升级：1.37.x -> 1.38.2
@@ -515,7 +536,7 @@ kubectl get nodes
 
 实际升级中最常见的翻车点往往不是命令敲错，而是前置条件未核对。次版本升级前建议逐项确认：
 
-- **容器运行时版本**：containerd / CRI-O 版本是否满足目标 Kubernetes 版本的兼容要求。**上游对 containerd 1.x 的支持只到 K8s 1.35**（官方 "Container runtimes" 页未列最低版本号；1.36 起各发行版兼容矩阵均列 containerd 2.x），而本仓库装机脚本的 `containerd_version_ok` 门槛仍是 ≥1.7（见《脚本升级日程与版本兼容台账》§6 P1 未落地项）；老发行版自带或 docker-ce 源装出的 1.7.x 不能直接用于 1.37/1.38。
+- **容器运行时版本**：containerd / CRI-O 版本是否满足目标 Kubernetes 版本的兼容要求。**上游对 containerd 1.x 的支持只到 K8s 1.35**（官方 "Container runtimes" 页未列最低版本号；1.36 起各发行版兼容矩阵均列 containerd 2.x）。本仓库 `containerd_version_ok` 已按档校验：基础门槛 ≥1.7，kubeadm ≥1.36 在场时直接拒绝 1.x 并提示要求 2.x（`CONTAINERD_REQ_DESC` 带出），放行的 1.x 打 EOL `[warn]`；老发行版自带或 docker-ce 源装出的 1.7.x 不能直接用于 1.37/1.38。
   - 判断：`containerd --version`；查 Kubernetes 官方 "Container runtimes" 兼容表与目标版本 release notes 比对 `containerd` / `crio` 版本，目标 ≥1.36 时应使用 2.x，`crictl info` 实测 CRI 可用。
   - 不满足：先升级容器运行时到兼容版本，再升级 K8s。
 - **cgroup 模式**：节点必须已切换到 cgroup v2。**K8s 1.35 起官方弃用 cgroup v1，kubelet 默认不再在 cgroup v1 节点启动**（管理员可显式设 `failCgroupV1: false` 绕过，不建议）；目标 1.37/1.38 时按 cgroup v2 处理是硬门槛。
@@ -561,7 +582,7 @@ sudo dnf makecache
 
 > 切换源后，用 `apt-cache madison kubeadm | grep 1.38` 或 `dnf list --showduplicates kubeadm`（DNF4 加 `--disableexcludes=kubernetes`，DNF5 加 `--setopt=disable_excludes=kubernetes`；如果机器用 versionlock 锁定，先临时 delete，见第二节）确认目标版本可见。
 >
-> **不要用 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>` 子命令（对应 GUI「更新 K8s 组件」按钮）代替本步骤**：它会把本机 kubelet/kubeadm/kubectl 直接升到新系列，早于 `kubeadm upgrade apply`，违反第一节 kubelet 不能比 apiserver 新的偏差规则。跨 minor 升级请按本节手动切源，再按 5.1–5.3 的顺序执行。
+> **不要用 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>` 子命令（对应 GUI「更新 K8s 组件」按钮）代替本步骤**：它会把本机 kubelet/kubeadm/kubectl 直接升到新系列，早于 `kubeadm upgrade apply`，违反第一节 kubelet 不能比 apiserver 新的偏差规则。跨 minor 升级请用 `repo-switch -k <系列>` 切源（2026-12-26 起脚本侧已加闸：本机已装 kubeadm 的系列与 `-k` 目标不同时，`k8s-update` 直接拒绝并给出升级链路提示），再按 5.1–5.3 的顺序执行。
 
 ### 5.1 第一个控制平面节点
 
@@ -606,9 +627,51 @@ sudo kubeadm upgrade apply v1.38.2
 
 #### 步骤 4：升级 CNI 插件（仅首控制平面节点）
 
-手动升级你的 CNI 驱动插件到兼容目标 K8s 版本的版本。如果 CNI 以 DaemonSet 运行，其余控制平面节点不需要这一步。flannel 按 flannel 的升级说明操作。
+手动升级你的 CNI 驱动插件到兼容目标 K8s 版本的版本。如果 CNI 以 DaemonSet 运行，其余控制平面节点不需要这一步。
 
-> **本仓库的 flannel 注意**：`setup-deb.sh` / `setup-rhel.sh` 的 `cni` 步骤对上游 flannel 清单做了镜像改写（如 `docker.io/flannel/flannel`、`docker.io/flannel/flannel-cni-plugin`）与 CIDR 改写，并单独安装 `/opt/cni/bin`。直接 `kubectl apply -f` 上游最新清单会覆盖镜像改写，导致国内环境 `ImagePullBackOff`。升级 flannel 时务必按本仓库的改写口径重新套用镜像与 CIDR，并核对 `/opt/cni/bin` 插件仍在。
+flannel 在本仓库有两条等价路线，**都不要直接 `kubectl apply -f` 上游原版清单**——原版镜像在 `docker.io/rancher/mirrored-*` / `ghcr.io/flannel-io`，国内环境直接拉会 `ImagePullBackOff`，必须按本仓库改写口径换镜像、改 CIDR：
+
+**路线 A（推荐）：重跑本仓库 `cni` 步骤**。GUI 向导的「安装 CNI」卡片，或手工：
+
+```bash
+sudo bash setup-deb.sh cni     # 或 setup-rhel.sh cni；已装 flannel 时重跑 = 升级
+```
+
+该步骤每次都重新下载上游 master 清单（官方源走代理 → gitee → ghproxy 三源回退），自动把 `net-conf.json` 的 Network 改成**集群实际 pod CIDR**（从集群反读，不用手填），镜像统一改写到 Docker Hub 官方仓（`docker.io/flannel/flannel` 与 `flannel/flannel-cni-plugin`，cni-plugin 规则在前防止被前缀规则截断），然后 `kubectl apply`——DaemonSet 自动滚动更新。注意事项：
+
+- 清单来自 **master 分支**（会漂移）。apply 前先瞄一眼下载产物（`/tmp/kube-flannel.yml`，可用 `K8S_MANIFEST_TMP` 重定向）里的 `image:` 行；改写失配脚本会打 `[warn]`。
+- 重跑前记录当前版本，便于回退：`kubectl -n kube-flannel get ds kube-flannel-ds -o jsonpath='{.spec.template.spec.containers[0].image}'`。
+
+**路线 B（手工、锁 tag）**：下载清单后按脚本同款 sed 改写再 apply（与 `do_cni` 逐字一致）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml -o /tmp/kube-flannel.yml
+# 第二个参数换成集群实际 pod CIDR（查法：kubectl -n kube-system get cm kubeadm-config -o yaml | grep podSubnet；
+# 装机时 init -c 传的那个）
+sed -i 's|"Network": "10\.244\.0\.0/16"|"Network": "<集群podCIDR>"|' /tmp/kube-flannel.yml
+# 镜像改写：cni-plugin 规则必须放在通用 flannel 规则之前（前缀包含）
+sed -i \
+  -e 's|docker.io/rancher/mirrored-flannelcni-flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
+  -e 's|docker.io/rancher/mirrored-flannelcni-flannel|docker.io/flannel/flannel|g' \
+  -e 's|docker.io/rancher/mirrored-flannel|docker.io/flannel/flannel|g' \
+  -e 's|ghcr.io/flannel-io/flannel-cni-plugin|docker.io/flannel/flannel-cni-plugin|g' \
+  -e 's|ghcr.io/flannel-io/flannel|docker.io/flannel/flannel|g' \
+  /tmp/kube-flannel.yml
+kubectl apply -f /tmp/kube-flannel.yml
+```
+
+**升级后验证**（两条路线通用）：
+
+```bash
+kubectl -n kube-flannel get ds kube-flannel-ds -o wide        # 镜像 tag 已换代，DESIRED=READY
+kubectl -n kube-flannel rollout status ds/kube-flannel-ds     # rollout complete
+kubectl get pods -A | grep -v Running                         # 无 ImagePullBackOff / CrashLoop
+kubectl get nodes                                             # 全部 Ready
+# 起一个测试 Pod 抽查网络与 DNS（跨节点 ping + Service 解析）
+kubectl run nettest --rm -it --image=registry.cn-hangzhou.aliyuncs.com/google_containers/busybox:1.28 --restart=Never -- nslookup kubernetes.default
+```
+
+`/opt/cni/bin` 与升级无关（装机时装好、清单升级不动它），但顺手核对一次：`ls /opt/cni/bin/loopback`（rhel 家族来自 containernetworking-plugins 包）。回退 = 对旧版本清单（路线 B 改写后留档）重新 apply。
 
 #### 步骤 5：排空控制平面节点
 
@@ -1140,7 +1203,10 @@ sudo tar czf /var/backups/k8s-pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 
 ### 9.2 建议的落地顺序
 
-> **实施状态（2026-12-26）**：P0 的 etcd 链路 1–3、跨 minor 前置 1、3 与 P1 的 3 已落地（`k8s-ops.sh` v1.3：`snapshot_cmd_in_pod` 探测、恢复改「先移清单→等容器退出→再停 kubelet」+ `etcdutl` restore 默认带 `--bump-revision/--mark-compacted`、`etcd_pod()` 限定本节点、apt epoch 兼容、`install_k8s_pkgs` 解锁面=安装面、`upgrade-control` 首节点校验+自动备份+drain；顺带修复 `resolve_series_version` 无尾换行与管道 read 子 shell 两个原有 bug；`containerd_version_ok` 按 kubeadm 系列分档）。**未落地**：`upgrade-precheck` / `repo-switch` 动作、CNI 升级沿用本仓库改写、`upgrade-node` 的控制面/Worker 顺序区分、HA 路线 A 的 GUI 逐台编排、GUI 步骤表与文案的完整同步（`kops-upgrade-control` 描述已更新）。下表与条目按当时的缺口陈述，供追剩余项时对照。
+> **实施状态（2026-12-26 第一批）**：P0 的 etcd 链路 1–3、跨 minor 前置 1、3 与 P1 的 3 已落地（`k8s-ops.sh` v1.3：`snapshot_cmd_in_pod` 探测、恢复改「先移清单→等容器退出→再停 kubelet」+ `etcdutl` restore 默认带 `--bump-revision/--mark-compacted`、`etcd_pod()` 限定本节点、apt epoch 兼容、`install_k8s_pkgs` 解锁面=安装面、`upgrade-control` 首节点校验+自动备份+drain；顺带修复 `resolve_series_version` 无尾换行与管道 read 子 shell 两个原有 bug；`containerd_version_ok` 按 kubeadm 系列分档）。下表与条目按当时的缺口陈述，供追剩余项时对照。
+> **实施状态（2026-12-26 第二批）**：9.1 剩余项已全部落地——`upgrade-precheck`（cgroup v2、时间同步、containerd 按**目标系列**分档、CRI 实测、CNI 二进制+flannel DS、版本偏差、目标镜像清单、pause 对齐）与 `repo-switch`（deb/rhel 两家族，源文件写法复用 `k8s_repo`，只切源不装包）、`k8s-update` 跨 minor 闸（两家族对称，红测 `t_k8s_update_refuses_minor_bump` 转实）、`resolve_upgrade_target` 降级/跳 minor 硬闸（红测转实）、`upgrade-node` 默认 drain（`--no-drain` 退出）+ 首控制面拒绝 + drain `--timeout=5m`（`do_drain` 同步）、升级前自动备份 `/etc/kubernetes/pki`、`etcd-backup --pre-upgrade` 标记（不参与轮转）、装包后 `systemctl daemon-reload`、升级后验收（节点 Ready + kubelet 版本，不过按 `[STATUS] failed` 收尾）、`install_k8s_pkgs` 去掉 `--allow-change-held-packages`。
+> **GUI 同步（2026-12-27）**：新增两张步骤卡——向导「切 K8s 软件源到目标系列」（`repo-switch`，GROUP_K8S，每节点角色可用）与「K8s 管理」页「升级前置检查 (只读)」（`kops-upgrade-precheck`，控制面/Worker 都在各自升级区首位）；升级区标题按官方链路改写（切源 → 预检 → plan → 仅首控制面 upgrade-control）；`upgrade-node` 卡片的排水复选框反转为「不排水本机 (--no-drain)」（脚本默认排水）；`builtin_group_snapshot` 步骤数 81→83、分组快照与连跑禁用臂同步。
+> **手册化（2026-12-27）**：5.1 步骤 4 展开为 flannel 升级 runbook（路线 A 重跑 `cni` 步骤 / 路线 B 手工改写，含逐字 sed 与升级后验证）；4.3 新增「GUI 逐台编排顺序」——六步标准序列表（切源→预检→首控制面→次控制面→Worker 金丝雀分批→CNI），含通过标志、批量页适用范围与中断续推。**仍未落地**：HA 路线 A 的**自动化**编排（逐台下发仍靠人按 4.3 序列点，保留人工检查点是有意设计）、弃用 API 离线检查（precheck 打提示人工对照 release notes）。
 
 **P0 · 修 `scripts/k8s-ops.sh` 的 etcd 链路**（对应第三节、第七节）
 1. `etcdctl_in_pod` 拆出快照类子命令探测：优先容器内 `etcdutl`（3.6+），退回 `etcdctl`（3.5-）；`do_etcd_backup` / `do_etcd_verify` 的校验改走探测结果。
@@ -1168,7 +1234,7 @@ sudo tar czf /var/backups/k8s-pki-$(date +%F).tar.gz -C /etc/kubernetes pki
 不修改代码、直接照手册操作时，先做三件手册外的本机核对：
 
 1. 所有节点 `stat -fc %T /sys/fs/cgroup` 必须是 `cgroup2fs`（1.35 起官方弃用 cgroup v1、kubelet 默认拒启）。
-2. 目标 ≥1.36 时 `containerd --version` 必须 ≥2.0，并用 `crictl info` 实测 CRI 可用（本仓库装机脚本门槛仍是 ≥1.7）。
+2. 目标 ≥1.36 时 `containerd --version` 必须 ≥2.0，并用 `crictl info` 实测 CRI 可用（本仓库 `containerd_version_ok` 已按 kubeadm minor 分档：≤1.35 放行 ≥1.7，≥1.36 拒绝 1.x 并要求 2.x）。
 3. 先在**所有节点**按 5.0.1 切 `pkgs.k8s.io` 到目标系列，并备份 etcd（第三节）与 `/etc/kubernetes/pki`（第七节补充）。
 
-**禁区**：跨 minor 升级全程**不要点 GUI「更新 K8s 组件」或跑 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>`**——它会把 kubelet/kubeadm/kubectl 直接推到新系列，早于 `kubeadm upgrade apply`，违反第一节版本偏差。用现有脚本推进时**注意缺口**（见 9.1）：`upgrade-control` 不 drain、不升 CNI、不自动备份 etcd，**首控制面按 5.1 手工执行**（apply 与升 kubelet 之间要插 drain，脚本现有流程插不进去）；**其余控制面与 Worker 用 `upgrade-node --drain`**（drain → 升包 → `upgrade node` → 重启 → uncordon，与 4.2/5.2 的 Worker 顺序一致）；CNI 沿用本仓库改写后的 flannel 清单，不要直接 apply 上游原版。
+**禁区**：跨 minor 升级全程**不要点 GUI「更新 K8s 组件」或跑 `setup-deb.sh` / `setup-rhel.sh` 的 `k8s-update -k <新系列>`**——它会把 kubelet/kubeadm/kubectl 直接推到新系列，早于 `kubeadm upgrade apply`，违反第一节版本偏差。脚本侧已加双闸（2026-12-26）：`k8s-update` 在已装系列与 `-k` 目标不同时直接拒绝；`resolve_upgrade_target` 在装包之前拒绝降级与跳 minor。标准升级链：`repo-switch -k <目标>`（每个节点切源）→ `upgrade-precheck -k <目标>`（只读前置检查）→ `upgrade-control`（仅首控制面：pki + etcd 备份 → apply → drain(5m) → uncordon → 验收）→ `upgrade-node`（其余控制面与 Worker：**默认 drain**(5m) → 升级 → uncordon → 验收；单节点集群或不想排空用 `--no-drain`）。CNI 沿用本仓库改写后的 flannel 清单，不要直接 apply 上游原版。

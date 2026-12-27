@@ -46,6 +46,17 @@ assert_contains() { # $1=子串 $2=文本 $3=说明
     esac
 }
 
+# 断言 $2（文本）不包含 $1（子串）——「拒绝路径没动东西」这类反向断言用
+assert_not_contains() { # $1=子串 $2=文本 $3=说明
+    case "$2" in
+        *"$1"*)
+            echo "  FAIL [${BATS_TEST_DESCRIPTION:-}] $3" >&2
+            echo "       found    : [$1]" >&2
+            return 1
+            ;;
+    esac
+}
+
 # 等价于旧 run_fn：分别收集 stdout / stderr / 退出码；
 # 内部用 || 吞掉被测函数的预期非零退出码，避免触发 Bats 的 errexit。
 run_fn() { # 其余参数=函数名与参数；结果写入 OUT / ERR / RC

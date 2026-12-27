@@ -55,11 +55,17 @@ const CLUSTER_PROGRESS_STEPS: [&str; 12] = [
     "kops-workload-on",
     "kops-workload-off",
 ];
-/// 控制面侧的升级步骤：先只读 plan，再升控制面；drain/uncordon 是升级伴生动作
-const CP_UPGRADE_STEPS: [&str; 4] =
-    ["kops-upgrade-plan", "kops-upgrade-control", "kops-drain", "kops-uncordon"];
-/// worker 侧升级：kubeadm upgrade node（控制面必须先升）
-const WORKER_UPGRADE_STEPS: [&str; 1] = ["kops-upgrade-node"];
+/// 控制面侧的升级步骤：先只读 precheck/plan，再升控制面；drain/uncordon 是升级伴生动作。
+/// repo-switch（向导 GROUP_K8S 卡片）不在本组：它是每个节点都要先做的切源动作
+const CP_UPGRADE_STEPS: [&str; 5] = [
+    "kops-upgrade-precheck",
+    "kops-upgrade-plan",
+    "kops-upgrade-control",
+    "kops-drain",
+    "kops-uncordon",
+];
+/// worker 侧升级：预检 + kubeadm upgrade node（控制面必须先升；切源在向导 repo-switch 卡片）
+const WORKER_UPGRADE_STEPS: [&str; 2] = ["kops-upgrade-precheck", "kops-upgrade-node"];
 /// worker 侧本机连跑步骤（按顺序）：节点准备 → 加入集群
 const WORKER_PREP_JOIN_STEPS: [&str; 2] = ["k8s-node-prep", builtin::NATIVE_JOIN_WORKER];
 
@@ -83,6 +89,7 @@ pub(crate) fn k8s_batch_disabled_reason(step_id: &str, has_join_cmd: bool) -> Op
         }
         "reset" => Some("重置会清空本机集群数据：必须单步执行并确认，不能连跑"),
         "kops-upgrade-node"
+        | "kops-upgrade-precheck"
         | "kops-upgrade-plan"
         | "kops-upgrade-control"
         | "kops-drain"
@@ -872,7 +879,8 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 k8s_group_header(
                     ui,
                     "升级控制面",
-                    "③ 升级控制面（官方顺序：先 plan 只读，再逐系列小步走）",
+                    "③ 升级控制面（官方顺序：每个节点先在向导跑 repo-switch 切源 → \
+                     precheck 预检 → plan 只读 → 仅首控制面 upgrade-control）",
                     sel,
                     &up_ids,
                 );
@@ -969,7 +977,13 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
             let up_ids: Vec<String> =
                 WORKER_UPGRADE_STEPS.iter().map(|s| s.to_string()).collect();
             crate::ui::wizard::fieldset(ui, |ui| {
-                k8s_group_header(ui, "升级本节点", "控制面必须先升", sel, &up_ids);
+                k8s_group_header(
+                    ui,
+                    "升级本节点",
+                    "控制面必须先升；升级前先在向导跑 repo-switch 切源，再预检",
+                    sel,
+                    &up_ids,
+                );
                 for sid in WORKER_UPGRADE_STEPS {
                     if let Some(step) = find_step(&registry, sid) {
                         k8s_step_card(app, ui, &sel.id, step, has_join_cmd);
@@ -1442,6 +1456,7 @@ mod tests {
             vec!["init-precheck", "init", "cni", "join-cp"]
         );
         assert!(k8s_batch_disabled_reason("kops-upgrade-control", true).is_some());
+        assert!(k8s_batch_disabled_reason("kops-upgrade-precheck", true).is_some());
         assert!(k8s_batch_disabled_reason("reset", true).is_some());
 
         let mut w = m("w1", Role::Worker, None, Some("c1"));

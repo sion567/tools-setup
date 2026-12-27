@@ -309,7 +309,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }
@@ -767,7 +769,9 @@ while IFS= read -r line || [ -n "$line" ]; do
   # 序号前缀防 safe_name 碰撞覆盖
   output_file="${OUTPUT_DIR}/${INDEX}-${safe_name}.tar"
 
-  if log_cmd "docker save $img" docker save "$img" -o "$output_file" >> "$LOG_TARGET" 2>&1; then
+  # 不能 >> "$LOG_TARGET"：那会把 log_cmd 的起止行和心跳一起重定向进文件，
+  # 终端长时间无输出，GUI 的 180s 看门狗会把大镜像导出误判为挂起杀掉
+  if log_cmd "docker save $img" docker save "$img" -o "$output_file"; then
     # 防 containerd image store 缺 layer bug（moby#49473）：正常 save 输出与镜像
     # 本体同量级；只导出元数据时不足本体 10%，这种 tar 不可用，按失败处理
     img_bytes=$(docker inspect "$img" --format '{{.Size}}' 2>/dev/null || echo 0)

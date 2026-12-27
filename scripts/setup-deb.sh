@@ -288,7 +288,9 @@ log_chg() { # log_chg <动作> <对象> [结果 / 备份路径]：终端一行 +
 log_env_proxy() { # log_env_proxy <用途>：出网前记一行「会话和环境文件各自的代理与豁免」（只进文件）
     local f="${ENV_PROXY_FILE:-${KVM_ENV_PROXY_FILE:-/etc/environment}}" sess file
     sess="session: http_proxy=${http_proxy:-${HTTP_PROXY:-}} https_proxy=${https_proxy:-${HTTPS_PROXY:-}} no_proxy=${no_proxy:-${NO_PROXY:-}}"
-    file="file($f): $(grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null | tr '\n' ' ')"
+    # grep 无匹配返回 1：set -e + pipefail 下会让整条赋值失败、直接中止脚本
+    # （没跑过代理接入的机器，环境文件里就没有代理行），必须兜成空串
+    file="file($f): $( { grep -iE '^(export[[:space:]]+)?(http|https|no|all)_proxy=' "$f" 2>/dev/null || true; } | tr '\n' ' ')"
     _log_evt "proxy [$1] $sess | $file"
     return 0
 }
@@ -1528,17 +1530,16 @@ do_mirror() {
     [ -f "$deb822" ] && cp -a "$deb822" "$backup_dir/" || true
     [ -f "$legacy" ] && cp -a "$legacy" "$backup_dir/" || true
     echo "Backed up to $backup_dir"
-    log_chg "backup" "$apt_dir" "-> $backup_dir"
+    log_chg "backup" "$apt_dir" "$backup_dir"
 
     # 停用遗留的一行式源，避免新旧两套并存导致源重复
     if [ -f "$legacy" ] && grep -Eq '^[[:space:]]*deb(-src)?[[:space:]]' "$legacy"; then
         mv "$legacy" "$legacy.disabled"
         echo "Renamed $legacy -> $legacy.disabled"
-        log_chg "move" "$legacy" "-> $legacy.disabled"
+        log_chg "move" "$legacy" "$legacy.disabled"
     fi
 
     mkdir -p "$apt_dir/sources.list.d"
-    log_chg "write" "$deb822" "mirror: $MIRROR ($CODENAME)"
     cat > "$deb822" <<EOF
 Types: deb
 URIs: https://${MIRROR}${repo_path}/
@@ -1553,6 +1554,8 @@ Components: ${components}
 Signed-By: /usr/share/keyrings/${keyring}
 EOF
     chmod 644 "$deb822"
+    # 写成功才记台账；写失败时 ERR trap 已带出失败的命令，台账不再留假记录
+    log_chg "write" "$deb822" "mirror: $MIRROR ($CODENAME)"
     echo "New sources written -> $deb822"
 
     echo "Running apt-get update ..."
@@ -1563,6 +1566,9 @@ EOF
 # docker-ce apt 源路径（测试可通过环境变量重定向到临时目录）
 DOCKER_APT_KEYRING="${DOCKER_APT_KEYRING:-/etc/apt/keyrings/docker.asc}"
 DOCKER_APT_SOURCES="${DOCKER_APT_SOURCES:-/etc/apt/sources.list.d/docker.sources}"
+# pkgs.k8s.io apt 源路径（测试同样可重定向；repo-switch / k8s_repo 用）
+K8S_APT_KEYRING="${K8S_APT_KEYRING:-/etc/apt/keyrings/kubernetes-apt-keyring.gpg}"
+K8S_APT_SOURCES="${K8S_APT_SOURCES:-/etc/apt/sources.list.d/kubernetes.sources}"
 
 # ---------- docker: 安装 Docker CE ----------
 # 写入 docker-ce apt 源（keyring + sources），do_docker 与 ensure_containerd 共用。
@@ -1595,7 +1601,6 @@ setup_docker_apt_repo() {
         || die "download failed: https://${mirror}/docker-ce/linux/${repo_os}/gpg (proxy? check apt proxy config)"
     chmod a+r "$DOCKER_APT_KEYRING"
 
-    log_chg "write" "$DOCKER_APT_SOURCES" "repo_os: $repo_os suite: $suite"
     cat > "$DOCKER_APT_SOURCES" <<EOF
 Types: deb
 URIs: https://${mirror}/docker-ce/linux/${repo_os}
@@ -1604,6 +1609,7 @@ Components: stable
 Signed-By: ${DOCKER_APT_KEYRING}
 EOF
     chmod 644 "$DOCKER_APT_SOURCES"
+    log_chg "write" "$DOCKER_APT_SOURCES" "repo_os: $repo_os suite: $suite"
     echo "Repo written: ${mirror} (suite: ${suite})"
 }
 
@@ -1708,19 +1714,19 @@ k8s_repo() {
     use_apt_proxy
 
     log_net "apt install gnupg" apt-get install -y gnupg
-    mkdir -p /etc/apt/keyrings
+    mkdir -p "$(dirname "$K8S_APT_KEYRING")" "$(dirname "$K8S_APT_SOURCES")"
     log_net "download k8s Release.key" curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
-        | gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-    chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+        | gpg --dearmor --yes -o "$K8S_APT_KEYRING"
+    chmod a+r "$K8S_APT_KEYRING"
 
-    log_chg "write" /etc/apt/sources.list.d/kubernetes.sources "series: $series"
-    cat > /etc/apt/sources.list.d/kubernetes.sources <<EOF
+    cat > "$K8S_APT_SOURCES" <<EOF
 Types: deb
 URIs: $base/
 Suites: /
-Signed-By: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+Signed-By: $K8S_APT_KEYRING
 EOF
-    chmod 644 /etc/apt/sources.list.d/kubernetes.sources
+    chmod 644 "$K8S_APT_SOURCES"
+    log_chg "write" "$K8S_APT_SOURCES" "series: $series"
 }
 
 do_k8s() {
@@ -1840,7 +1846,7 @@ do_docker_update() {
     echo "[ok] Docker updated (daemon restarts automatically; containers recover per restart policy)"
 }
 
-# ---------- k8s-update: kubelet/kubeadm/kubectl 升级（系列内补丁或换系列） ----------
+# ---------- k8s-update: kubelet/kubeadm/kubectl 系列内补丁升级 ----------
 do_k8s_update() {
     need_root
     detect_distro
@@ -1853,12 +1859,27 @@ do_k8s_update() {
         shift
     done
 
+    # 跨 minor 闸（手册 9.3 禁区 / 改进文档 §7.3-3）：本机已装 kubeadm 且其系列 != 目标系列，
+    # 就拒绝——先装新系列包会让 kubelet 越过 apiserver（违反版本偏差）。跨 minor 必须走
+    # k8s-ops.sh 的升级链（repo-switch -> upgrade-precheck -> upgrade-control -> upgrade-node）；
+    # 本机还没装 kubeadm（首次装机）不拦。
+    if command -v kubeadm >/dev/null 2>&1; then
+        local cur_series
+        cur_series=$(kubeadm version -o short 2>/dev/null | awk -F. '{print $1"."$2}')
+        if [ -n "$cur_series" ] && [ "$cur_series" != "v$series" ]; then
+            die "k8s-update refuses to cross minors: installed kubeadm is $cur_series, -k targets v$series. \
+Use the k8s-ops.sh upgrade flow instead (repo-switch -> upgrade-precheck -> upgrade-control -> upgrade-node); \
+k8s-update only installs patch updates within the installed series"
+        fi
+    fi
+
     k8s_repo "$series"
 
     apt_update
-    # 安装时锁了版本：升级前解锁，装完锁回去
+    # 安装时锁了版本：升级前解锁（解锁面=安装面），装完锁回去；不带
+    # --allow-change-held-packages——unhold 没生效时让 apt 显式报 held 错
     apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
-    log_net "apt upgrade k8s packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-change-held-packages \
+    log_net "apt upgrade k8s packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
         kubelet kubeadm kubectl cri-tools
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -1867,6 +1888,38 @@ do_k8s_update() {
     kubelet --version
     echo "[ok] k8s binaries updated (versions held again)"
     echo "Note: binaries only. Control-plane cluster upgrade still needs 'kubeadm upgrade apply' (controlled flow)"
+}
+
+# ---------- repo-switch: 只把 pkgs.k8s.io 源切到目标系列并刷新索引，不动任何包 ----------
+# 手册 5.0.1：跨 minor 升级的第一步是【每个节点】切本机源。本脚本只在自己所在的节点上运行，
+# 其余节点的源靠 GUI 逐台下发或照手册手工。装包不在这里：跨 minor 走 k8s-ops.sh 升级链
+# （k8s-update 的闸会拦），系列内补丁走 k8s-update。源文件写法复用 k8s_repo，不另抄一份。
+do_repo_switch() {
+    need_root
+    detect_distro
+    local series="$K8S_SERIES_DEFAULT"
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -k) series=$2; shift ;;
+            *) die "repo-switch: unknown option $1" ;;
+        esac
+        shift
+    done
+
+    k8s_repo "$series"
+    apt_update
+
+    # 提示源与已装二进制的偏差（跨 minor 升级中间态属于预期，不算失败）
+    if command -v kubeadm >/dev/null 2>&1; then
+        local cur_series
+        cur_series=$(kubeadm version -o short 2>/dev/null | awk -F. '{print $1"."$2}')
+        if [ -n "$cur_series" ] && [ "$cur_series" != "v$series" ]; then
+            echo "[warn] repo now points to v$series but installed binaries are $cur_series \
+(expected while staging a minor upgrade; packages move only via the k8s-ops.sh upgrade flow)"
+        fi
+    fi
+    echo "[ok] kubernetes repo switched to v$series (no packages installed or removed)"
+    echo "[STATUS] changed"
 }
 
 # containerd 缺失或版本过旧时自动补齐：K8s 组按设计不强制依赖 Docker 组，
@@ -1940,7 +1993,7 @@ do_containerd_config() {
     backup_dir="/var/backups/k8s-config/$(date +%Y%m%d-%H%M%S)"
     mkdir -p /etc/containerd "$certs_dir" "$backup_dir"
     [ -f "$cfg" ] && cp -a "$cfg" "$backup_dir/" || true
-    log_chg "backup" "$cfg" "-> $backup_dir/"
+    log_chg "backup" "$cfg" "$backup_dir/"
 
     # 确定 kubeadm 该版本要求的 pause 镜像（如 registry.k8s.io/pause:3.10.2）：
     # containerd 2.x 用 pinned_images.sandbox、1.x 用 sandbox_image；若配置里还是
@@ -2265,7 +2318,8 @@ Usage: sudo bash setup-deb.sh <action> [options]
   update                 refresh apt index and upgrade all packages (kernel excluded)
   kernel-update          upgrade the kernel meta packages (REBOOT required)
   docker-update          upgrade Docker CE packages to latest (no repo/config changes)
-  k8s-update [-k 1.34]   upgrade kubelet/kubeadm/kubectl (in-series patch or new series)
+  k8s-update [-k 1.34]   patch updates within the installed series (refuses to cross minors)
+  repo-switch [-k 1.34]  switch the kubernetes repo to a series, refresh index, install nothing
   containerd-install     install/upgrade containerd >= 1.7 (CRI v1; no config change)
   containerd-config      configure containerd (config_path + SystemdCgroup + China pause; hosts.toml only on legacy migration)
   node-prep [-n NAME] [--disable-swap]  worker/次节点前置: set hostname (k8s Node name) + disable swap
@@ -2298,6 +2352,7 @@ main() {
         kernel-update) do_kernel_update "$@" ;;
         docker-update) do_docker_update "$@" ;;
         k8s-update)    do_k8s_update "$@" ;;
+        repo-switch)   do_repo_switch "$@" ;;
         containerd-install) do_containerd_install "$@" ;;
         containerd-config) do_containerd_config "$@" ;;
         node-prep) do_node_prep "$@" ;;
