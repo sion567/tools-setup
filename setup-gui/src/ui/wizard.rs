@@ -909,11 +909,15 @@ fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
             );
         }
         if step.id == builtin::NATIVE_JOIN_WORKER {
-            return m
+            // 预览实际执行的命令：含心跳包装（kubeadm kubelet-check 静默期喂狗），不只裸 join 命令
+            return match m
                 .cluster_id
                 .as_ref()
                 .and_then(|c| app.state.join_commands.get(c).cloned())
-                .unwrap_or_else(|| "<所属集群尚无 join 命令>".into());
+            {
+                Some(jc) => builtin::join_worker_cmd(crate::ui::ops::OPS_NO_PROXY, &jc),
+                None => "<所属集群尚无 join 命令>".into(),
+            };
         }
         return String::new();
     }

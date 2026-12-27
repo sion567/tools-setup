@@ -142,10 +142,24 @@ pub fn ensure_params(machine: &mut Machine, step_id: &str, reg: &[StepDef], sett
         let machine_name = machine.name.clone();
         let entry = machine.params.entry(step_id.to_string()).or_default();
         for p in &step.params {
-            entry.entry(p.key.clone()).or_insert_with(|| {
-                dynamic_param_default_from_name(&machine_name, step_id, &p.key)
-                    .unwrap_or_else(|| seed_default(step_id, p, settings))
-            });
+            let dynamic = dynamic_param_default_from_name(&machine_name, step_id, &p.key);
+            let missing = match entry.get(&p.key) {
+                // 存量空值 + 有动态默认 → 视同未播种，补种（与卡片渲染层的空值兜底
+                // 对齐：渲染层 wizard.rs 对空参数早就会显示动态默认，执行层若仍取
+                // 存量空串，就会出现「卡片有值、命令没带 --hostname」的两层不一致
+                // ——f2 实测：老机器存着旧版播种的空串，join 后节点名落成 localhost）。
+                // 动态默认只在机器名是合法 DNS 名时存在，补种安全；中文/空格机器名
+                // 没有动态默认，存量空值保持「留空不改名」。非空存量一律不覆盖
+                // （用户手填的值优先）。
+                Some(cur) => cur.trim().is_empty() && dynamic.is_some(),
+                None => true,
+            };
+            if missing {
+                entry.insert(
+                    p.key.clone(),
+                    dynamic.unwrap_or_else(|| seed_default(step_id, p, settings)),
+                );
+            }
         }
         // 家族级自动预勾（见 FAMILY_PRECHECK）：迁移一次性，用户事后取消不被回改。
         // 无 contains_key 过滤——静态播种刚把默认值填进来了，靠标记守卫即可
@@ -222,15 +236,27 @@ mod tests {
         ).unwrap();
         assert!(init.contains("--hostname k8s-master"), "{init}");
 
-        // 中文/空格机器名不猜，留空由用户手填
+        // 中文/空格机器名不猜，留空由用户手填；存量空值没有动态默认可补，保持留空
         let mut bad = Machine::new("主节点 1", "192.168.122.80");
         ensure_params(&mut bad, "k8s-node-prep", &reg, &settings);
         assert_eq!(bad.params["k8s-node-prep"]["hostname"], "");
+        ensure_params(&mut bad, "k8s-node-prep", &reg, &settings);
+        assert_eq!(bad.params["k8s-node-prep"]["hostname"], "");
 
-        // 用户显式清空过（卡片渲染后写回空串）不被覆盖
+        // 存量空值 + 机器名可作 Node 名 → 执行层补种动态默认（与卡片渲染层的
+        // 空值兜底对齐；此前只补缺键，老机器存的旧版空串不刷新，f2 实测节点名
+        // 落成 localhost——卡片显示 f2、命令却没带 --hostname）
         m.params.get_mut("init").unwrap().insert("hostname".into(), String::new());
         ensure_params(&mut m, "init", &reg, &settings);
-        assert_eq!(m.params["init"]["hostname"], "");
+        assert_eq!(
+            m.params["init"]["hostname"], "k8s-master",
+            "存量空串应被动态默认补种（渲染层早已如此显示）"
+        );
+
+        // 用户手填的非空值不被覆盖
+        m.params.get_mut("init").unwrap().insert("hostname".into(), "worker-a".into());
+        ensure_params(&mut m, "init", &reg, &settings);
+        assert_eq!(m.params["init"]["hostname"], "worker-a");
     }
 
     #[test]

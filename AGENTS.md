@@ -72,7 +72,11 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 - `wrap_final` 生成的是 `sudo {inner}` **直跑单命令**（没有 bash -c）：inner 里带分号会把命令拆成
   两截——第一段以 root 跑，后续段落裸跑为登录用户（曾导致 join 的 `export` 被当成命令报
   `sudo: export: command not found`，kubeadm 裸跑非 root 失败）。多段命令要么
-  `bash -c` + `shell_quote` 整体提权（`run_ops_cmd`），要么用 `env VAR=... cmd` 单命令前缀（join）。
+  `bash -c` + `shell_quote` 整体提权（`run_ops_cmd`），要么用 `env VAR=... cmd` 单命令前缀。
+  join 走的是两者的合体：`join_worker_cmd`（`builtin.rs`）生成
+  `env no_proxy=… NO_PROXY=… bash -c '<kubeadm join + 心跳>'`——kubeadm 的 kubelet-check
+  阶段最长静默 4m，比无输出看门狗（默认 180s）长，必须后台跑 kubeadm、20s 打一行 `[hb]`
+  喂狗、`wait` 透传真实退出码（曾因此 join 永远停在「无输出超时」，远端 kubeadm 被掐掉）。
 - Fedora sudoers 默认 `always_set_home`：sudo 下 `$HOME` 强制 = /root（`-E` 也拦不住）。
   远端命令引用登录用户家目录不要用 `$HOME` 展开；在 sudo 环境里用
   `H=$(eval echo ~"$SUDO_USER")` 解析（`run_k8sops_smoke` 模式）。GUI 侧也不要用

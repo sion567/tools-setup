@@ -188,6 +188,31 @@ pub fn health_cmd(health_url: &str, proxy: &crate::settings::ProxyConfig) -> Str
     )
 }
 
+/// worker join 的心跳包装命令（不含 sudo 包裹：launch_step 走 wrap_final 整体提权）。
+/// 背景（实测踩坑）：kubeadm join 在 [kubelet-check] 阶段等 kubelet healthz 时最长静默 4m，
+/// 而 GUI 无输出看门狗默认 180s——裸跑 kubeadm 会被看门狗误判卡死、掐断 channel 杀掉 join，
+/// 永远拿不到 kubeadm 的真实退出码。按 AGENTS.md「长静默命令打心跳喂狗」的约定（对齐脚本
+/// 侧 log_cmd）：kubeadm 后台跑、输出原样透传，循环每 20s 打一行 [hb]（看门狗最小可配
+/// 30s，留裕量），结束后 wait 透传退出码给 GUI 判成败。
+/// 结构必须是「单命令」：wrap_final 生成 `sudo {inner}` 直跑（分号会把命令拆成 sudo 一段
+/// + 裸跑多段），所以 kubeadm 连同心跳整体走 `bash -c` + shell_quote 提权（run_ops_cmd
+/// 模式）；np 由调用点传 OPS_NO_PROXY（ui 层常量，steps 层不反向引 ui）：worker 会话的
+/// 旧 no_proxy 可能缺内网网段，kubeadm 连 master 6443 不能被推进外网代理。
+pub(crate) fn join_worker_cmd(np: &str, jc: &str) -> String {
+    let script = format!(
+        "{jc} & pid=$!; while kill -0 \"$pid\" 2>/dev/null; do sleep 20; \
+         kill -0 \"$pid\" 2>/dev/null && echo '[hb] kubeadm join still running \
+         (kubelet-check can be silent up to 4m)'; done; wait \"$pid\"; rc=$?; \
+         echo \"[join] kubeadm exit=$rc\"; exit \"$rc\"",
+        jc = jc
+    );
+    format!(
+        "env no_proxy='{np}' NO_PROXY='{np}' bash -c {script}",
+        np = np,
+        script = crate::util::shell_quote(&script)
+    )
+}
+
 #[allow(dead_code)] // 供未来独立调用；App 侧用 parse_os_release + 原始输出
 pub fn parse_detect(output: &str, arch: &str) -> DistroInfo {
     let os_part = output.split("---ARCH---").next().unwrap_or("");
@@ -1189,7 +1214,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             template: "bash {script} node-prep {hostname} {disable_swap}".into(),
             params: vec![
                 ParamDef::text("hostname", "主机名 (Node 名)", "", Some("-n"), false)
-                    .with_help("各节点必须唯一——云镜像默认全同名，不设则 worker join 撞 Node 名；留空不改名"),
+                    .with_help("k8s Node 名(=主机名),留空时默认取机器名;各节点必须唯一——\
+                        云镜像默认全同名,不设则 worker join 撞 Node 名"),
                 ParamDef::checkbox("disable_swap", "关闭 swap", true, "--disable-swap")
                     .with_help("kubelet 预检要求；含 fstab 注释与 zram-generator 处理，重启不复活"),
             ],
@@ -1266,7 +1292,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
                 ParamDef::text("cidr", "Pod CIDR", "10.244.0.0/16", Some("-c"), false)
                     .with_help("与 flannel 默认段一致；CNI 步骤会自动读取这个配置"),
                 ParamDef::text("hostname", "主机名", "", Some("--hostname"), false)
-                    .with_help("留空不改。k8s Node 名=主机名，各节点必须唯一（云镜像默认全同名，不设 worker join 会撞名）"),
+                    .with_help("留空默认取机器名。k8s Node 名=主机名，各节点必须唯一\
+                        （云镜像默认全同名，不设 worker join 会撞名）"),
                 ParamDef::checkbox("disable_swap", "关闭 swap", true, "--disable-swap"),
                 ParamDef::checkbox("disable_firewall", "关闭 firewalld（RHEL 系）", false, "--disable-firewall")
                     .with_help("firewalld 激活时必须勾选，否则 init 拒绝执行"),
@@ -1338,7 +1365,8 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             danger: Danger::Normal,
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
-            description: "执行所属组控制面抓到的 join 命令（先在控制面跑「生成 join 命令」）".into(),
+            description: "执行所属组控制面抓到的 join 命令（先在控制面跑「生成 join 命令」）；\
+                kubeadm 的 kubelet-check 阶段最长静默 4m，GUI 自动打心跳喂看门狗，请勿手动中断".into(),
             native: true,
         },
         // ---- reset ----
@@ -2184,6 +2212,50 @@ mod tests {
         assert_eq!(ids.len(), v.len(), "步骤 id 重复");
         let orders: Vec<_> = v.iter().map(|s| s.order).collect();
         assert!(orders.windows(2).all(|w| w[0] <= w[1]), "声明顺序应按 order 排列");
+    }
+
+    // ---- join 心跳包装（join_worker_cmd）----
+
+    // 包装必须是「单命令」：env no_proxy 前缀 + bash -c 单参数（shell_quote 整体引起来）——
+    // wrap_final 生成 `sudo {inner}` 直跑，inner 里的裸分号会被拆成 sudo 一段 + 裸跑多段
+    #[test]
+    fn join_worker_cmd_single_command_shape() {
+        let jc = "kubeadm join 10.0.0.1:6443 --token abc.123 --discovery-token-ca-cert-hash sha256:deadbeef";
+        let cmd = join_worker_cmd("10.0.0.0/8 192.168.0.0/16", jc);
+        assert!(
+            cmd.starts_with(
+                "env no_proxy='10.0.0.0/8 192.168.0.0/16' NO_PROXY='10.0.0.0/8 192.168.0.0/16' bash -c '"
+            ),
+            "前缀应为 env no_proxy/NO_PROXY + bash -c 单引号参数: {cmd}"
+        );
+        assert!(cmd.ends_with("'"), "bash -c 参数应整体以单引号收尾: {cmd}");
+    }
+
+    // 心跳喂狗：kubeadm 的 kubelet-check 阶段最长静默 4m > 无输出看门狗默认 180s，
+    // 包装里必须有 [hb] 心跳行，且间隔（20s）小于看门狗最小可配值（settings.max(30)）
+    #[test]
+    fn join_worker_cmd_heartbeat_feeds_watchdog() {
+        let cmd = join_worker_cmd("x", "kubeadm join 10.0.0.1:6443 --token abc.123");
+        assert!(cmd.contains("sleep 20"), "心跳间隔 20s 应小于看门狗最小可配值 30s: {cmd}");
+        assert!(cmd.contains("[hb] kubeadm join still running"), "缺少 [hb] 心跳行: {cmd}");
+    }
+
+    // 退出码透传：GUI 靠 bash -c 的退出码判 join 成败（失败走「join 有残留」提示），
+    // kubeadm 后台跑后必须 wait 原进程并 exit 其状态，不能吞成 0
+    #[test]
+    fn join_worker_cmd_propagates_exit_code() {
+        let cmd = join_worker_cmd("x", "kubeadm join 10.0.0.1:6443 --token abc.123");
+        for frag in ["& pid=$!", "wait \"$pid\"", "rc=$?", "exit \"$rc\""] {
+            assert!(cmd.contains(frag), "缺少退出码透传片段 {frag:?}: {cmd}");
+        }
+    }
+
+    // join 命令原样进入包装，不得被改写/截断（含 --certificate-key 等控制面 join flag）
+    #[test]
+    fn join_worker_cmd_keeps_join_command_verbatim() {
+        let jc = "kubeadm join 10.0.0.1:6443 --token abc.123 --discovery-token-ca-cert-hash sha256:cafe";
+        let cmd = join_worker_cmd("x", jc);
+        assert!(cmd.contains(jc), "join 命令应原样携带: {cmd}");
     }
 
     // ---- 内网私服系列（bk-registry-* / bk-push-images）----

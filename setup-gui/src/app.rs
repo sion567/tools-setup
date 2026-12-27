@@ -872,12 +872,12 @@ impl App {
         } else if step.id == builtin::NATIVE_JOIN_WORKER {
             match m.cluster_id.as_ref().and_then(|c| self.state.join_commands.get(c).cloned()) {
                 Some(jc) => {
-                    // join 前置代理豁免：worker 会话的旧 no_proxy 可能缺内网 CIDR，
-                    // kubeadm 连 master 6443 会被推进外网代理导致挂死/失败。
-                    // 用 env 而非 export（wrap_final 是 sudo 直跑单命令，无 bash -c，
-                    // export+分号会被拆成「sudo export」报错 + kubeadm 裸跑）
-                    let np = crate::ui::ops::OPS_NO_PROXY;
-                    format!("env no_proxy='{np}' NO_PROXY='{np}' {jc}")
+                    // join_worker_cmd：bash -c + shell_quote 整体提权 + 20s 心跳喂狗——
+                    // kubeadm 的 kubelet-check 阶段最长静默 4m，裸跑会被无输出看门狗
+                    // （默认 180s）误判卡死、掐断 channel 杀掉 join。no_proxy 豁免在
+                    // 包装内部（worker 会话的旧 no_proxy 可能缺内网 CIDR，kubeadm 连
+                    // master 6443 会被推进外网代理导致挂死/失败）
+                    builtin::join_worker_cmd(crate::ui::ops::OPS_NO_PROXY, &jc)
                 }
                 None => {
                     self.toast("所属集群还没有 join 命令：先在「K8s 管理」页控制面执行「生成 join 命令」");
@@ -1304,7 +1304,15 @@ impl App {
             None => format!("[完成] {title}: 执行异常（连接中断？）\n"),
             Some(o) if o.timed_out => format!("[完成] {title}: 总超时（日志可见进度）\n"),
             Some(o) if o.watchdog_fired => {
-                format!("[完成] {title}: 无输出超时（疑似卡住；可试「维护操作」清理 netplan 残留）\n")
+                // 提示按步骤区分：join 正常都有 [hb] 心跳喂狗，仍无输出超时说明 SSH
+                // 层面真挂了；而 kubeadm 自身失败几乎都是 worker 本地 kubelet 起不来，
+                // netplan 残留提示对它没有意义
+                let hint = if step_tag.as_deref() == Some(builtin::NATIVE_JOIN_WORKER) {
+                    "worker 上查 kubelet：journalctl -u kubelet -n 50（常见：containerd/CRI、cgroup driver、SELinux）"
+                } else {
+                    "可试「维护操作」清理 netplan 残留"
+                };
+                format!("[完成] {title}: 无输出超时（疑似卡住；{hint}）\n")
             }
             Some(o) => format!("[完成] {title}: {}\n", o.summary()),
         };
