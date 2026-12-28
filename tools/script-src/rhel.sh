@@ -20,7 +20,7 @@ PKG() {
 # 刷新失败不阻断安装（靠已有元数据装包），标记不置位、下一条 pkg_install 重试。
 DNF_META_FRESH=0
 pkg_refresh() {
-    pkg_refresh && DNF_META_FRESH=1
+    "$(PKG)" makecache && DNF_META_FRESH=1
 }
 pkg_install() {
     if [ "$DNF_META_FRESH" != 1 ]; then

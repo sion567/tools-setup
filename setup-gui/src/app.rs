@@ -963,7 +963,7 @@ impl App {
             command: final_cmd.clone(),
             stdin_data,
             pty: step.pty,
-            timeout: Duration::from_secs(self.state.settings.exec_timeout_secs.max(30)),
+            timeout: step.exec_timeout(self.state.settings.exec_timeout_secs),
             no_output_watchdog: if step.caps.netplan_watch || step.caps.net_confirm {
                 None
             } else {

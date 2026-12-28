@@ -116,6 +116,8 @@ pub struct CapFlags {
     pub parse_summary: bool,
     /// 步骤成功后把机器连接地址改为 ip 参数值
     pub update_host_after: bool,
+    /// 长作业（云镜像下载 / 创建 VM 等）：总超时至少 24h，不跟全局 1h 走
+    pub long_job: bool,
 }
 
 impl std::ops::BitOr for CapFlags {
@@ -128,6 +130,7 @@ impl std::ops::BitOr for CapFlags {
             capture_vm_pass: self.capture_vm_pass || rhs.capture_vm_pass,
             parse_summary: self.parse_summary || rhs.parse_summary,
             update_host_after: self.update_host_after || rhs.update_host_after,
+            long_job: self.long_job || rhs.long_job,
         }
     }
 }
@@ -210,6 +213,20 @@ pub struct StepDef {
 }
 
 impl StepDef {
+    /// 长作业的总超时下限（秒）：慢链路上 580MB 云镜像可能超过 1 小时
+    pub const LONG_JOB_TIMEOUT_SECS: u64 = 24 * 3600;
+
+    /// 该步骤实际使用的总超时：long_job 步骤取全局值与 24h 的较大者，其余照全局
+    /// （下限 30s，与执行参数页的口径一致）
+    pub fn exec_timeout(&self, global_secs: u64) -> std::time::Duration {
+        let secs = if self.caps.long_job {
+            global_secs.max(Self::LONG_JOB_TIMEOUT_SECS)
+        } else {
+            global_secs
+        };
+        std::time::Duration::from_secs(secs.max(30))
+    }
+
     /// 需要上传的内嵌脚本集合
     pub fn embedded_scripts(&self) -> Vec<ScriptName> {
         self.script.as_ref().map(|s| s.all_embedded()).unwrap_or_default()

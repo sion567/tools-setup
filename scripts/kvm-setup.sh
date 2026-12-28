@@ -719,24 +719,55 @@ wget_for_url() {
     esac
 }
 
-# 日志尽量少：wget 全程 --quiet，只在开始/结束与每 N 秒打一行；
+# 本地文件当前字节数（文件还没出现时输出 0）
+file_bytes() { # $1=path
+    [ -f "$1" ] || { echo 0; return 0; }
+    stat -c %s "$1" || echo 0
+}
+
+# 日志尽量少：wget 输出写临时文件，不进 GUI 日志；只在开始/结束与每 N 秒打一行；
 # 下载中不刷 wget 进度，避免 GUI 日志缓冲被高频输出拖垮。
-# 但大镜像（~350MB）下载常要几分钟，全程静默会被 GUI 的"无输出超时"（默认 180s）
+# 但大镜像（350MB+）下载常要几分钟，全程静默会被 GUI 的"无输出超时"（默认 180s）
 # 误判成卡住——所以后台跑 wget + 定时心跳：既重置看门狗，也能一眼区分"慢"和"卡死"。
+# 心跳读到 wget 的进度百分比（临时日志，不进 GUI）与本机文件字节数算速度。
+# --continue: 中断（总超时/断网）后保留 .part，下次重跑从断点续传，不从 0 重下；
+# 失败也不删 .part（缓存只认无 .part 后缀的正式文件，半截文件不会被误用）。
 # 心跳间隔可用 KVM_DOWNLOAD_HEARTBEAT_SECS 覆盖（测试用）。
 wget_quiet_progress() { # $1=URL $2=输出文件
-    local url=$1 out=$2 pid rc=0 hb=${KVM_DOWNLOAD_HEARTBEAT_SECS:-10} sz
+    local url=$1 out=$2 pid rc=0 hb=${KVM_DOWNLOAD_HEARTBEAT_SECS:-10}
+    local bytes pct rate elapsed size_h speed_h msg start now log
+    log="${TMPDIR:-/tmp}/kvm-dl-$$.log"
     echo "[info] downloading cloud image..."
-    wget_for_url "$url" --quiet --tries=2 --timeout=30 -O "$out" &
+    start=$(date +%s)
+    wget_for_url "$url" --progress=dot:giga --continue --tries=2 --timeout=30 -O "$out" 2>"$log" &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         sleep "$hb"
         kill -0 "$pid" 2>/dev/null || break
-        sz=$(du -h "$out" 2>/dev/null | awk 'NR==1{print $1}' || true)
-        echo "[info] still downloading... ${sz:-0B} so far"
+        bytes=$(file_bytes "$out")
+        # wget 进度用 \r 刷新：取日志里最后一次出现的 NN%
+        pct=$(awk 'BEGIN { RS = "\r" }
+            { s = $0; while (match(s, /[0-9]+%/)) { p = substr(s, RSTART, RLENGTH - 1); s = substr(s, RSTART + RLENGTH) } }
+            END { if (p != "") print p }' "$log") || pct=""
+        size_h=$(human_size "$bytes")
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        [ "$elapsed" -gt 0 ] || elapsed=1
+        rate=$(( bytes / elapsed ))
+        speed_h=$(human_size "$rate")
+        if [ -n "$pct" ]; then
+            msg="[info] still downloading... ${size_h} so far (${pct}%, ${speed_h}/s)"
+        else
+            msg="[info] still downloading... ${size_h} so far (${speed_h}/s)"
+        fi
+        echo "$msg"
     done
     wait "$pid" || rc=$?
+    rm -f "$log"
     if [ "$rc" -ne 0 ]; then
+        if [ -s "$out" ]; then
+            die "download failed: $url (partial kept at $out; rerun to resume)"
+        fi
         rm -f "$out"
         die "download failed: $url"
     fi

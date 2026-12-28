@@ -649,10 +649,17 @@ EOF
     FAKE_CMDS=""
 }
 
-# 大镜像下载期间必须有心跳输出: 全程静默会被 GUI 的"无输出超时"（默认 180s）误杀
+# 大镜像下载期间必须有心跳输出: 全程静默会被 GUI 的"无输出超时"（默认 180s）误杀；
+# 且必须 --continue 续传、心跳带百分比与速度、失败保留 .part 供重跑续传
 @test "t_wget_quiet_progress_heartbeat" {
+    # 本用例心跳依赖真实时间间隔：恢复 sleep（全局桩是 no-op），wget 桩直接调 /bin/sleep
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+exec /bin/sleep "$@"
+EOF
     stub wget <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TMP_DIR/wget-calls.log"
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -661,26 +668,31 @@ while [ $# -gt 0 ]; do
     esac
 done
 printf 'partial' > "$out"
-sleep 0.25
+printf ' 100K .......... 50%% 1.0M 1s\r' >&2
+/bin/sleep 0.5
 [ -z "${WGET_FAIL:-}" ] || exit 2
 printf 'complete' > "$out"
 EOF
-    export KVM_DOWNLOAD_HEARTBEAT_SECS=0.05
+    export KVM_DOWNLOAD_HEARTBEAT_SECS=0.1
+    export STAT_SIZES="$TMP_DIR/dl.img=7 $TMP_DIR/dl-part.img=7"
     unset WGET_FAIL
     run_fn wget_quiet_progress https://cloud-images.ubuntu.com/x.img "$TMP_DIR/dl.img"
     assert_eq 0 "$RC" "successful download exits 0"
     assert_contains "[info] downloading cloud image..." "$OUT" "start line still printed"
-    assert_contains "[info] still downloading..." "$OUT" "heartbeat line keeps the GUI watchdog alive"
+    assert_contains "[info] still downloading... 7B so far (50%, 7B/s)" "$OUT" \
+        "heartbeat shows size, percent and speed and keeps the GUI watchdog alive"
     assert_contains "[ok] download complete: dl.img" "$OUT" "completion line"
     assert_eq "complete" "$(cat "$TMP_DIR/dl.img")" "output file holds the downloaded content"
+    assert_contains "--continue" "$(cat "$TMP_DIR/wget-calls.log")" "download passes --continue for resume"
 
     export WGET_FAIL=1
     run_fn wget_quiet_progress https://cloud-images.ubuntu.com/x.img "$TMP_DIR/dl-part.img"
     assert_eq 1 "$RC" "failed download exits 1"
     assert_contains "download failed" "$ERR" "failure names the URL"
-    assert_eq "absent" "$([ -e "$TMP_DIR/dl-part.img" ] && echo present || echo absent)" \
-        "failed download removes the partial file"
-    unset WGET_FAIL KVM_DOWNLOAD_HEARTBEAT_SECS
+    assert_contains "partial kept" "$ERR" "failure says partial is kept for resume"
+    assert_eq "partial" "$(cat "$TMP_DIR/dl-part.img" 2>/dev/null || echo absent)" \
+        "failed download keeps the partial file for resume"
+    unset WGET_FAIL KVM_DOWNLOAD_HEARTBEAT_SECS STAT_SIZES
 }
 
 # 国内镜像路线探测: 先直连，直连不通且有代理环境变量时再走代理

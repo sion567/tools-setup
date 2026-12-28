@@ -92,6 +92,7 @@ _rocky() { # Rocky Linux 9.5 (Blue Onyx)
     assert_contains "cni binaries installed -> $CNI_BIN_DIR" "$OUT" "reports the target"
     assert_eq "bridge host-local loopback portmap" "$(ls "$CNI_BIN_DIR" | sort | paste -sd' ' -)" "plugins copied"
     assert_contains "install -y containernetworking-plugins" "$(cat "$TMP_DIR/dnf.log")" "package installed"
+    assert_contains "dnf makecache" "$(cat "$TMP_DIR/dnf.log")" "pkg_install refreshes metadata first"
     run_fn cni_binaries
     assert_contains "cni binaries already in $CNI_BIN_DIR" "$OUT" "second run has nothing to do"
 }

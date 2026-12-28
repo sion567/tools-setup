@@ -1808,7 +1808,7 @@ netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 
         ParamDef::text("iso", "ISO 路径(可选)", "", None, false)
             .with_help("与云镜像二选一；ISO 方式需进 console 手动安装"),
     ];
-    create.caps = CapFlags { capture_vm_pass: true, ..CapFlags::default() };
+    create.caps = CapFlags { capture_vm_pass: true, long_job: true, ..CapFlags::default() };
     create.danger = Danger::Warn;
     create.description = "cloud-init 注入账号+密码（免密 sudo）；登录密码填了就用填的，\
         留空才随机生成——创建完成后账号密码自动记入「记录凭据」，密码不再出现在日志里".into();
@@ -2738,6 +2738,19 @@ mod tests {
         let cmd = command_for(&create, &p, None).unwrap();
         assert!(!cmd.contains("--pass-stdin"), "empty password -> no flag: {cmd}");
         assert!(crate::steps::schema::stdin_secrets(&create, &p).is_empty());
+    }
+
+    // 创建 VM 含云镜像下载，属于长作业：总超时至少 24h，不被全局 1h 掐断
+    #[test]
+    fn kvm_create_is_long_job_timeout() {
+        let create = builtin_steps().into_iter().find(|s| s.id == "kvm-create").unwrap();
+        assert!(create.caps.long_job, "kvm-create must be marked long_job");
+        assert_eq!(create.exec_timeout(3600).as_secs(), 24 * 3600);
+        assert_eq!(create.exec_timeout(48 * 3600).as_secs(), 48 * 3600);
+        let other = builtin_steps().into_iter().find(|s| s.id == "kvm-list").unwrap();
+        assert!(!other.caps.long_job);
+        assert_eq!(other.exec_timeout(3600).as_secs(), 3600);
+        assert_eq!(other.exec_timeout(5).as_secs(), 30, "minimum 30s kept");
     }
 
     // libvirt 判活：探测命令现在只输出一行归一状态；解析端对多状态行按"任一 active"处理，
