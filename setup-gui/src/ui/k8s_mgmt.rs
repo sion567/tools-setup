@@ -113,6 +113,14 @@ pub(crate) fn k8s_standard_batch_steps(role: Role) -> Vec<String> {
     k8s_batch_steps_for_role(role).iter().map(|sid| sid.to_string()).collect()
 }
 
+/// 把该角色标准连跑链预勾选到机器：先让操作者看清具体步骤，
+/// 再点「连跑勾选步骤」执行（不直接入队）。
+pub(crate) fn preselect_standard_chain(m: &mut Machine, role: Role) {
+    for sid in k8s_batch_steps_for_role(role) {
+        m.enabled_steps.insert((*sid).to_string());
+    }
+}
+
 /// 清掉一台机器的集群生命周期进度（reset 成功 / 移出或转入别的集群后调用）。
 /// 保留 reset 自身的完成状态（成员表据此显示「已重置」），重新 init 时再清掉。
 pub(crate) fn clear_cluster_progress(m: &mut Machine) {
@@ -809,10 +817,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 Some(why) => why.to_string(),
                 None => match sel.role {
                     Role::ControlPlane => {
-                        "按顺序连跑：初始化控制面 → 安装 CNI → 生成 worker join 命令（join-cp 成功后自动缓存命令）".into()
+                        "执行前先勾选下方标准链步骤（便于查看具体要跑哪些），再按顺序连跑：\
+                         初始化控制面 → 安装 CNI → 生成 worker join 命令（join-cp 成功后自动缓存命令）".into()
                     }
                     Role::Worker => {
-                        "按顺序连跑：节点准备 → 加入集群（需要集群已缓存 join 命令；master Ready 后执行）".into()
+                        "执行前先勾选下方标准链步骤（便于查看具体要跑哪些），再按顺序连跑：\
+                         节点准备 → 加入集群（需要集群已缓存 join 命令；master Ready 后执行）".into()
                     }
                     _ => String::new(),
                 },
@@ -822,6 +832,11 @@ fn body(app: &mut App, ui: &mut egui::Ui, candidates: &[(String, String, Vec<Str
                 .on_hover_text(hover)
                 .clicked()
             {
+                // 先勾选卡片复选框，让界面清楚显示本次要执行的具体步骤，再照常入队连跑
+                if let Some(m) = app.state.machine_mut(&sel.id) {
+                    preselect_standard_chain(m, sel.role);
+                }
+                app.mark_dirty();
                 app.start_run_queue(&sel.id, standard_steps.clone());
             }
         }
@@ -1300,7 +1315,8 @@ mod tests {
     use super::{
         apply_membership, apply_reset_progress, clear_progress_before_init, cluster_hosts_entries,
         default_cluster_idx_of, derive_cluster_hosts_entries, fill_cluster_hosts_entries,
-        import_candidates, k8s_nodes_cmd, member_matches_filter, members_ordered, node_name_of,
+        import_candidates, k8s_nodes_cmd, k8s_selected_batch_steps, k8s_standard_batch_steps,
+        member_matches_filter, members_ordered, node_name_of, preselect_standard_chain,
         selected_member,
     };
     use std::collections::BTreeSet;
@@ -1312,6 +1328,19 @@ mod tests {
         m.group_id = group.map(|g| g.to_string());
         m.cluster_id = cluster.map(|c| c.to_string());
         m
+    }
+
+    #[test]
+    fn preselect_standard_chain_matches_batch_steps() {
+        for (role, has_join) in [(Role::ControlPlane, false), (Role::Worker, true)] {
+            let mut machine = m("n1", role, None, Some("c"));
+            preselect_standard_chain(&mut machine, role);
+            assert_eq!(
+                k8s_selected_batch_steps(&machine, has_join),
+                k8s_standard_batch_steps(role),
+                "预勾选后，「连跑勾选步骤」的清单应正好是标准链"
+            );
+        }
     }
 
     #[test]
