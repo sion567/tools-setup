@@ -352,6 +352,37 @@ wget_quiet_progress() { # $1=URL $2=输出文件
     echo "[ok] download complete: $(basename "$out")"
 }
 
+# 尽力下载（无校验文件时 404/超时都算正常）：退出码恒 0，是否成功由调用方看输出文件是否非空。
+# 走 log_try 调用，失败不告警；--quiet 避免 404 噪声进 GUI 日志。
+wget_try_best_effort() { # $1=URL $2=输出文件
+    if ! wget_for_url "$1" --quiet --tries=1 --timeout=20 -O "$2"; then
+        :
+    fi
+    return 0
+}
+
+# 下载云镜像的校验文件（可选）：<镜像URL>.CHECKSUM 与 <镜像URL>.CHECKSUM.asc，
+# 与缓存镜像放一起（<cache>.CHECKSUM / <cache>.CHECKSUM.asc），供 cache-list 列表校验。
+# 源站没有该文件时只打印 skipped，不影响创建流程；已下载过的不重复拉。
+fetch_image_checksum_sidecars() { # $1=URL $2=缓存镜像路径
+    local url=$1 cache=$2 s target tmp
+    for s in .CHECKSUM .CHECKSUM.asc; do
+        target="$cache$s"
+        if [ -s "$target" ]; then
+            continue
+        fi
+        tmp="$target.part"
+        log_try "download $(basename "$target")" wget_try_best_effort "$url$s" "$tmp"
+        if [ -s "$tmp" ]; then
+            mv -f "$tmp" "$target"
+            echo "[info] checksum file downloaded: $(basename "$target")"
+        else
+            rm -f "$tmp"
+            echo "[info] no $(basename "$target") on server (skipped)"
+        fi
+    done
+}
+
 # 按 os-variant 找已下载过的云镜像缓存：联网解析目录失败时直接用它，
 # 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本/同架构，避免旧版顶包。
 cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）

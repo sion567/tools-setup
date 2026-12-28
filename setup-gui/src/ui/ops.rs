@@ -154,6 +154,10 @@ pub struct VmCacheRow {
     pub vsize: String,
     pub epoch: String,
     pub path: String,
+    /// ok | mismatch | no-checksum | unsupported | partial | -（旧版脚本无此列）
+    pub verify: String,
+    /// yes | no | -（<cache>.CHECKSUM.asc 是否存在）
+    pub sig: String,
 }
 
 // ---------- 状态 ----------
@@ -538,7 +542,8 @@ pub fn parse_registry_status(out: &str) -> RegistryData {
 }
 
 /// 解析 `kvm-setup.sh cache-list` 的 ---VM-CACHE--- 块。
-/// 行格式：name|os|version|arch|format|mtime|size|bytes|vsize|epoch|path
+/// 行格式：name|os|version|arch|format|mtime|size|bytes|vsize|epoch|path|verify|sig
+/// 兼容旧版脚本的 11 列输出（verify/sig 记为 "-"）。
 pub fn parse_vm_cache_list(out: &str) -> Vec<VmCacheRow> {
     let mut rows = Vec::new();
     for l in extract_after(out, "---VM-CACHE---").lines() {
@@ -562,6 +567,8 @@ pub fn parse_vm_cache_list(out: &str) -> Vec<VmCacheRow> {
             vsize: p[8].into(),
             epoch: p[9].into(),
             path: p[10].into(),
+            verify: p.get(11).copied().unwrap_or("-").into(),
+            sig: p.get(12).copied().unwrap_or("-").into(),
         });
     }
     rows
@@ -1016,7 +1023,7 @@ fn run_vm_cache_cmd(
         script.file_name(),
         args
     );
-    run_ops_cmd_uploads(app, machine_id, title, &inner, tag, 120, uploads);
+    run_ops_cmd_uploads(app, machine_id, title, &inner, tag, 600, uploads);
 }
 
 /// K8s管理页：只读测试当前集群环境（k8s-ops.sh status：节点/Pod/kubelet/etcd/证书）
@@ -2981,8 +2988,10 @@ fn render_vm_cache(app: &mut App, ui: &mut egui::Ui) {
     ui.label(
         egui::RichText::new(
             "查看 KVM 宿主机上已下载的云镜像缓存（/var/lib/libvirt/images/.cache-*）：\
-             文件名、系统名/版本、架构、格式、下载时间、实际大小、虚拟容量与路径；\
-             含 .part 未完成残留。删除只清理缓存，不动已有虚拟机磁盘。",
+             文件名、系统名/版本、架构、格式、下载时间、实际大小、虚拟容量、校验结果与路径；\
+             含 .part 未完成残留。下载时若源站提供 <镜像>.CHECKSUM / .CHECKSUM.asc 会一并缓存，\
+             列表按 CHECKSUM 比对哈希（.asc 仅提示存在，不做 GPG 验签）。\
+             删除只清理缓存及其校验文件，不动已有虚拟机磁盘。",
         )
         .weak(),
     );
@@ -3023,7 +3032,7 @@ fn render_vm_cache(app: &mut App, ui: &mut egui::Ui) {
     }
     egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
         egui::Grid::new(("vm_cache", mid.as_str()))
-            .num_columns(9)
+            .num_columns(10)
             .spacing([10.0, 4.0])
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("文件名").strong());
@@ -3034,6 +3043,7 @@ fn render_vm_cache(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new("时间").strong());
                 ui.label(egui::RichText::new("大小").strong());
                 ui.label(egui::RichText::new("虚拟容量").strong());
+                ui.label(egui::RichText::new("校验").strong());
                 ui.label(egui::RichText::new("操作").strong());
                 ui.end_row();
 
@@ -3048,6 +3058,22 @@ fn render_vm_cache(app: &mut App, ui: &mut egui::Ui) {
                         "{} bytes (epoch {})", r.bytes, r.epoch
                     ));
                     ui.label(&r.vsize);
+                    let (verify_text, verify_color) = match r.verify.as_str() {
+                        "ok" => (
+                            if r.sig == "yes" { "通过（含 .asc）" } else { "通过" },
+                            egui::Color32::from_rgb(70, 180, 100),
+                        ),
+                        "mismatch" => ("不匹配", egui::Color32::from_rgb(230, 80, 70)),
+                        "no-checksum" => (
+                            if r.sig == "yes" { "无 CHECKSUM（有 .asc）" } else { "无校验文件" },
+                            egui::Color32::GRAY,
+                        ),
+                        "unsupported" => ("无法校验", egui::Color32::from_rgb(230, 130, 60)),
+                        "partial" => ("未完成", egui::Color32::GRAY),
+                        _ => ("-", egui::Color32::GRAY),
+                    };
+                    ui.label(egui::RichText::new(verify_text).color(verify_color))
+                        .on_hover_text("对照同目录 <镜像>.CHECKSUM 比对哈希（SHA256/SHA512 等）；.asc 仅检查是否存在");
                     if ui
                         .small_button("删除")
                         .on_hover_text(format!("删除缓存 {}", r.name))
@@ -3082,17 +3108,23 @@ mod tests {
             "---VM-CACHE---\n",
             ".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2|Fedora Cloud|44|x86_64|",
             "qcow2|2026-12-25 10:20:30|580M|608174080|10G|1766640000|",
-            "/var/lib/libvirt/images/.cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2\n",
+            "/var/lib/libvirt/images/.cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2|ok|yes\n",
+            ".cache-old.img|Ubuntu|24.04|x86_64|img|-|1G|1000000000|2G|1700000000|",
+            "/var/lib/libvirt/images/.cache-old.img\n",
             "vm1.qcow2|Unknown|-|-|qcow2|-|-|-|-|-|/var/lib/libvirt/images/vm1.qcow2\n"
         );
         let rows = parse_vm_cache_list(out);
-        assert_eq!(rows.len(), 1, "只收 .cache-* 行");
+        assert_eq!(rows.len(), 2, "只收 .cache-* 行");
         assert_eq!(rows[0].name, ".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2");
         assert_eq!(rows[0].os, "Fedora Cloud");
         assert_eq!(rows[0].version, "44");
         assert_eq!(rows[0].size, "580M");
         assert_eq!(rows[0].vsize, "10G");
         assert_eq!(rows[0].epoch, "1766640000");
+        assert_eq!(rows[0].verify, "ok");
+        assert_eq!(rows[0].sig, "yes");
+        assert_eq!(rows[1].verify, "-", "旧版 11 列输出缺校验列时不丢行");
+        assert_eq!(rows[1].sig, "-");
         assert!(parse_vm_cache_list("no marker here").is_empty());
     }
 

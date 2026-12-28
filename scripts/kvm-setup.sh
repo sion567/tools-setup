@@ -774,6 +774,37 @@ wget_quiet_progress() { # $1=URL $2=输出文件
     echo "[ok] download complete: $(basename "$out")"
 }
 
+# 尽力下载（无校验文件时 404/超时都算正常）：退出码恒 0，是否成功由调用方看输出文件是否非空。
+# 走 log_try 调用，失败不告警；--quiet 避免 404 噪声进 GUI 日志。
+wget_try_best_effort() { # $1=URL $2=输出文件
+    if ! wget_for_url "$1" --quiet --tries=1 --timeout=20 -O "$2"; then
+        :
+    fi
+    return 0
+}
+
+# 下载云镜像的校验文件（可选）：<镜像URL>.CHECKSUM 与 <镜像URL>.CHECKSUM.asc，
+# 与缓存镜像放一起（<cache>.CHECKSUM / <cache>.CHECKSUM.asc），供 cache-list 列表校验。
+# 源站没有该文件时只打印 skipped，不影响创建流程；已下载过的不重复拉。
+fetch_image_checksum_sidecars() { # $1=URL $2=缓存镜像路径
+    local url=$1 cache=$2 s target tmp
+    for s in .CHECKSUM .CHECKSUM.asc; do
+        target="$cache$s"
+        if [ -s "$target" ]; then
+            continue
+        fi
+        tmp="$target.part"
+        log_try "download $(basename "$target")" wget_try_best_effort "$url$s" "$tmp"
+        if [ -s "$tmp" ]; then
+            mv -f "$tmp" "$target"
+            echo "[info] checksum file downloaded: $(basename "$target")"
+        else
+            rm -f "$tmp"
+            echo "[info] no $(basename "$target") on server (skipped)"
+        fi
+    done
+}
+
 # 按 os-variant 找已下载过的云镜像缓存：联网解析目录失败时直接用它，
 # 不必因为镜像站目录临时不可达就否定本地已有镜像。只匹配同版本/同架构，避免旧版顶包。
 cached_cloud_image_for() { # $1=osvar -> 缓存路径或空（总是返回 0）
@@ -2699,6 +2730,11 @@ do_create() {
             wget_quiet_progress "$cloud_url" "$cache.part"
             mv "$cache.part" "$cache"
         fi
+        # 有就顺带下校验文件（CHECKSUM / CHECKSUM.asc），列表时用来做完整性校验；
+        # 缓存命中且此前没下过时也补下，缺失不影响创建
+        if [ "$cloud_from_cache" != 1 ]; then
+            fetch_image_checksum_sidecars "$cloud_url" "$cache"
+        fi
         cp "$cache" "$diskimg"
         qemu-img resize "$diskimg" "${disk}G"
 
@@ -2970,9 +3006,11 @@ EOF
 # ---------- cache-list / cache-delete：云镜像缓存维护 ----------
 # create --cloud 下载的镜像按 "$VM_DIR/.cache-<URL basename>" 保存，长期积累会占
 # 几十 GB。GUI「运维台 → 虚拟机缓存」调 cache-list 展示 + cache-delete 清理。
-# cache-list 输出 ---VM-CACHE--- 块，每行 11 列以 | 分隔：
-#   filename|os|version|arch|format|mtime|size|bytes|vsize|epoch|path
+# cache-list 输出 ---VM-CACHE--- 块，每行 13 列以 | 分隔：
+#   filename|os|version|arch|format|mtime|size|bytes|vsize|epoch|path|verify|sig
 # 取不到的字段用 '-'，绝不因单个文件信息缺失让整份清单失败。
+# verify = ok|mismatch|no-checksum|unsupported|partial（对照 <cache>.CHECKSUM 校验）；
+# sig = yes|no（<cache>.CHECKSUM.asc 是否存在）。校验文件本身不作为缓存行输出。
 
 vm_cache_os_info() { # $1=缓存文件名 -> "OS|版本|架构|格式"
     local f="${1#.cache-}" ext arch="-" os="Unknown" ver="-" raw="$1"
@@ -3022,15 +3060,77 @@ vm_cache_os_info() { # $1=缓存文件名 -> "OS|版本|架构|格式"
     printf '%s|%s|%s|%s\n' "$os" "$ver" "$arch" "$ext"
 }
 
+# 校验单个缓存镜像（对照同目录的 <cache>.CHECKSUM / <cache>.CHECKSUM.asc）：
+# 输出 "verify|sig"：
+#   verify: ok=哈希一致 / mismatch=不一致 / no-checksum=没有校验文件 /
+#           unsupported=校验文件解析不出已知哈希或缺少对应哈希工具 / partial=.part 未下完
+#   sig:    yes/no = <cache>.CHECKSUM.asc 是否存在（仅提示，不做 GPG 验签）
+# 哈希算法按校验文件里十六进制串的长度推断（64=SHA256、128=SHA512 等）。
+vm_cache_verify() { # $1=缓存镜像路径
+    local p=$1 csum="$1.CHECKSUM" asc="$1.CHECKSUM.asc"
+    local expected="" actual="" hcmd="" hcmd_path="" status="" sig=no
+    if [ -s "$asc" ]; then
+        sig=yes
+    fi
+    case "$p" in
+        *.part)
+            printf 'partial|%s\n' "$sig"
+            return 0 ;;
+    esac
+    if [ ! -s "$csum" ]; then
+        printf 'no-checksum|%s\n' "$sig"
+        return 0
+    fi
+    expected=$(awk '
+        /^-----BEGIN PGP SIGNATURE-----/ { exit }
+        {
+            s = $0
+            while (match(s, /[0-9a-fA-F]+/)) {
+                t = substr(s, RSTART, RLENGTH)
+                n = length(t)
+                if (n == 32 || n == 40 || n == 64 || n == 96 || n == 128) { print t; exit }
+                s = substr(s, RSTART + RLENGTH)
+            }
+        }' "$csum") || expected=""
+    case "${#expected}" in
+        128) hcmd=sha512sum ;;
+        96)  hcmd=sha384sum ;;
+        64)  hcmd=sha256sum ;;
+        40)  hcmd=sha1sum ;;
+        32)  hcmd=md5sum ;;
+        *)   printf 'unsupported|%s\n' "$sig"; return 0 ;;
+    esac
+    hcmd_path=$(command -v "$hcmd") || hcmd_path=""
+    if [ -z "$hcmd_path" ]; then
+        printf 'unsupported|%s\n' "$sig"
+        return 0
+    fi
+    if actual=$("$hcmd" -- "$p"); then
+        actual=${actual%% *}
+        if [ "${actual,,}" = "${expected,,}" ]; then
+            status=ok
+        else
+            status=mismatch
+        fi
+    else
+        status=unsupported
+    fi
+    printf '%s|%s\n' "$status" "$sig"
+}
+
 do_cache_list() {
     need_root "$@"
     local d="${VM_DIR:-/var/lib/libvirt/images}" p name info os ver arch fmt
     local stat_out raw_bytes epoch mtime_full mtime="-" sz_readable="-" vsize="-" vbytes
+    local verify_out verify sig
     echo '---VM-CACHE---'
     [ -d "$d" ] || return 0
     while IFS= read -r p; do
         [[ -n "$p" && -f "$p" ]] || continue
         name=${p##*/}
+        case "$name" in
+            *.CHECKSUM|*.CHECKSUM.*) continue ;;
+        esac
         info=$(vm_cache_os_info "$name")
         IFS='|' read -r os ver arch fmt <<< "$info"
         stat_out=$(stat -c '%s|%Y|%y' -- "$p" 2>/dev/null || true)
@@ -3048,9 +3148,11 @@ do_cache_list() {
                 | grep -m1 . || true)
             [ -n "$vbytes" ] && vsize=$(human_size "$vbytes")
         fi
-        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        verify_out=$(vm_cache_verify "$p")
+        IFS='|' read -r verify sig <<< "$verify_out"
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
             "$name" "$os" "$ver" "$arch" "$fmt" "$mtime" \
-            "$sz_readable" "$raw_bytes" "$vsize" "$epoch" "$p"
+            "$sz_readable" "$raw_bytes" "$vsize" "$epoch" "$p" "$verify" "$sig"
     done < <(ls -1t "$d"/.cache-* 2>/dev/null)
 }
 
@@ -3060,9 +3162,13 @@ do_cache_delete() {
     [ -n "$name" ] || die "usage: cache-delete <cache-filename>"
     [[ "$name" == .cache-* && "$name" != */* && "$name" != '.' && "$name" != '..' ]] \
         || die "cache-delete: only .cache-* files under $VM_DIR can be deleted: '$name'"
+    case "$name" in
+        *.CHECKSUM|*.CHECKSUM.*)
+            die "cache-delete: '$name' is a checksum sidecar; delete its image instead" ;;
+    esac
     p="$d/$name"
     [ -f "$p" ] || die "cache file not found: $p"
-    rm -f -- "$p"
+    rm -f -- "$p" "$p.CHECKSUM" "$p.CHECKSUM.asc" "$p.CHECKSUM.part" "$p.CHECKSUM.asc.part"
     echo "[ok] deleted cache: $name"
 }
 

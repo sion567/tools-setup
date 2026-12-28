@@ -1113,7 +1113,11 @@ EOF
 
 @test "t_cache_list_reports_metadata" {
     mkdir -p "$VM_DIR"
-    printf 'x' > "$VM_DIR/.cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
+    local f=".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
+    printf 'x' > "$VM_DIR/$f"
+    local h; h=$(sha256sum "$VM_DIR/$f"); h=${h%% *}
+    printf '%s  %s\n' "$h" "$f" > "$VM_DIR/$f.CHECKSUM"
+    printf 'SIG' > "$VM_DIR/$f.CHECKSUM.asc"
     printf 'y' > "$VM_DIR/vm1.qcow2"
     stub stat <<'STUB_STAT'
 #!/usr/bin/env bash
@@ -1130,22 +1134,104 @@ STUB_QEMU_IMG
     run_fn do_cache_list
     assert_eq 0 "$RC" "cache-list 成功"
     assert_contains "---VM-CACHE---" "$OUT" "机器可读标记"
-    local f=".cache-Fedora-Cloud-Base-Generic-44-1.6.x86_64.qcow2"
-    assert_contains "$f|Fedora Cloud|44|x86_64|qcow2|2026-12-25 10:20:30|580M|608174080|10G|1766640000|$VM_DIR/$f" "$OUT" "完整元数据行"
+    assert_contains "$f|Fedora Cloud|44|x86_64|qcow2|2026-12-25 10:20:30|580M|608174080|10G|1766640000|$VM_DIR/$f|ok|yes" "$OUT" "完整元数据行含校验结果"
+    assert_eq 1 "$(grep -c '^\.cache-' <<< "$OUT" || true)" "校验文件不作为独立缓存行"
     assert_eq 0 "$(grep -c -- 'vm1.qcow2' <<< "$OUT" || true)" "普通磁盘不混入缓存列表"
+}
+
+@test "t_vm_cache_verify_checksum_states" {
+    local img="$TMP_DIR/cache.img" h
+    printf 'hello image' > "$img"
+    run_fn vm_cache_verify "$img"
+    assert_eq "no-checksum|no" "$OUT" "无 CHECKSUM 时为 no-checksum"
+    h=$(sha256sum "$img"); h=${h%% *}
+    printf 'SHA256 (cache.img) = %s\n' "$h" > "$img.CHECKSUM"
+    run_fn vm_cache_verify "$img"
+    assert_eq "ok|no" "$OUT" "SHA256(文件名) 格式匹配"
+    printf 'SIGNATURE' > "$img.CHECKSUM.asc"
+    run_fn vm_cache_verify "$img"
+    assert_eq "ok|yes" "$OUT" "存在 .asc 时标记 sig=yes"
+    printf '%s  cache.img\n' "$h" > "$img.CHECKSUM"
+    run_fn vm_cache_verify "$img"
+    assert_eq "ok|yes" "$OUT" "sha256sum 两列格式同样匹配"
+    printf 'SHA256 (cache.img) = %064d\n' 0 > "$img.CHECKSUM"
+    run_fn vm_cache_verify "$img"
+    assert_eq "mismatch|yes" "$OUT" "哈希不一致为 mismatch"
+    printf 'no hash here\n' > "$img.CHECKSUM"
+    run_fn vm_cache_verify "$img"
+    assert_eq "unsupported|yes" "$OUT" "解析不出哈希为 unsupported"
+    printf 'partial' > "$TMP_DIR/x.part"
+    run_fn vm_cache_verify "$TMP_DIR/x.part"
+    assert_eq "partial|no" "$OUT" ".part 残留标记 partial"
+}
+
+@test "t_fetch_image_checksum_sidecars_downloads_present" {
+    stub wget <<'EOF'
+#!/usr/bin/env bash
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -O) out=$2; shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+printf '%s\n' "$url" >> "$TMP_DIR/wget-urls.log"
+case "$url" in
+    *.CHECKSUM.asc)
+        [ -z "${NO_ASC:-}" ] || exit 8
+        printf 'SIGNATURE' > "$out" ;;
+    *.CHECKSUM)
+        [ -z "${NO_SUM:-}" ] || exit 8
+        printf 'abc  x.qcow2\n' > "$out" ;;
+    *) exit 8 ;;
+esac
+EOF
+    local img="$TMP_DIR/img/x.qcow2"
+    mkdir -p "$TMP_DIR/img"
+    printf 'img' > "$img"
+    unset NO_ASC NO_SUM
+    run_fn fetch_image_checksum_sidecars https://example.com/x.qcow2 "$img"
+    assert_eq 0 "$RC" "下载校验文件只尽力而为，rc 0"
+    assert_contains "[info] checksum file downloaded: x.qcow2.CHECKSUM" "$OUT" "下载 CHECKSUM"
+    assert_contains "[info] checksum file downloaded: x.qcow2.CHECKSUM.asc" "$OUT" "下载 CHECKSUM.asc"
+    assert_eq "abc  x.qcow2" "$(cat "$img.CHECKSUM")" "CHECKSUM 内容正确"
+    assert_eq "SIGNATURE" "$(cat "$img.CHECKSUM.asc")" ".asc 内容正确"
+    assert_contains "https://example.com/x.qcow2.CHECKSUM" "$(cat "$TMP_DIR/wget-urls.log")" "URL 拼上 .CHECKSUM"
+    assert_contains "https://example.com/x.qcow2.CHECKSUM.asc" "$(cat "$TMP_DIR/wget-urls.log")" "URL 拼上 .CHECKSUM.asc"
+
+    # 已存在的 CHECKSUM 不重下；源站没有 .asc 时跳过且不报错
+    : > "$TMP_DIR/wget-urls.log"
+    rm -f "$img.CHECKSUM.asc"
+    export NO_ASC=1
+    run_fn fetch_image_checksum_sidecars https://example.com/x.qcow2 "$img"
+    assert_eq 0 "$RC" "缺少 .asc 也返回 0"
+    assert_eq "0" "$(grep -c 'x.qcow2\.CHECKSUM$' "$TMP_DIR/wget-urls.log" || true)" "已有 CHECKSUM 不重下"
+    assert_contains "https://example.com/x.qcow2.CHECKSUM.asc" "$(cat "$TMP_DIR/wget-urls.log")" ".asc 仍会尝试"
+    assert_contains "no x.qcow2.CHECKSUM.asc on server (skipped)" "$OUT" "缺失时提示 skipped"
+    [ ! -e "$img.CHECKSUM.asc" ] || { echo "  FAIL 缺失的 .asc 不应留下空文件" >&2; return 1; }
+    unset NO_ASC
 }
 
 @test "t_cache_delete_only_removes_cache_files" {
     mkdir -p "$VM_DIR"
     printf 'x' > "$VM_DIR/.cache-foo.qcow2"
+    printf 'c' > "$VM_DIR/.cache-foo.qcow2.CHECKSUM"
+    printf 's' > "$VM_DIR/.cache-foo.qcow2.CHECKSUM.asc"
+    printf 'c' > "$VM_DIR/.cache-bar.qcow2.CHECKSUM"
     printf 'y' > "$VM_DIR/vm1.qcow2"
     run_fn do_cache_delete "../etc/passwd"
     assert_eq 1 "$RC" "拒绝目录穿越"
     run_fn do_cache_delete "vm1.qcow2"
     assert_eq 1 "$RC" "拒绝非 .cache-* 文件"
+    run_fn do_cache_delete ".cache-bar.qcow2.CHECKSUM"
+    assert_eq 1 "$RC" "拒绝直接删除校验文件"
     run_fn do_cache_delete ".cache-foo.qcow2"
     assert_eq 0 "$RC" "删除缓存成功"
     [ ! -e "$VM_DIR/.cache-foo.qcow2" ] || { echo "  FAIL 缓存文件未删除" >&2; return 1; }
+    [ ! -e "$VM_DIR/.cache-foo.qcow2.CHECKSUM" ] || { echo "  FAIL CHECKSUM 未随缓存删除" >&2; return 1; }
+    [ ! -e "$VM_DIR/.cache-foo.qcow2.CHECKSUM.asc" ] || { echo "  FAIL CHECKSUM.asc 未随缓存删除" >&2; return 1; }
     [ -e "$VM_DIR/vm1.qcow2" ] || { echo "  FAIL 普通磁盘被误删" >&2; return 1; }
 }
 
