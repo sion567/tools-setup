@@ -3,8 +3,9 @@
 //! 除脚本封装的动作外，本页内置「虚拟机清单」：跑宿主机上的 kvm-setup.sh inventory
 //! （脚本随作业上传），按 ---VMINV--- / ---STORAGE--- / ---BRIDGES--- 切段解析出
 //! 名称|状态|IP|MAC|磁盘，外加宿主存储余量一行、网桥列表（创建虚拟机的网络下拉据此
-//! 置灰未创建的桥）；行按钮下发启动/重启/关机/控制台/快照/克隆/删除（删除可选先打快照，
-//! 仍走红色确认）。串行控制台 = virsh console 经既有 PTY 作业系统（任务历史/取消白送）。
+//! 置灰未创建的桥）；行按钮下发启动/重启/关机/控制台/快照/克隆/删除（删除走红色确认、
+//! 始终直接删；要快照请在「永久删除 VM」卡片勾选）。串行控制台 = virsh console
+//! 经既有 PTY 作业系统（任务历史/取消白送）。
 
 use crate::app::App;
 use std::collections::BTreeMap;
@@ -30,8 +31,6 @@ pub struct KvmState {
     pub clone_dlg: Option<CloneDialog>,
     /// 给 VM 记录登录凭据并登记为装机目标
     pub cred_dlg: Option<CredDialog>,
-    /// 删除 VM 前先自动打快照
-    pub snap_before_destroy: bool,
     /// 宿主机活性探测在途的 machine_id（「重测」触发，防止叠加下发）
     pub host_probing: std::collections::BTreeSet<String>,
     /// machine_id -> 最近一轮探测失败原因（SSH 不可达等）；下拉据此临时移出该机
@@ -132,6 +131,21 @@ impl ConsoleSession {
         }
         out
     }
+
+    /// 点「自动登录」时调用：写入凭据、先探测已显示的提示符（点按钮时 login: 可能
+    /// 已经在屏幕尾部），返回 (要立即发送的行, 是否需要回车唤醒)。
+    /// 需要唤醒的原因：连上一台早已开机的 VM 时串口屏幕是空的，getty 要收到回车
+    /// 才会重印 login: 提示符——人接上串口也会先敲一下回车，这里替用户敲。
+    pub(crate) fn start_auto_login(&mut self, user: String, pass: String, tail: &str) -> (Vec<String>, bool) {
+        self.cred_user = user;
+        self.cred_pass = pass;
+        self.auto_login = AutoLoginStage::WaitUser;
+        self.login_tail.clear();
+        let lines = self.feed_login_probe(tail);
+        // 没立即推进（还在等 login:）→ 需要发一个回车把提示符叫出来
+        let nudge = self.auto_login == AutoLoginStage::WaitUser;
+        (lines, nudge)
+    }
 }
 
 /// 从创建记录里取该 VM 当时用的账号密码（宿主机 machine_id + VM 名）。
@@ -150,16 +164,18 @@ pub(crate) fn find_created_cred(
 }
 
 /// 从宿主机 + VM 名找到已存的 VM 登录凭据（按 VM 纯 IP 匹配 Machine）
-fn find_vm_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(String, String)> {
-    let ip = app
-        .kvm
-        .inventory
+fn find_vm_cred(
+    state: &crate::model::AppState,
+    inventory: &BTreeMap<String, Vec<VmInfo>>,
+    host_machine_id: &str,
+    vm_name: &str,
+) -> Option<(String, String)> {
+    let ip = inventory
         .get(host_machine_id)?
         .iter()
         .find(|v| v.name == vm_name)
         .map(|v| plain_ip(&v.ip).to_string())?;
-    let m = app
-        .state
+    let m = state
         .machines
         .iter()
         .find(|m| plain_ip(&m.host) == ip)?;
@@ -168,6 +184,19 @@ fn find_vm_cred(app: &App, host_machine_id: &str, vm_name: &str) -> Option<(Stri
         return None;
     }
     Some((m.username.clone(), pass))
+}
+
+/// 「自动登录」的凭据解析：已登记装机目标（IP 匹配 Machine，用户可能改过密码）优先，
+/// 创建时记录的凭据（vm_created_creds）兜底——VM 还没拿到 IP / 没登记时也能用
+/// （比如刚建好的 cloud VM）。与「记录凭据」对话框的预填同口径。
+fn login_cred_for_vm(
+    state: &crate::model::AppState,
+    inventory: &BTreeMap<String, Vec<VmInfo>>,
+    host_machine_id: &str,
+    vm_name: &str,
+) -> Option<(String, String)> {
+    find_vm_cred(state, inventory, host_machine_id, vm_name)
+        .or_else(|| find_created_cred(state, host_machine_id, vm_name))
 }
 
 pub struct CloneDialog {
@@ -524,6 +553,30 @@ pub fn refresh_inventory(app: &mut App, machine_id: &str) {
 }
 
 /// 打开某 VM 的串行控制台（virsh console，PTY 交互；Ctrl+] 或「断开」退出）
+/// 串行控制台的远端命令。两个已知的重开失败场景都源于"上一个会话的 virsh 还占着串口"：
+/// * 刚断开就重开：宿主机侧 virsh 要过一两秒才真正退出，报
+///   "Active console session exists" 退出 1——控制台窗口闪一下就自己没了；
+/// * 更糟的：GUI 断开只是关 SSH 通道，远端 virsh 偶尔不会被干净杀掉，僵尸会话
+///   一直占着串口，重试也永远连不上。
+/// 所以 virsh console 带 --force（强制接管、踢掉已存在的会话；GUI 本就限制同时只有
+/// 一个控制台，旧会话必是僵尸，踢掉是安全的），退出码 1 时隔 1s 再重试最多 3 次；
+/// 干净退出（Ctrl+] 的 0）与被杀（130）不重试。
+/// 结构必须是整体 bash -c 提权（run_ops_cmd 模式）：wrap_final 生成的 `sudo {inner}`
+/// 是直跑单命令，inner 里带分号/循环会把命令拆段裸跑（AGENTS.md「GUI 远端执行语义」）。
+pub(crate) fn console_remote_cmd(vm: &str, use_sudo: bool) -> String {
+    let script = format!(
+        "rc=0; n=0; while [ $n -lt 3 ]; do virsh console --force {vm}; rc=$?; \
+         [ $rc -ne 1 ] && break; n=$((n+1)); sleep 1; done; exit $rc",
+        vm = crate::util::shell_quote(vm)
+    );
+    let body = format!("bash -c {}", crate::util::shell_quote(&script));
+    if use_sudo {
+        format!("sudo -S -p '' -E {body}")
+    } else {
+        body
+    }
+}
+
 pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
     if app.kvm.console.is_some() {
         app.toast("已有控制台会话，请先断开它");
@@ -532,8 +585,7 @@ pub(crate) fn open_console(app: &mut App, machine_id: &str, vm: &str) {
     let Some(m) = app.state.machine(machine_id).cloned() else { return };
     let machine_name = m.name.clone();
     let use_sudo = !m.root_login();
-    let inner = format!("virsh console {}", crate::util::shell_quote(vm));
-    let cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
+    let cmd = console_remote_cmd(vm, use_sudo);
     let mut stdin_data = String::new();
     if use_sudo {
         if let Some(pw) = m.login_password() {
@@ -942,7 +994,7 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
             retest = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut app.kvm.snap_before_destroy, "删除 VM 前先打快照");
+            ui.weak("需要快照的删除请在「单台 VM 操作 → 永久删除 VM」卡片勾选");
         });
     });
     if retest {
@@ -1302,43 +1354,25 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                             }
                             if ui
                                 .small_button("销毁")
-                                .on_hover_text("永久删除 VM 定义 + 磁盘（不可恢复；不是从列表移除）")
+                                .on_hover_text("永久删除 VM 定义 + 磁盘（不可恢复；不是从列表移除）。\
+                                    需要删除前打快照请在「永久删除 VM」卡片勾选后单步执行")
                                 .clicked()
                             {
+                                // 清单销毁始终直接删：显式抹掉卡片上可能勾着的快照参数
                                 set_step_param(app, &mid, "kvm-destroy", "name", &vm.name);
-                                if app.kvm.snap_before_destroy {
-                                    let tag = format!(
-                                        "snap-{}",
-                                        chrono::Local::now().format("%Y%m%d-%H%M%S")
-                                    );
-                                    app.confirm = Some(crate::app::ConfirmDialog {
-                                        title: format!("销毁虚拟机 {}（先打快照）", vm.name),
-                                        body: format!(
-                                            "将先打快照「{tag}」，成功后删除 VM「{}」的定义和磁盘（irreversible）。\n\
-                                             快照失败则不会动原 VM。\n执行：kvm-setup.sh snapshot {} {tag} && kvm-setup.sh destroy {} -y",
-                                            vm.name, vm.name, vm.name
-                                        ),
-                                        yes_label: "打快照并删除".into(),
-                                        action: crate::app::ConfirmAction::SnapshotThenDestroy {
-                                            machine_id: mid.clone(),
-                                            vm: vm.name.clone(),
-                                            tag,
-                                        },
-                                    });
-                                } else {
-                                    app.confirm = Some(crate::app::ConfirmDialog {
-                                        title: format!("销毁虚拟机 {}", vm.name),
-                                        body: format!(
-                                            "将删除 VM「{}」的定义和磁盘镜像（irreversible）。\n执行：kvm-setup.sh destroy {} -y",
-                                            vm.name, vm.name
-                                        ),
-                                        yes_label: "确认删除".into(),
-                                        action: crate::app::ConfirmAction::RunStep {
-                                            machine_id: mid.clone(),
-                                            step_id: "kvm-destroy".into(),
-                                        },
-                                    });
-                                }
+                                set_step_param(app, &mid, "kvm-destroy", "snap", "false");
+                                app.confirm = Some(crate::app::ConfirmDialog {
+                                    title: format!("销毁虚拟机 {}", vm.name),
+                                    body: format!(
+                                        "将删除 VM「{}」的定义和磁盘镜像（irreversible）。\n执行：kvm-setup.sh destroy {} -y",
+                                        vm.name, vm.name
+                                    ),
+                                    yes_label: "确认删除".into(),
+                                    action: crate::app::ConfirmAction::RunStep {
+                                        machine_id: mid.clone(),
+                                        step_id: "kvm-destroy".into(),
+                                    },
+                                });
                             }
                         });
                         ui.end_row();
@@ -1445,14 +1479,14 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
                 };
                 if ui
                     .button(auto_label)
-                    .on_hover_text("用该 VM「记录凭据」里存的账号密码，在 login:/Password: 提示符处自动输入")
+                    .on_hover_text("用该 VM 已登记或创建时记录的账号密码，在 login:/Password: 提示符处自动输入")
                     .clicked()
                 {
                     auto_click = true;
                 }
                 if auto_stage != AutoLoginStage::Off {
                     let tip = match auto_stage {
-                        AutoLoginStage::WaitUser => "等待 login: 提示…",
+                        AutoLoginStage::WaitUser => "等待 login: 提示…（开启时已自动发过回车唤醒）",
                         AutoLoginStage::WaitPass => "已输用户名，等待 Password: …",
                         AutoLoginStage::Done => "已自动提交登录凭据",
                         AutoLoginStage::Off => "",
@@ -1482,7 +1516,7 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
     if auto_click {
         match auto_stage {
             AutoLoginStage::Off | AutoLoginStage::Done => {
-                if let Some((u, p)) = find_vm_cred(app, &host_mid, &vm) {
+                if let Some((u, p)) = login_cred_for_vm(&app.state, &app.kvm.inventory, &host_mid, &vm) {
                     // 用尾部文本探测一次：点按钮时 login: 可能已经显示出来了，别错过。
                     let tail: String = app
                         .kvm
@@ -1493,17 +1527,19 @@ pub(crate) fn console_window(app: &mut App, ctx: &egui::Context) {
                         .into_iter()
                         .rev()
                         .collect();
-                    let immediate = app.kvm.console.as_mut().map(|c| {
-                        c.cred_user = u;
-                        c.cred_pass = p;
-                        c.auto_login = AutoLoginStage::WaitUser;
-                        c.login_tail.clear();
-                        c.feed_login_probe(&tail) // 点按钮时 login: 已显示则立即推进
-                    });
-                    if let Some(lines) = immediate {
-                        for line in lines {
-                            let _ = app.jobs.send_stdin(job_id, &line);
-                        }
+                    let (lines, nudge) = app
+                        .kvm
+                        .console
+                        .as_mut()
+                        .map(|c| c.start_auto_login(u, p, &tail))
+                        .unwrap_or_default();
+                    for line in lines {
+                        let _ = app.jobs.send_stdin(job_id, &line);
+                    }
+                    if nudge {
+                        // 串口安静（VM 早已开机，getty 不主动重印提示符）：发个回车
+                        // 把 login: 叫出来，否则自动登录会一直卡在「等待 login: 提示…」
+                        let _ = app.jobs.send_stdin(job_id, "\r");
                     }
                     app.toast("自动登录已开启：检测到 login:/Password: 时自动输入（密码不会显示在终端）");
                 } else {
@@ -2101,6 +2137,93 @@ mod tests {
             cred_pass: "Vm123456".into(),
             login_tail: String::new(),
         }
+    }
+
+    // 控制台远端命令：--force 接管僵尸串口会话 + 退出码 1 时重试（干净退出/被杀不重试）；
+    // 整体 bash -c 提权（不能是 wrap_final 的直跑单命令——循环里有分号）
+    #[test]
+    fn console_remote_cmd_retries_on_busy_serial() {
+        let cmd = console_remote_cmd("r1", true);
+        assert!(cmd.contains("while [ $n -lt 3 ]"), "最多重试 3 次: {cmd}");
+        assert!(cmd.contains("virsh console --force r1"), "强制接管旧会话: {cmd}");
+        assert!(cmd.contains("exit $rc"), "透传真实退出码: {cmd}");
+        assert!(cmd.starts_with("sudo -S -p '' -E bash -c "), "非 root 经 sudo 提权: {cmd}");
+        // 循环体整体在 bash -c 的单引号里，外层拆不开
+        let inner = cmd.strip_prefix("sudo -S -p '' -E ").unwrap();
+        assert!(inner.starts_with("bash -c '"), "必须是整体 bash -c: {cmd}");
+
+        // root 直登：不要 sudo 层
+        let plain = console_remote_cmd("r1", false);
+        assert!(plain.starts_with("bash -c '"), "root 直登无 sudo: {plain}");
+        assert!(!plain.contains("sudo"), "root 直登无 sudo: {plain}");
+
+        // 带空格的 VM 名：内层引号经转义后依然整体包在 bash -c 里
+        let quoted = console_remote_cmd("vm 1", true);
+        assert!(quoted.contains("'vm 1'"), "特殊字符 VM 名要引号包裹: {quoted}");
+    }
+
+    // 点「自动登录」：提示符已在屏幕尾部 → 立即推进、不发唤醒回车；
+    // 串口安静（屏幕上没有 login:）→ 返回需要回车唤醒的标记
+    #[test]
+    fn start_auto_login_nudges_when_no_login_prompt_yet() {
+        let mut s = session_with_stage(AutoLoginStage::Off);
+        let (lines, nudge) = s.start_auto_login("tester".into(), "Vm123456".into(), "kernel boot output\r\n");
+        assert!(lines.is_empty(), "没有 login: 提示就没有可立即发送的行");
+        assert!(nudge, "串口安静时要发回车唤醒 getty");
+        assert_eq!(s.auto_login, AutoLoginStage::WaitUser);
+
+        // login: 已显示 → 立即发用户名、进入等密码阶段，不需要唤醒
+        let mut s2 = session_with_stage(AutoLoginStage::Off);
+        let (lines2, nudge2) = s2.start_auto_login("tester".into(), "Vm123456".into(), "r1 login: ");
+        assert_eq!(lines2, vec!["tester\n"]);
+        assert!(!nudge2);
+        assert_eq!(s2.auto_login, AutoLoginStage::WaitPass);
+    }
+
+    // 自动登录凭据解析：VM 没 IP/没登记时兜底用创建时记录的凭据（kvm-create 自动记录）；
+    // 已登记的装机目标优先（用户可能后来改过密码）
+    #[test]
+    fn login_cred_falls_back_to_created_creds() {
+        use crate::model::{AppState, AuthMethod, Machine, VmCreatedCred};
+        let mut st = AppState::default();
+        let mut host = Machine::new("host", "192.168.40.241");
+        host.id = "h".into();
+        st.machines = vec![host];
+        st.vm_created_creds.push(VmCreatedCred {
+            host_machine_id: "h".into(),
+            vm_name: "r1".into(),
+            username: "ubuntu".into(),
+            password: "Vm123456".into(),
+            password_in_keychain: false,
+        });
+
+        // VM 还没拿到 IP（清单里没有）→ 匹配不到登记机器，兜底到创建凭据
+        let empty_inv: BTreeMap<String, Vec<VmInfo>> = BTreeMap::new();
+        assert_eq!(
+            login_cred_for_vm(&st, &empty_inv, "h", "r1"),
+            Some(("ubuntu".into(), "Vm123456".into()))
+        );
+
+        // 有 IP 且已登记 → 优先用登记机器的当前凭据，不用创建时的旧值
+        let mut inv: BTreeMap<String, Vec<VmInfo>> = BTreeMap::new();
+        inv.insert(
+            "h".into(),
+            vec![VmInfo {
+                name: "r1".into(),
+                state: "running".into(),
+                ip: "192.168.122.50/24".into(),
+                mac: String::new(),
+                disk: String::new(),
+            }],
+        );
+        let mut m = Machine::new("r1", "192.168.122.50");
+        m.username = "dev".into();
+        m.auth = AuthMethod::Password { password: "NewPass".into() };
+        st.machines.push(m);
+        assert_eq!(
+            login_cred_for_vm(&st, &inv, "h", "r1"),
+            Some(("dev".into(), "NewPass".into()))
+        );
     }
 
     #[test]

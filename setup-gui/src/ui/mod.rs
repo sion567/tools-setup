@@ -1149,22 +1149,6 @@ fn run_confirm(app: &mut App, action: ConfirmAction) {
         ConfirmAction::RunStep { machine_id, step_id } => {
             app.launch_step(&machine_id, &step_id);
         }
-        ConfirmAction::SnapshotThenDestroy { machine_id, vm, tag } => {
-            // 快照 →（成功后）销毁；失败即停：快照失败绝不动原 VM
-            if let Some(m) = app.state.machine_mut(&machine_id) {
-                let e = m.params.entry("kvm-snapshot".into()).or_default();
-                e.insert("name".into(), vm.clone());
-                e.insert("tag".into(), tag.clone());
-                let e = m.params.entry("kvm-destroy".into()).or_default();
-                e.insert("name".into(), vm.clone());
-            }
-            app.mark_dirty();
-            let steps = vec!["kvm-snapshot".to_string(), "kvm-destroy".to_string()];
-            app.begin_batch("kvm-destroy");
-            app.start_run_queue_flagged(&machine_id, steps, true);
-            app.end_batch();
-            app.toast(format!("已先打快照 {tag}，成功后自动销毁 {vm}"));
-        }
         ConfirmAction::RunRawCmd { machine_id, title, command, tag } => {
             crate::ui::ops::run_ops_cmd(app, &machine_id, &title, &command, &tag, 300);
         }

@@ -64,7 +64,10 @@ fi
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.18"
+VERSION="1.19"
+# v1.19 destroy 新增 --snapshot：删除前先打内部快照（tag 自动 snap-<时间戳>，随磁盘走），
+#       快照失败直接中止、原 VM 不动；清单行「销毁」按钮始终直接删，快照只在
+#       GUI「永久删除 VM」卡片勾选时走（原 KVM 页全局复选框已移除）
 # v1.18 emit_osids 兼容 virt-install 4.x 的别名格式: --osinfo list 每行是"id, 别名, 别名"
 #       （没有 osinfo-tools 的宿主机就是这种输出），此前只取行首字段导致带别名的 ID
 #       全部拖着尾逗号（如 "ubuntu25.10,"）——GUI 端校验不过，ubuntu 系列整族从候选里消失。

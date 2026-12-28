@@ -20,6 +20,7 @@ const FG_KEYWORD: Color32 = Color32::from_rgb(0xC5, 0x86, 0xC0);
 const FG_COMMAND: Color32 = Color32::from_rgb(0xDC, 0xDC, 0xAA);
 const FG_NUMBER: Color32 = Color32::from_rgb(0xB5, 0xCE, 0xA8);
 const FG_TABLE: Color32 = Color32::from_rgb(0x4E, 0xC9, 0xB0);
+const FG_GUTTER: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x6E);
 
 /// 支持的高亮语法；新增语言只需加一个分支和对应扫描函数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,13 +37,28 @@ pub fn code_preview(ui: &mut egui::Ui, text: &str, width: f32) {
 
 /// 通用代码显示：`syntax` 决定高亮规则，`width` 传 `ui.available_width()` 或固定值。
 pub fn code_view(ui: &mut egui::Ui, text: &str, syntax: Syntax, width: f32) {
+    code_view_inner(ui, text, syntax, width, false);
+}
+
+/// 与 `code_view` 相同，但每行前显示灰色行号（脚本中心用，便于对照日志行号）。
+pub fn code_view_numbered(ui: &mut egui::Ui, text: &str, syntax: Syntax, width: f32) {
+    code_view_inner(ui, text, syntax, width, true);
+}
+
+fn code_view_inner(
+    ui: &mut egui::Ui,
+    text: &str,
+    syntax: Syntax,
+    width: f32,
+    numbered: bool,
+) {
     let font = ui
         .style()
         .text_styles
         .get(&TextStyle::Monospace)
         .cloned()
         .unwrap_or_else(|| FontId::monospace(13.0));
-    let job = layout_job(text, syntax, font, width);
+    let job = layout_job_inner(text, syntax, font, width, numbered);
     Frame::new()
         .fill(BG)
         .inner_margin(Margin::symmetric(6, 4))
@@ -57,21 +73,37 @@ pub fn code_view(ui: &mut egui::Ui, text: &str, syntax: Syntax, width: f32) {
         });
 }
 
-/// 生成高亮后的 LayoutJob；也供测试直接断言分段无损。
-pub(crate) fn layout_job(text: &str, syntax: Syntax, font: FontId, width: f32) -> LayoutJob {
+fn layout_job_inner(
+    text: &str,
+    syntax: Syntax,
+    font: FontId,
+    width: f32,
+    numbered: bool,
+) -> LayoutJob {
     match syntax {
-        Syntax::Bash => highlight_bash(text, font, width),
-        Syntax::Toml => highlight_toml(text, font, width),
+        Syntax::Bash => highlight_bash(text, font, width, numbered),
+        Syntax::Toml => highlight_toml(text, font, width, numbered),
         Syntax::Plain => {
             let mut job = LayoutJob::default();
             job.wrap = TextWrapping::wrap_at_width(width);
-            job.append(text, 0.0, TextFormat::simple(font, FG_DEFAULT));
+            let gutter = TextFormat::simple(font.clone(), FG_GUTTER);
+            let fmt = TextFormat::simple(font, FG_DEFAULT);
+            for (i, line) in text.split_inclusive('\n').enumerate() {
+                if numbered {
+                    append_gutter(&mut job, i + 1, &gutter);
+                }
+                job.append(line, 0.0, fmt.clone());
+            }
             job
         }
     }
 }
 
-fn highlight_bash(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
+fn append_gutter(job: &mut LayoutJob, n: usize, f_gutter: &TextFormat) {
+    job.append(&format!("{:>4} │ ", n), 0.0, f_gutter.clone());
+}
+
+fn highlight_bash(text: &str, font: FontId, wrap_width: f32, numbered: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap = TextWrapping::wrap_at_width(wrap_width);
     let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
@@ -81,11 +113,15 @@ fn highlight_bash(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
     let f_var = fmt(FG_VARIABLE);
     let f_kw = fmt(FG_KEYWORD);
     let f_cmd = fmt(FG_COMMAND);
+    let f_gutter = fmt(FG_GUTTER);
 
     // heredoc：<<WORD 记下终止词，正文按行交给 scan_vars_only，终止行按关键字色
     let mut heredoc_end: Option<String> = None;
     // split_inclusive 保留行尾 \n：换行符随分段进 job，靠 break_on_newline 断行
-    for line in text.split_inclusive('\n') {
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if numbered {
+            append_gutter(&mut job, i + 1, &f_gutter);
+        }
         if let Some(end) = &heredoc_end {
             if line.trim() == end.as_str() {
                 heredoc_end = None;
@@ -101,7 +137,7 @@ fn highlight_bash(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
 }
 
 /// TOML：注释 / 表头 / 键 / 字符串 / 布尔 / 数字分段上色。
-fn highlight_toml(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
+fn highlight_toml(text: &str, font: FontId, wrap_width: f32, numbered: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap = TextWrapping::wrap_at_width(wrap_width);
     let fmt = |c: Color32| TextFormat::simple(font.clone(), c);
@@ -112,8 +148,12 @@ fn highlight_toml(text: &str, font: FontId, wrap_width: f32) -> LayoutJob {
     let f_kw = fmt(FG_KEYWORD);
     let f_num = fmt(FG_NUMBER);
     let f_tbl = fmt(FG_TABLE);
+    let f_gutter = fmt(FG_GUTTER);
 
-    for line in text.split_inclusive('\n') {
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if numbered {
+            append_gutter(&mut job, i + 1, &f_gutter);
+        }
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') {
             job.append(line, 0.0, f_com.clone());
@@ -430,7 +470,7 @@ mod tests {
     fn spans_round_trip() {
         let script = "# ---- U盘段 ----\nIFACE=\"enp2s0\"\nsudo tee /etc/netplan/x.yaml >/dev/null <<EOF\nnetwork:\n  addresses: [$IPADDR]\nEOF\nif command -v netplan >/dev/null 2>&1; then\n    for d in $(echo \"$DNS\" | tr ',' ' '); do\n        echo \"nameserver $d\" | sudo tee -a /etc/resolv.conf >/dev/null\n    done\nfi\nip -4 addr show \"$IFACE\" 2>/dev/null || ip -4 addr show\n";
         let font = FontId::monospace(13.0);
-        let job = highlight_bash(script, font, 720.0);
+        let job = highlight_bash(script, font, 720.0, false);
         assert_eq!(job.text, script);
     }
 
@@ -439,7 +479,7 @@ mod tests {
     fn heredoc_terminates() {
         let script = "cat >/dev/null <<EOF\n$INSIDE\nEOF\necho done\n";
         let font = FontId::monospace(13.0);
-        let job = highlight_bash(script, font, 720.0);
+        let job = highlight_bash(script, font, 720.0, false);
         assert_eq!(job.text, script);
         // "echo done" 行里 echo 应按命令色分段（正文模式只有 $变量 分段）：
         // 找到该行所在 section，验证其颜色是命令色
@@ -456,7 +496,7 @@ mod tests {
     #[test]
     fn toml_spans_round_trip() {
         let text = "# 说明\nid = \"my-step\"\norder = 35\nneeds_root = true\n[[params]]\nkey = \"verbose\"\n";
-        let job = layout_job(text, Syntax::Toml, FontId::monospace(13.0), 720.0);
+        let job = layout_job_inner(text, Syntax::Toml, FontId::monospace(13.0), 720.0, false);
         assert_eq!(job.text, text);
         let color_at = |needle: &str| {
             let off = text.find(needle).unwrap();
@@ -472,5 +512,20 @@ mod tests {
         assert_eq!(color_at("\"my-step\""), FG_STRING);
         assert_eq!(color_at("true"), FG_KEYWORD);
         assert_eq!(color_at("35"), FG_NUMBER);
+    }
+
+    #[test]
+    fn numbered_layout_job_adds_gutter_and_keeps_highlight() {
+        let script = "cat >/dev/null <<EOF\n$INSIDE\nEOF\necho done\n";
+        let job = layout_job_inner(script, Syntax::Bash, FontId::monospace(13.0), 720.0, true);
+        assert!(job.text.starts_with("   1 │ cat >/dev/null <<EOF\n"));
+        assert!(job.text.contains("   4 │ echo done\n"));
+        let off = job.text.find("echo done").unwrap();
+        let sec = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= off && off < s.byte_range.end.0)
+            .unwrap();
+        assert_eq!(sec.format.color, FG_COMMAND);
     }
 }

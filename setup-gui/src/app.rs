@@ -281,8 +281,6 @@ pub(crate) enum ConfirmAction {
     CleanLockOnly(String),
     /// 通用：确认后执行步骤
     RunStep { machine_id: String, step_id: String },
-    /// 删除 VM 前先打快照（快照失败则不动原 VM）
-    SnapshotThenDestroy { machine_id: String, vm: String, tag: String },
     /// 清理指定宿主机上已不存在的 VM 机器登记（早期删除 VM 遗留）
     CleanupStaleVmMachines(String),
 }
@@ -1482,6 +1480,15 @@ impl App {
             if self.kvm.console.as_ref().map(|c| c.job_id) == Some(job_id) {
                 self.kvm.console = None;
             }
+            // 非用户取消的自发退出（远端 virsh 自己挂了）：把报错带出来。窗口已经
+            // 自动关闭，少了这条提示用户只会看到"开了一下自己没了"，不知道为什么
+            // （典型：virsh console 报串口被上一个会话占用——重开竞态，命令侧已带重试）
+            if !canceled {
+                if let Some(reason) = console_error_reason(&out_text) {
+                    self.toast(format!("串行控制台连接失败：{reason}"));
+                    return;
+                }
+            }
             self.toast("串行控制台已断开");
             return;
         }
@@ -2424,6 +2431,24 @@ impl App {
 mod tests {
     use super::*;
 
+    // 控制台自发退出（窗口自动关闭）时的失败原因提取：取最后一条含 error 的行
+    #[test]
+    fn console_error_reason_picks_last_error_line() {
+        let out = "Connected to domain 'r1'\r\n\
+                   Escape character is ^]\r\n\
+                   error: operation failed: Active console session exists for domain r1\r\n";
+        let r = console_error_reason(out).expect("要能取到报错行");
+        assert!(r.contains("Active console session exists"), "取到串口占用报错: {r}");
+
+        // 多条 error 行取最后一条（最接近退出时刻的）
+        let multi = "error: first\nerror: last one\n";
+        assert_eq!(console_error_reason(multi).as_deref(), Some("error: last one"));
+
+        // 正常断开没有 error 行 → None（走「已断开」提示）
+        assert_eq!(console_error_reason("Connected to domain 'r1'\n"), None);
+        assert_eq!(console_error_reason(""), None);
+    }
+
     #[test]
     fn termbuf_crlf_keeps_echoed_line() {
         // 回归：shell 回显 "host" 后跟 \r\n，不能把 host 这行删掉
@@ -2512,6 +2537,17 @@ pub(crate) fn kvm_step_needs_inv_refresh(step_tag: &str) -> bool {
         "kvm-snapshot-list", // 列出快照
     ];
     step_tag.starts_with("kvm-") && !READ_ONLY.contains(&step_tag)
+}
+
+/// 从串行控制台输出里提取最后的报错行（virsh/sudo 的 error 行），没有则 None。
+/// 控制台窗口在作业结束时会自动关闭，这条提示是用户唯一的失败原因来源。
+fn console_error_reason(out_text: &str) -> Option<String> {
+    let line = out_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && l.to_ascii_lowercase().contains("error"))?;
+    Some(line.chars().take(160).collect())
 }
 
 /// 解析备份脚本汇总行里的 "失败: N"（兼容 "失败:12" 与 "失败: 12" 两种排版）

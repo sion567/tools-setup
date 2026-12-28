@@ -89,6 +89,30 @@ pub fn is_kvm_basic_step(id: &str) -> bool {
     KVM_WIZARD_STEPS.contains(&id)
 }
 
+/// 结果徽章只留本会话、不落盘的步骤：针对单台 VM 的生命周期/快照操作与只读查询。
+/// VM 可以随意创建、销毁，宿主机卡片上常驻一枚「成功」徽章只会误导
+/// （销毁的是哪台 VM、它还在不在都不确定）；这些徽章本会话内照常显示（跑完即有反馈），
+/// 重启加载 state.json 时被剔除。宿主机级动作（bridge/natrange/unbridge/uninstall/
+/// 基础四步）的徽章仍持久化——「这台宿主机装过 KVM / 改过桥接」是有意义的事实。
+pub fn is_session_only_step(id: &str) -> bool {
+    matches!(
+        id,
+        "kvm-create"
+            | "kvm-img-url"
+            | "kvm-list"
+            | "kvm-start"
+            | "kvm-reboot"
+            | "kvm-stop"
+            | "kvm-autostart"
+            | "kvm-clone"
+            | "kvm-destroy"
+            | "kvm-snapshot"
+            | "kvm-snapshot-list"
+            | "kvm-snapshot-restore"
+            | "kvm-snapshot-delete"
+    )
+}
+
 /// K8s 集群级步骤：归属「K8s 管理」页（按组=集群编排），装机向导隐藏。
 /// 划界原则 = 作用对象：这些动作作用于集群（init 一次、join 依赖 init、
 /// 升级有官方顺序），不是单机动作；装包/容器运行时留在向导（见 GROUP_K8S）。
@@ -165,16 +189,23 @@ pub const DETECT_CMD: &str = concat!(
 /// 连通性体检：真直连（强制绕过机器自身的代理环境变量）+ 代理 TCP/HTTP + 机器代理配置探测。
 /// 注意 DIRECT 必须带 --noproxy '*'：否则 curl 会继承机器的 http_proxy 环境变量，
 /// "直连测试"变成"经机器自己的代理"，把代理的 CONNECT 应答误判成直连成功。
+/// 三段网络探测是整条命令的大头（机器出不了网时代理/直连各自吃满超时，顺序跑最坏
+/// 8+3+8≈19s，KVM「重测」的慢就慢在这），改为远端后台并发：结果先落 mktemp 临时文件，
+/// wait 后按原顺序 echo 标记+cat——parse_health 顺序解析不受影响，总耗时降到最慢一段
+/// （超时也收紧为 connect 3s / max 6s：health_url 是国内镜像站，3s 建连足够判负）。
 pub fn health_cmd(health_url: &str, proxy: &crate::settings::ProxyConfig) -> String {
     let proxy_url = proxy.http_url();
     format!(
         concat!(
-            "echo ---DIRECT---; ",
-            "curl -sI --noproxy '*' --connect-timeout 5 --max-time 8 '{url}' 2>&1 | head -1; ",
-            "echo ---PROXYTCP---; ",
-            "timeout 3 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null && echo OPEN || echo CLOSED; ",
-            "echo ---PROXY---; ",
-            "curl -sI --connect-timeout 5 --max-time 8 -x '{proxy_url}' '{url}' 2>&1 | head -1; ",
+            "t=$(mktemp -d); ",
+            "{{ curl -sI --noproxy '*' --connect-timeout 3 --max-time 6 '{url}' 2>&1 | head -1; }} > \"$t/d\" & ",
+            "{{ timeout 3 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null && echo OPEN || echo CLOSED; }} > \"$t/p\" & ",
+            "{{ curl -sI --connect-timeout 3 --max-time 6 -x '{proxy_url}' '{url}' 2>&1 | head -1; }} > \"$t/x\" & ",
+            "wait; ",
+            "echo ---DIRECT---; cat \"$t/d\"; ",
+            "echo ---PROXYTCP---; cat \"$t/p\"; ",
+            "echo ---PROXY---; cat \"$t/x\"; ",
+            "rm -rf \"$t\"; ",
             "echo ---PROXYENV---; ",
             "(env 2>/dev/null | grep -iE '^(https?_proxy|all_proxy|no_proxy)='; ",
             "grep -rih 'Proxy' /etc/apt/apt.conf.d/ 2>/dev/null | head -2; ",
@@ -1836,10 +1867,17 @@ netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 
     ];
 
     let mut destroy = kvm_base("kvm-destroy", "永久删除 VM", 64);
-    destroy.template = "bash {script} destroy {name} -y".into();
-    destroy.params = vec![ParamDef::text("name", "VM 名称", "", None, true)];
+    destroy.template = "bash {script} destroy {name} -y {snap}".into();
+    destroy.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::checkbox("snap", "删除前先打快照", false, "--snapshot")
+            .with_help("先打内部快照（tag 自动 snap-<时间戳>，存在 qcow2 磁盘内），\
+                快照失败则中止删除、原 VM 不动；恢复用「快照管理 → 恢复 VM 快照」。\
+                注意删除成功后磁盘连同快照一起消失"),
+    ];
     destroy.danger = Danger::Destructive;
-    destroy.description = "删除 VM 定义 + 磁盘，不可恢复（名字必须在前，-y 在后）".into();
+    destroy.description = "删除 VM 定义 + 磁盘，不可恢复；勾选快照则删除前先打内部快照\
+        （虚拟机清单行的「销毁」始终直接删，不走快照）".into();
 
     let mut autostart = kvm_base("kvm-autostart", "开机自启开关", 66);
     autostart.template = "bash {script} autostart {name} {state}".into();
@@ -2623,6 +2661,31 @@ mod tests {
         );
         assert!(hnodrop.has_proxy_env);
         assert!(!hnodrop.docker_proxy_dropin && !hnodrop.containerd_proxy_dropin);
+    }
+
+    // 三段网络探测后台并发（顺序跑最坏 8+3+8≈19s，并发后总耗时=最慢一段），
+    // 但输出标记仍按 parse_health 的消费顺序打印
+    #[test]
+    fn health_cmd_runs_network_probes_in_parallel_with_ordered_markers() {
+        let cmd = health_cmd("https://mirrors.aliyun.com", &crate::settings::ProxyConfig::default());
+        // 并发结构：三个后台作业 + wait + 临时文件清理
+        assert_eq!(cmd.matches(" & ").count(), 3, "三段探测都要后台化: {cmd}");
+        assert!(cmd.contains("mktemp -d"), "并发结果先落临时文件: {cmd}");
+        assert!(cmd.contains("wait; "), "等全部后台作业: {cmd}");
+        assert!(cmd.contains("rm -rf \"$t\""), "临时目录要清理: {cmd}");
+        // 超时收紧：connect 3s / max 6s（原 5s/8s）
+        assert_eq!(cmd.matches("--connect-timeout 3 --max-time 6").count(), 2);
+        // 直连仍强制绕过机器自身代理环境变量（--noproxy '*'）
+        assert!(cmd.contains("--noproxy '*'"));
+        // 标记顺序不变（parse_health 顺序解析）
+        let mut last = 0;
+        for m in
+            ["---DIRECT---", "---PROXYTCP---", "---PROXY---", "---PROXYENV---", "---PROXYDROP---", "---END---"]
+        {
+            let p = cmd.find(m).unwrap_or_else(|| panic!("missing marker {m}"));
+            assert!(p > last, "marker {m} 出现顺序错乱");
+            last = p;
+        }
     }
 
     #[test]

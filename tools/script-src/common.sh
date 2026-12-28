@@ -322,6 +322,30 @@ verify_containerd_cri() {
     return 1
 }
 
+# ctr 2.x 拉镜像时带 --hosts-dir 读 containerd 的 hosts.toml（私服/加速器）；
+# 老版本 ctr 不认该旗标时退回直连原仓库。成功时静默，失败时把真实报错透传到 stderr。
+ctr_pull_with_hosts() { # $1=镜像引用 $2=http(s)_proxy $3=no_proxy
+    local ref=$1 sp=$2 np=$3 certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
+    local out="" rc=0 choice
+    local -a pull_opts=() env_args=(no_proxy="$np" NO_PROXY="$np")
+    [ -n "$sp" ] && env_args=(http_proxy="$sp" https_proxy="$sp" "${env_args[@]}")
+    for choice in "--hosts-dir $certs_dir" ""; do
+        pull_opts=()
+        if [ -n "$choice" ]; then
+            read -r -a pull_opts <<< "$choice"
+        fi
+        rc=0
+        out=$(env "${env_args[@]}" ctr -n k8s.io images pull "${pull_opts[@]}" "$ref" 2>&1) || rc=$?
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -qE 'unknown flag|flag provided but not defined'; then
+            break
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\n' "$out" >&2
+    fi
+    return "$rc"
+}
+
 # 预拉 pause 并打上配置/kubeadm 会用到的名字（do_containerd_config 调用）。
 # $1=pause_ref（config.toml/kubeadm 侧的完整引用）$2=pause_src（实际拉取的上游引用）
 # 拉取由 ctr **客户端**出网（不吃 daemon 的 drop-in）——所以这里从 /etc/environment
@@ -356,11 +380,10 @@ prepull_pause_image() {
         if [ -n "$sys_proxy" ]; then
             echo "[info] pause pull via proxy from $ENV_PROXY_FILE (ctr does not use the daemon's drop-in)"
             log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
-                env http_proxy="$sys_proxy" https_proxy="$sys_proxy" no_proxy="$np" NO_PROXY="$np" \
-                ctr -n k8s.io images pull "$pause_src" || true
+                ctr_pull_with_hosts "$pause_src" "$sys_proxy" "$np" || true
         else
             log_net "pause image pull" retry_run_to "$pull_log" "pause image pull" \
-                env no_proxy="$np" NO_PROXY="$np" ctr -n k8s.io images pull "$pause_src" || true
+                ctr_pull_with_hosts "$pause_src" "" "$np" || true
         fi
         pull_err=$(cat "$pull_log" 2>/dev/null || true)
         rm -f "$pull_log"

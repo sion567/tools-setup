@@ -119,7 +119,9 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   reboot <name>        ACPI reboot a running VM (via libvirt, no guest SSH needed)
   stop <name> [-f]     graceful shutdown (-f = force power off)
   console <name>       attach serial console (exit with Ctrl+])
-  destroy <name> [-y]  PERMANENTLY delete VM + disk (not a stop!)
+  destroy <name> [-y] [--snapshot]
+                       PERMANENTLY delete VM + disk (not a stop!); --snapshot
+                       takes an internal snapshot first, failure aborts the delete
   snapshot <name> [tag]        create a snapshot (default tag: snap-<timestamp>)
   snapshot-list <name>         list snapshots of a VM
   snapshot-restore <name> <tag> [-y]   revert VM to a snapshot (changes since are LOST)

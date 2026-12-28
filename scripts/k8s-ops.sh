@@ -972,9 +972,11 @@ smoke_dns_check() {
     return 1
 }
 
-# 静默预拉镜像到 k8s.io 命名空间（代理从 /etc/environment 现读，避免冷拉取拖慢冒烟）
+# 静默预拉镜像到 k8s.io 命名空间（代理从 /etc/environment 现读，避免冷拉取拖慢冒烟；
+# ctr 是客户端出网，默认不读 containerd 的 hosts.toml，需显式 --hosts-dir 才走私服/加速器）
 smoke_prepull() {
     local ref="$1" env_file="${ENV_PROXY_FILE:-/etc/environment}" sp="" sn=""
+    local certs_dir="${CONTAINERD_CERTS_DIR:-/etc/containerd/certs.d}"
     command -v ctr >/dev/null 2>&1 || return 0
     if [ -r "$env_file" ]; then
         sp=$(grep -m1 -E '^https_proxy=' "$env_file" || true)
@@ -986,10 +988,24 @@ smoke_prepull() {
     local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
     [ -n "$sn" ] && np="$np,$sn"
     # 失败不能吞：冒烟「拉镜像慢」慢在哪一步，要能从终端和日志里看出来
-    local out=""
-    out=$(env http_proxy="$sp" https_proxy="$sp" no_proxy="$np" NO_PROXY="$np" \
-        ctr -n k8s.io images pull "$ref" 2>&1) || \
+    local out="" rc=0 choice
+    local -a pull_opts=()
+    # ctr 2.x 才有 --hosts-dir；老版本退回直连原仓库，与 smoke_image_source 同口径
+    for choice in "--hosts-dir $certs_dir" ""; do
+        pull_opts=()
+        if [ -n "$choice" ]; then
+            read -r -a pull_opts <<< "$choice"
+        fi
+        rc=0
+        out=$(env http_proxy="$sp" https_proxy="$sp" no_proxy="$np" NO_PROXY="$np" \
+            ctr -n k8s.io images pull "${pull_opts[@]}" "$ref" 2>&1) || rc=$?
+        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -qE 'unknown flag|flag provided but not defined'; then
+            break
+        fi
+    done
+    if [ "$rc" -ne 0 ]; then
         echo "[warn] prepull $ref failed; smoke-test will pull it the slow way: $(printf '%s\n' "$out" | tail -n 2 | tr '\n' ' ')"
+    fi
 }
 
 # 等待期间不会自愈的 Pod / 调度状态：命中即早退，避免空耗到 SMOKE_WAIT_SECS。

@@ -186,7 +186,20 @@ EOF
     assert_eq 0 "$RC" "rc"
     assert_contains "http_proxy=http://192.168.40.198:8888" "$(cat "$TMP_DIR/ctr.env")" "ctr gets the proxy from the env file"
     assert_contains "no_proxy=$NP_BASE,localhost,10.0.0.0/8" "$(cat "$TMP_DIR/ctr.env")" "no_proxy = baseline + env file"
+    assert_contains "--hosts-dir /etc/containerd/certs.d" "$(cat "$TMP_DIR/ctr.log")" "prepull honors containerd hosts.toml"
     assert_eq "" "$OUT" "successful prepull is silent on the terminal"
+}
+
+@test "t_net_smoke_prepull_falls_back_when_ctr_lacks_hosts_dir" {
+    export ENV_PROXY_FILE="$TMP_DIR/env" FAKE_CTR_NO_HOSTS_DIR=1
+    printf '%s\n' 'http_proxy="http://192.168.40.198:8888"' > "$ENV_PROXY_FILE"
+    _stub_ctr_env
+    run_fn smoke_prepull docker.io/library/busybox:1.36
+    assert_eq 0 "$RC" "rc"
+    assert_eq 2 "$(wc -l < "$TMP_DIR/ctr.log")" "ctr called twice"
+    assert_contains -- "--hosts-dir" "$(sed -n '1p' "$TMP_DIR/ctr.log")" "first try carries --hosts-dir (ctr 2.x)"
+    assert_eq "" "$(sed -n '2p' "$TMP_DIR/ctr.log" | grep -- '--hosts-dir')" "fallback drops --hosts-dir (ctr 1.x)"
+    assert_eq "" "$OUT" "fallback success is silent"
 }
 
 @test "t_net_smoke_prepull_failure_is_logged" {
@@ -200,6 +213,24 @@ EOF
 }
 
 # ---------------------------------------------------------------- pause 预拉（两家族共用的 common 片段）
+# ---------------------------------------------------------------- pause 预拉（两家族共用的 common 片段）
+@test "t_net_ctr_pull_with_hosts_honors_hosts_toml_and_falls_back" {
+    bats_load_script setup-deb.sh
+    _stub_ctr_env
+    run_fn ctr_pull_with_hosts "registry.aliyuncs.com/google_containers/pause:3.10.2" "" "$NP_BASE"
+    assert_eq 0 "$RC" "rc"
+    assert_contains "--hosts-dir /etc/containerd/certs.d" "$(cat "$TMP_DIR/ctr.log")" "pause pull passes hosts-dir to ctr"
+
+    : > "$TMP_DIR/ctr.log"
+    export FAKE_CTR_NO_HOSTS_DIR=1
+    run_fn ctr_pull_with_hosts "registry.aliyuncs.com/google_containers/pause:3.10.2" "" "$NP_BASE"
+    assert_eq 0 "$RC" "old ctr fallback rc 0"
+    assert_eq 2 "$(wc -l < "$TMP_DIR/ctr.log")" "ctr called twice"
+    assert_contains -- "--hosts-dir" "$(sed -n '1p' "$TMP_DIR/ctr.log")" "first try carries --hosts-dir"
+    assert_eq "" "$(sed -n '2p' "$TMP_DIR/ctr.log" | grep -- '--hosts-dir')" "fallback drops --hosts-dir"
+    unset FAKE_CTR_NO_HOSTS_DIR
+}
+
 @test "t_net_prepull_pause_image_gets_noproxy" {
     # 回归：只注入了代理、没注入 no_proxy，pause 指向内网私服时会被送进代理（§6-2）
     export ENV_PROXY_FILE="$TMP_DIR/env"

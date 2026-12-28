@@ -1097,6 +1097,72 @@ EOF
     assert_contains "[ok] reboot requested for vm1" "$OUT" "输出成功提示"
 }
 
+# ---------- destroy：永久删除（--snapshot 删除前先打内部快照） ----------
+
+@test "t_destroy_usage_and_plain_delete_skips_snapshot" {
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1" in
+  dominfo|destroy|undefine) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+    run_fn do_destroy
+    assert_eq 1 "$RC" "缺 VM 名报错"
+    assert_contains "usage: destroy <name> [-y] [--snapshot]" "$ERR" "给出用法"
+
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_destroy vm1 --bogus
+    assert_eq 1 "$RC" "未知选项报错"
+    assert_contains "usage: destroy <name> [-y] [--snapshot]" "$ERR" "未知选项给出用法"
+
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_destroy vm1 -y
+    assert_eq 0 "$RC" "rc 0"
+    assert_grep_count "^destroy vm1$" "$TMP_DIR/virsh.log" 1 "先 virsh destroy 断电"
+    assert_grep_count "^undefine vm1 --remove-all-storage$" "$TMP_DIR/virsh.log" 1 "undefine 连磁盘删除"
+    assert_grep_count "^snapshot-create-as" "$TMP_DIR/virsh.log" 0 "默认不打快照"
+    assert_contains "[ok] vm1 destroyed, disk removed" "$OUT" "输出成功提示"
+}
+
+@test "t_destroy_snapshot_takes_snapshot_before_undefine" {
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1" in
+  dominfo|destroy|undefine|snapshot-create-as) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+    run_fn do_destroy vm1 -y --snapshot
+    assert_eq 0 "$RC" "rc 0"
+    assert_contains "[ok] pre-destroy snapshot 'snap-" "$OUT" "输出快照 tag 提示"
+    # 顺序：快照在断电/删除之前（快照失败绝不动原 VM）
+    assert_eq "dominfo snapshot-create-as destroy undefine" \
+        "$(awk '{print $1}' "$TMP_DIR/virsh.log" | paste -sd' ')" "调用顺序：快照先于 destroy/undefine"
+    assert_grep_count "^snapshot-create-as vm1 snap-[0-9]{8}-[0-9]{6} " "$TMP_DIR/virsh.log" 1 "tag 自动按时间生成"
+    assert_grep_count "^undefine vm1 --remove-all-storage$" "$TMP_DIR/virsh.log" 1 "快照后仍连磁盘删除"
+}
+
+@test "t_destroy_snapshot_failure_aborts_delete" {
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1" in
+  dominfo) exit 0 ;;
+  snapshot-create-as) echo "internal snapshot error" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+    run_fn do_destroy vm1 -y --snapshot
+    assert_eq 1 "$RC" "快照失败 die 即中止"
+    assert_contains "pre-destroy snapshot failed for vm1" "$ERR" "报错说明 VM 未动"
+    assert_grep_count "^destroy " "$TMP_DIR/virsh.log" 0 "未断电"
+    assert_grep_count "^undefine" "$TMP_DIR/virsh.log" 0 "原 VM 不动"
+    assert_not_contains "destroyed" "$OUT" "不输出删除成功"
+}
+
 # ---------- 云镜像缓存维护：cache-list / cache-delete ----------
 
 @test "t_vm_cache_os_info_recognizes_common_images" {

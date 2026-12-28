@@ -652,13 +652,26 @@ pub fn load_state(path: &Path) -> AppState {
     };
     // 旧版的明文 state.json 在这里就能用；密码会在下次保存时迁入钥匙串
     sync_keychain(&mut state, crate::secrets::store());
+    // 旧 state.json 里可能还留着单台 VM 步骤的徽章，加载时一并清掉（重启即净）
+    strip_session_only_step_states(&mut state);
     state
 }
 
+/// 剔除单台 VM 步骤（创建/生命周期/快照/只读查询）的结果徽章：VM 可随意创建销毁，
+/// 常驻「成功」徽章只会误导——这些徽章只活在本次会话，重启即清（见
+/// builtin::is_session_only_step 的划界说明）。宿主机级步骤的徽章不受影响。
+fn strip_session_only_step_states(state: &mut AppState) {
+    for m in &mut state.machines {
+        m.step_states
+            .retain(|step_id, _| !crate::steps::builtin::is_session_only_step(step_id));
+    }
+}
+
 /// 落盘。调用方先用 sync_keychain 把内存里的 state 与钥匙串对齐，再把自己的副本交进来；
-/// 这里只负责把不该落盘的密码从副本上抹掉。
+/// 这里只负责把不该落盘的密码与瞬态徽章从副本上抹掉。
 pub fn save_state(path: &Path, mut state: AppState) -> std::io::Result<()> {
     strip_secrets(&mut state, crate::secrets::store());
+    strip_session_only_step_states(&mut state);
     let tmp = path.with_extension("json.tmp");
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     std::fs::write(&tmp, serde_json::to_string_pretty(&state).unwrap_or_default())?;
@@ -696,6 +709,7 @@ mod tests {
         sync_keychain(st, store);
         let mut copy = st.clone();
         strip_secrets(&mut copy, store);
+        strip_session_only_step_states(&mut copy);
         serde_json::to_string(&copy).unwrap()
     }
 
@@ -703,7 +717,53 @@ mod tests {
     fn load_json(json: &str, store: &crate::secrets::Store) -> AppState {
         let mut st: AppState = serde_json::from_str(json).unwrap();
         sync_keychain(&mut st, store);
+        strip_session_only_step_states(&mut st);
         st
+    }
+
+    // 单台 VM 步骤的徽章只留本会话：不落盘（重启即清），内存里本次会话照常可见；
+    // 宿主机级步骤（如 install）的徽章仍持久化
+    #[test]
+    fn session_only_step_states_do_not_persist() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        {
+            let m = &mut st.machines[0];
+            for id in ["kvm-destroy", "kvm-snapshot", "kvm-list"] {
+                m.step_states
+                    .insert(id.into(), StepState { status: StepStatus::Ok, ..Default::default() });
+            }
+            m.step_states
+                .insert("install".into(), StepState { status: StepStatus::Ok, ..Default::default() });
+        }
+
+        // 落盘副本里没有 VM 步骤徽章；内存里本次会话仍看得到（跑完即有反馈）
+        let json = save_json(&mut st, &store);
+        assert!(
+            !json.contains("\"kvm-destroy\""),
+            "session-only badge must not be in state.json: {json}"
+        );
+        assert_eq!(
+            st.machines[0].step_states.get("kvm-destroy").map(|s| s.status),
+            Some(StepStatus::Ok),
+            "in-session badge stays in memory"
+        );
+
+        // 重新加载（≈重启）：VM 步骤徽章消失，宿主机级徽章保留
+        let reloaded = load_json(&json, &store);
+        assert!(
+            !reloaded.machines[0].step_states.contains_key("kvm-destroy"),
+            "restart clears the volatile badge"
+        );
+        assert!(
+            !reloaded.machines[0].step_states.contains_key("kvm-snapshot")
+                && !reloaded.machines[0].step_states.contains_key("kvm-list")
+        );
+        assert_eq!(
+            reloaded.machines[0].step_states.get("install").map(|s| s.status),
+            Some(StepStatus::Ok),
+            "host-level badge still persists"
+        );
     }
 
     // 三类密钥（机器密码 / VM 凭据 / 代理密码）落盘后都不以明文出现，重新加载后回到内存

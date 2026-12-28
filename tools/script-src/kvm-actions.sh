@@ -1030,16 +1030,17 @@ do_autostart() {
 # destroy：永久删除 VM 定义 + 磁盘镜像（不可恢复，需手敲 VM 名确认）
 do_destroy() {
     need_root "$@"
-    local name="${1:-}" force=0
+    local name="${1:-}" force=0 snap=0
     shift || true
     while [ $# -gt 0 ]; do
         case $1 in
             -y) force=1 ;;
-            *) die "usage: destroy <name> [-y]" ;;
+            --snapshot) snap=1 ;;
+            *) die "usage: destroy <name> [-y] [--snapshot]" ;;
         esac
         shift
     done
-    [ -n "$name" ] || die "usage: destroy <name> [-y]"
+    [ -n "$name" ] || die "usage: destroy <name> [-y] [--snapshot]"
     virsh dominfo "$name" >/dev/null 2>&1 || die "VM not found: $name"
 
     if [ "$force" -ne 1 ]; then
@@ -1051,6 +1052,15 @@ do_destroy() {
         else
             die "Refusing to destroy in non-interactive mode without -y"
         fi
+    fi
+    if [ "$snap" -eq 1 ]; then
+        # 删除前先打内部快照（存于 qcow2 磁盘内）；快照失败显式 die，绝不动原 VM。
+        # 快照随磁盘走：删除成功后不可再恢复，只在后续删除步骤失败时留作检查点
+        local tag
+        tag="snap-$(date +%Y%m%d-%H%M%S)"
+        virsh snapshot-create-as "$name" "$tag" "pre-destroy snapshot (kvm-setup.sh v$VERSION)" \
+            || die "pre-destroy snapshot failed for $name, VM left untouched"
+        echo "[ok] pre-destroy snapshot '$tag' created for $name"
     fi
     virsh destroy "$name" 2>/dev/null || true
     virsh undefine "$name" --remove-all-storage
