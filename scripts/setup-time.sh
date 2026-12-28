@@ -19,6 +19,8 @@ fi
 #
 # 注意:
 #   * 装包需要出网（走机器已有的源与代理环境）；纯离线机器请手工装 chrony 后再跑
+#   * deb 家族: apt 索引为空/过期导致 "no installation candidate" 时，
+#     自动 apt-get update 后重试一次；源里确实没有 chrony 才报错
 #   * 服务器列表为空时用默认值（ntp.aliyun.com + ntp.tencent.com）
 #   * 时间跳变对 etcd/数据库是大事: chrony 平滑追时（默认 1 秒内偏差才步进），
 #     偏差巨大（小时级）的机器首次同步需要几分钟，属正常
@@ -514,6 +516,30 @@ chrony_installed() {
     command -v chronyc >/dev/null 2>&1
 }
 
+# apt 非交互安装（参数与 setup-deb 家族的 apt_install 同口径）：
+# 等 dpkg 锁（可能另一个 apt 进程在跑）、失败重试、网络超时，
+# 防 needrestart/debconf 弹窗卡住
+apt_install() {
+    env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=120 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+        install -y "$@"
+}
+
+# apt 刷新索引：新装机/清过 /var/lib/apt/lists 的机器上不 update 直接 install，
+# 会报 "no installation candidate"（exit 100）。参数与 setup-deb 的 apt_update 同口径
+apt_update() {
+    apt-get -o DPkg::Lock::Timeout=120 \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=60 \
+            -o Acquire::https::Timeout=60 \
+            update
+}
+
 install_chrony() {
     local family pm pkgs
     family=$(detect_family) || die "cannot tell the package family of this host (no apt-get/dnf/yum in PATH) - install chrony manually, then re-run"
@@ -522,7 +548,21 @@ install_chrony() {
         rhel) if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; pkgs=chrony ;;
     esac
     echo "Installing chrony via $pm ..."
-    DEBIAN_FRONTEND=noninteractive $pm install -y $pkgs
+    # deb 家族: 先直装（索引新鲜的机器一步到位，不白跑 update）；失败多半是索引为空/过期，
+    # 刷新后重试一次，仍失败说明源里确实没有 chrony，给手工指引。
+    # apt/dnf 走各自的代理配置（apt 用 apt-config 的 95proxy，dnf 用 dnf.conf），不依赖会话变量
+    if [ "$pm" = apt-get ]; then
+        if log_cmd "apt-get install chrony" apt_install "$pkgs"; then
+            return 0
+        fi
+        # 注意: log_cmd … || die 保持在同一物理行——出网统计按行匹配，拆行会把 die 文案里的
+        # "apt-get update" 当成未包装的出网命令（log-gaps 棘轮会红）
+        log_cmd "apt-get update" apt_update || die "apt-get update failed (another apt process may hold the lock; retry after it finishes or check 'ps aux | grep apt')"
+        echo "Retrying chrony install after apt-get update ..."
+        log_cmd "apt-get install chrony (retry)" apt_install "$pkgs" || die "chrony still not installable after 'apt-get update' - check apt sources (/etc/apt/sources.list*) or install chrony manually, then re-run"
+    else
+        log_cmd "chrony install ($pm)" env DEBIAN_FRONTEND=noninteractive "$pm" install -y "$pkgs"
+    fi
 }
 
 # ---------- apply ----------

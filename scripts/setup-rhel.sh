@@ -1391,6 +1391,21 @@ PKG() {
     if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi
 }
 
+# 元数据新鲜度（单次脚本运行内）：pkg_refresh 成功后置 1；pkg_install 前没刷过就自动补刷。
+# dnf/yum 有懒刷新（元数据缺失/过期时事务前自动拉取），固定补刷覆盖「mirror 刚换/仓库刚加
+# 而未过期」的窗口，并与 deb 家族 apt_install 的装包自带刷新同一套心智模型。
+# 刷新失败不阻断安装（靠已有元数据装包），标记不置位、下一条 pkg_install 重试。
+DNF_META_FRESH=0
+pkg_refresh() {
+    pkg_refresh && DNF_META_FRESH=1
+}
+pkg_install() {
+    if [ "$DNF_META_FRESH" != 1 ]; then
+        pkg_refresh || log_warn "package metadata refresh failed - continuing with existing metadata"
+    fi
+    "$(PKG)" install -y "$@"
+}
+
 # dnf 代际（4=dnf4，5+=dnf5）：Fedora 41+/RHEL 10 是 dnf5，Rocky/Alma 8/9 是 dnf4
 # dnf4 首行是裸版本号（4.20.0）；dnf5 首行是 "dnf5 version 5.4.3.0"。
 # 不能只认行首数字——dnf5 首行以工具名开头，旧写法 grep '^[0-9]+' 会误判成 dnf4。
@@ -1580,7 +1595,7 @@ do_mirror() {
     echo "Switched base repos to https://${MIRROR}/${url_path}"
     "$(PKG)" clean all
     echo "Building cache ..."
-    "$(PKG)" makecache
+    pkg_refresh
     echo "[ok] mirror applied. Test with: $(PKG) repolist"
 }
 
@@ -1623,8 +1638,8 @@ do_docker() {
         || die "download failed (proxy needed? check /etc/environment)"
     # 镜像站的 repo 文件已自带指向镜像站的 baseurl，官方文件本来就指官方——无需改写
 
-    "$(PKG)" makecache
-    log_net "dnf install docker-ce" "$(PKG)" install -y docker-ce docker-ce-cli containerd.io \
+    pkg_refresh
+    log_net "dnf install docker-ce" pkg_install docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
@@ -1702,11 +1717,11 @@ do_k8s() {
 
     k8s_repo "$series"
 
-    "$(PKG)" makecache
+    pkg_refresh
     # exclude 已写在 repo 文件里，装卸都必须显式绕过（dnf5 走 setopt 等价配置）
-    log_net "dnf install k8s packages" "$(PKG)" install -y kubelet kubeadm kubectl "$(excl_flags)"
+    log_net "dnf install k8s packages" pkg_install kubelet kubeadm kubectl "$(excl_flags)"
     # cri-tools（crictl）：节点上排障第一工具（看 kubelet 管理的容器/静态 Pod）
-    log_net "dnf install cri-tools" "$(PKG)" install -y cri-tools
+    log_net "dnf install cri-tools" pkg_install cri-tools
     systemctl enable kubelet
 
     echo ""
@@ -1719,7 +1734,7 @@ do_index_update() {
     need_root
     detect_distro
     echo "Refreshing package index (dnf makecache) ..."
-    "$(PKG)" makecache
+    pkg_refresh
 
     echo ""
     echo "[ok] package index refreshed (no packages upgraded)"
@@ -1790,7 +1805,7 @@ k8s-update only installs patch updates within the installed series"
 
     k8s_repo "$series"
 
-    "$(PKG)" makecache
+    pkg_refresh
     # exclude 同安装：升级必须显式绕过（dnf5 走 setopt + upgrade 子命令）
     pkg_upgrade -y kubelet kubeadm kubectl "$(excl_flags)"
     systemctl enable kubelet
@@ -1818,7 +1833,7 @@ do_repo_switch() {
     done
 
     k8s_repo "$series"
-    "$(PKG)" makecache
+    pkg_refresh
 
     # 提示源与已装二进制的偏差（跨 minor 升级中间态属于预期，不算失败）
     if command -v kubeadm >/dev/null 2>&1; then
@@ -1844,7 +1859,7 @@ ensure_containerd() {
         echo "containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     else
         echo "containerd not found; installing it ..."
-        if log_net "dnf install containerd" "$(PKG)" install -y containerd \
+        if log_net "dnf install containerd" pkg_install containerd \
             && command -v containerd >/dev/null 2>&1 \
             && containerd_version_ok; then
             echo "[ok] installed containerd from distro repo ($(containerd_version))"
@@ -1863,12 +1878,12 @@ ensure_containerd() {
     log_net "download docker-ce repo file" curl --connect-timeout 5 --max-time 60 -fsSL "$repo_url" \
         -o /etc/yum.repos.d/docker-ce.repo \
         || die "download failed (proxy needed? check /etc/environment)"
-    "$(PKG)" makecache
+    pkg_refresh
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "Removing old distro containerd before installing containerd.io ..."
         log_try "dnf remove containerd" "$(PKG)" remove -y containerd
     fi
-    log_net "dnf install containerd.io" "$(PKG)" install -y containerd.io
+    log_net "dnf install containerd.io" pkg_install containerd.io
     command -v containerd >/dev/null 2>&1 \
         || die "containerd still not found after installing containerd.io"
     containerd_version_ok \
@@ -2074,7 +2089,7 @@ cni_binaries() {
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries already in $dir"
     else
-        log_net "dnf install containernetworking-plugins" "$(PKG)" install -y containernetworking-plugins
+        log_net "dnf install containernetworking-plugins" pkg_install containernetworking-plugins
         # Fedora 的包把插件放在 /usr/libexec/cni，kubelet 默认目录是 /opt/cni/bin
         local src="${CNI_SRC_DIR:-/usr/libexec/cni}"
         if [ -d "$src" ]; then

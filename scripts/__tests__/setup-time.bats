@@ -190,6 +190,66 @@ EOF
     assert_contains "install -y chrony" "$(cat "$TMP_DIR/dnf.log")" "dnf install chrony"
 }
 
+# deb 索引为空/过期（新装机常态）: install 先失败（no installation candidate, exit 100），
+# 必须 apt-get update 后重试一次，而不是把 100 直接抛给用户
+@test "t_install_chrony_deb_updates_index_and_retries" {
+    setup_fake_env
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  echo update >> "$TMP_DIR/apt.log"; touch "$TMP_DIR/updated"; exit 0 ;;
+  *" install "*) echo install >> "$TMP_DIR/apt.log"
+                 [ -f "$TMP_DIR/updated" ] || { echo "E: Package 'chrony' has no installation candidate" >&2; exit 100; } ;;
+  *) echo "unexpected: $*" >&2; exit 99 ;;
+esac
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get systemctl timedatectl chronyc"
+    run_fn install_chrony
+    assert_eq 0 "$RC" "exit code after refresh+retry"
+    assert_eq "install update install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" "install, then apt-get update, then retry"
+}
+
+# update 之后仍装不上（源里确实没有 chrony）: 报错并给手工指引，不能静默
+@test "t_install_chrony_deb_reports_when_even_update_does_not_help" {
+    setup_fake_env
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  exit 0 ;;
+  *" install "*) echo "E: Package 'chrony' has no installation candidate" >&2; exit 100 ;;
+esac
+exit 99
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get systemctl timedatectl chronyc"
+    run_fn install_chrony
+    assert_eq 1 "$RC" "dies when install fails even after update"
+    assert_contains "install chrony manually" "$ERR" "tells the operator how to get unstuck"
+    assert_contains "apt-get update" "$ERR" "mentions the refresh attempt"
+}
+
+# apt-get update 本身失败（锁被占/网络不通）: 带上原因报错，不去重试注定失败的 install
+@test "t_install_chrony_deb_dies_when_update_fails" {
+    setup_fake_env
+    stub apt-get <<'EOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" install "*) echo "E: Package 'chrony' has no installation candidate" >&2; exit 100 ;;
+  *" update "*)  echo "E: Could not get lock /var/lib/dpkg/lock-frontend" >&2; exit 100 ;;
+esac
+exit 99
+EOF
+# 限制 command -v 只看 FAKE_CMDS，供被测脚本读取
+# shellcheck disable=SC2034
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get systemctl timedatectl chronyc"
+    run_fn install_chrony
+    assert_eq 1 "$RC" "dies when apt-get update fails"
+    assert_contains "apt-get update failed" "$ERR" "says the refresh itself failed"
+    assert_contains "lock" "$ERR" "hints at the usual cause"
+}
+
 # ---------- status（只读） ----------
 
 @test "t_status_is_readable_and_quiet" {

@@ -853,6 +853,16 @@ impl App {
         if let Some(mm) = self.state.machine_mut(machine_id) {
             crate::steps::ensure_params(mm, step_id, &self.registry, &settings);
         }
+        // k8s-hosts：entries 留空时按集群成员推导（与卡片预填同一逻辑）；推导不出
+        // 就别发必死的空参命令（hosts-add 会 "no entries given" exit 1），直接提示前置条件
+        if step.id == "k8s-hosts" {
+            if let Err(e) =
+                crate::ui::k8s_mgmt::fill_cluster_hosts_entries(&mut self.state, machine_id)
+            {
+                self.toast(e);
+                return;
+            }
+        }
         let mut params = self
             .state
             .machine(machine_id)
@@ -1038,6 +1048,35 @@ impl App {
                 }
                 let mut probe = m.clone();
                 crate::steps::ensure_params(&mut probe, &step.id, &self.registry, &settings);
+                // k8s-hosts 的 entries 留空时按集群成员推导；推导不出与 command_for
+                // 参数不完整同语义，在入队前拦下（不等队列轮到它才在远端 exit 1）
+                if step.id == "k8s-hosts" {
+                    let entries_empty = probe
+                        .params
+                        .get("k8s-hosts")
+                        .and_then(|p| p.get("entries"))
+                        .map(|v| v.trim().is_empty())
+                        .unwrap_or(true);
+                    if entries_empty {
+                        match crate::ui::k8s_mgmt::derive_cluster_hosts_entries(&self.state, &m) {
+                            Ok(entries) => {
+                                probe.params
+                                    .entry("k8s-hosts".to_string())
+                                    .or_default()
+                                    .insert("entries".to_string(), entries);
+                            }
+                            Err(e) => {
+                                let msg = format!(
+                                    "连跑未开始：步骤「{}」{}；请补全参数或取消勾选后再试",
+                                    step.title, e
+                                );
+                                self.toast(msg.clone());
+                                self.push_log(machine_id, &format!("[ERROR] {msg}\n"));
+                                return;
+                            }
+                        }
+                    }
+                }
                 let params = probe.params.get(&step.id).cloned().unwrap_or_default();
                 if let Err(e) = builtin::command_for(&step, &params, m.distro.as_ref()) {
                     let msg = format!(

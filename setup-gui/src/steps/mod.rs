@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn step_groups_metadata() {
         let groups = builtin::step_groups();
-        assert_eq!(groups.len(), 7);
+        assert_eq!(groups.len(), 8);
         // chip 顺序必须严格递增，custom 兜底排最后
         let orders: Vec<u32> = groups.iter().map(|g| g.order).collect();
         assert!(orders.windows(2).all(|w| w[0] < w[1]));
@@ -319,11 +319,12 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 83, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张 + repo-switch + kops-upgrade-precheck
+        assert_eq!(reg.len(), 82, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张 + repo-switch + kops-upgrade-precheck - index-update(装包已内置刷新)
         let expected = |id: &str| -> &'static str {
             match id {
-                "detect" | "static-ip" | "time-sync" | "proxy" => builtin::GROUP_BASICS,
-                "mirror" | "index-update" | "sys-update" | "kernel-update" => builtin::GROUP_MIRROR,
+                "detect" | "static-ip" | "proxy" => builtin::GROUP_BASICS,
+                "mirror" | "sys-update" | "kernel-update" => builtin::GROUP_MIRROR,
+                "time-sync" => builtin::GROUP_SYSCONF,
                 "docker" | "docker-update" | "proxy-docker" | "registry-private"
                 | "registry-accelerator" => builtin::GROUP_DOCKER,
                 "k8s" | "containerd-install" | "proxy-containerd" | "containerd-config"
@@ -370,7 +371,7 @@ mod tests {
         let group_order: Vec<&str> = grouped.iter().map(|(g, _)| g.as_str()).collect();
         assert_eq!(
             group_order,
-            vec!["basics", "mirror", "docker", "k8s", "k8s-ops", "kvm", "custom"]
+            vec!["basics", "mirror", "sysconf", "docker", "k8s", "k8s-ops", "kvm", "custom"]
         );
 
         // 组表输入顺序被打乱时仍按 order 输出

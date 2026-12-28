@@ -74,7 +74,7 @@ setup-deb swallow 93
 setup-deb full 46
 setup-deb ortrue 57
 setup-deb unlogged 0
-setup-deb outbound 28
+setup-deb outbound 26
 setup-deb unwrapped 12
 setup-deb logcalls 27
 setup-deb init 1
@@ -134,9 +134,9 @@ setup-time swallow 26
 setup-time full 11
 setup-time ortrue 11
 setup-time unlogged 0
-setup-time outbound 0
+setup-time outbound 3
 setup-time unwrapped 0
-setup-time logcalls 4
+setup-time logcalls 8
 setup-time init 1
 setup-time die 1
 setup-time err 1

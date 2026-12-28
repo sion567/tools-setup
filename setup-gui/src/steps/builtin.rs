@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 // ---------- 向导步骤分组（只影响呈现，不进执行链）----------
 pub const GROUP_BASICS: &str = "basics";
 pub const GROUP_MIRROR: &str = "mirror";
+pub const GROUP_SYSCONF: &str = "sysconf";
 pub const GROUP_DOCKER: &str = "docker";
 pub const GROUP_K8S: &str = "k8s";
 pub const GROUP_K8S_OPS: &str = "k8s-ops";
@@ -23,6 +24,10 @@ pub fn step_groups() -> Vec<StepGroupDef> {
     vec![
         StepGroupDef { id: GROUP_BASICS.into(), title: "基础环境".into(), order: 10, hint: String::new() },
         StepGroupDef { id: GROUP_MIRROR.into(), title: "软件源与更新".into(), order: 20, hint: String::new() },
+        StepGroupDef {
+            id: GROUP_SYSCONF.into(), title: "系统配置".into(), order: 25,
+            hint: "主机级配置：时间同步等。排在软件源之后——装包类配置（chrony）需要源就绪".into(),
+        },
         StepGroupDef { id: GROUP_DOCKER.into(), title: "Docker".into(), order: 30, hint: String::new() },
         StepGroupDef {
             id: GROUP_K8S.into(), title: "K8s 集群".into(), order: 40,
@@ -843,35 +848,6 @@ pub fn builtin_steps() -> Vec<StepDef> {
 踢下线也不会失联，四种后端一视同仁".into(),
             native: false,
         },
-        // ---- 时间同步（chrony；K8s/etcd 前置项，也是巡检展示项）----
-        StepDef {
-            id: "time-sync".into(),
-            group: GROUP_BASICS.into(),
-            title: "时间同步 (chrony)".into(),
-            order: 20,
-            families: vec![],
-            roles: vec![],
-            script: Some(ScriptSource::Embedded(ScriptName::SetupTime)),
-            // tz/servers 都带各自的 flag（ParamDef 的 flag 字段），模板里不要重复写
-            template: "bash {script} apply {tz} {servers} -y".into(),
-            params: vec![
-                ParamDef::text("tz", "时区", "Asia/Shanghai", Some("-z"), true)
-                    .with_help("timedatectl 的时区名；保持上海时区直接用默认值"),
-                ParamDef::text("servers", "NTP 服务器(可选)", "", Some("-S"), false)
-                    .with_help("逗号分隔；留空 = 脚本内置 ntp.aliyun.com + ntp.tencent.com；设置页「默认 NTP 服务器」只作为新机器/首次启用时的默认填值，每台机器可在此单独覆盖；内网可填 192.168.40.198"),
-            ],
-            needs_root: true,
-            pty: false,
-            confirm_token: None,
-            danger: Danger::Normal,
-            caps: CapFlags::default(),
-            suggest_skip_if_direct: false,
-            description: "装 chrony（缺才装）、配 NTP 服务器与时区，等服务真正同步并当场验证。\
-本步需能访问 NTP 服务器，建议先跑「代理接入」确保出网（离线机房可填内网 NTP）；\
-K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集群前建议先跑本步；\
-探测里「时间: 未同步」的机器就是它要修的".into(),
-            native: false,
-        },
         // ---- 代理 ----
         StepDef {
             id: "proxy".into(),
@@ -929,6 +905,39 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             caps: CapFlags::default(),
             suggest_skip_if_direct: false,
             description: "apt/dnf 仓库换国内镜像（含 Fedora 44+），自动备份原配置".into(),
+            native: false,
+        },
+        // ---- 时间同步（chrony；主机级配置，归「系统配置」组：换源后跑——装 chrony 需可用软件源；
+        //      仍是 Docker/K8s 前置项。静态IP/代理接入留在基础环境：它们是换源的拿包通道前置）----
+        //      order=35 是全局排序键：registry() 按它排连跑队列，组只是展示分组，
+        //      必须落在换源(30)之后、Docker(40)之前，不能按组内位次重新编号
+        StepDef {
+            id: "time-sync".into(),
+            group: GROUP_SYSCONF.into(),
+            title: "时间同步 (chrony)".into(),
+            order: 35,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupTime)),
+            // tz/servers 都带各自的 flag（ParamDef 的 flag 字段），模板里不要重复写
+            template: "bash {script} apply {tz} {servers} -y".into(),
+            params: vec![
+                ParamDef::text("tz", "时区", "Asia/Shanghai", Some("-z"), true)
+                    .with_help("timedatectl 的时区名；保持上海时区直接用默认值"),
+                ParamDef::text("servers", "NTP 服务器(可选)", "", Some("-S"), false)
+                    .with_help("逗号分隔；留空 = 脚本内置 ntp.aliyun.com + ntp.tencent.com；设置页「默认 NTP 服务器」只作为新机器/首次启用时的默认填值，每台机器可在此单独覆盖；内网可填 192.168.40.198"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "装 chrony（缺才装）、配 NTP 服务器与时区，等服务真正同步并当场验证。\
+排在「换国内镜像源」之后：装 chrony 需可用软件源，新装机索引为空时脚本也会自己\
+apt-get update 后重试；需能访问 NTP 服务器，出网走代理的机器先跑「代理接入」\
+（离线机房可在参数里填内网 NTP）；K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），\
+装集群前建议先跑本步；探测里「时间: 未同步」的机器就是它要修的".into(),
             native: false,
         },
         // ---- Docker ----
@@ -1243,7 +1252,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
             template: "bash {script} hosts-add {entries}".into(),
             params: vec![
                 ParamDef::text("entries", "hosts 映射（每行 IP 主机名）", "", None, false)
-                    .with_help("留空自动取所属集群全部成员的 IP 与 Node 名；也可手填，每行一条 'IP 主机名'"),
+                    .with_help("留空自动取所属集群全部成员的 IP 与 Node 名（未归属集群时只写本机自解析，幂等无害）；也可手填，每行一条 'IP 主机名'"),
             ],
             needs_root: true,
             pty: false,
@@ -1391,26 +1400,9 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
     ];
 
     // ---- 更新/维护（运维日常动作；order 190+ 排在流水线尾部，按需勾选）----
-    let index_update = StepDef {
-        id: "index-update".into(),
-        group: GROUP_MIRROR.into(),
-        title: "刷新软件源索引".into(),
-        order: 190,
-        families: both.clone(),
-        roles: vec![],        script: Some(pf(ScriptName::SetupDeb, ScriptName::SetupRhel)),
-        template: "bash {script} index-update".into(),
-        params: vec![],
-        needs_root: true,
-        pty: false,
-        confirm_token: None,
-        danger: Danger::Normal,
-        caps: CapFlags::default(),
-        suggest_skip_if_direct: false,
-        description: "只刷新软件源索引（apt-get update / dnf makecache），不升级任何软件包——\
-            高频轻操作，日常随便跑；要升级软件包用「更新系统软件包」".into(),
-        native: false,
-    };
-
+    // 「刷新软件源索引」卡片已移除（2026-12-27）：deb 的 apt_install 装包前固定刷新索引
+    // （每轮运行一次，失败不阻断），rhel 靠 dnf 懒刷新——独立刷新步骤成了冗余；
+    // 脚本侧 index-update 动作保留给 CLI。只想刷不升：跑「更新系统软件包」前看它说明。
     let sys_update = StepDef {
         id: "sys-update".into(),
         group: GROUP_MIRROR.into(),
@@ -1519,7 +1511,7 @@ K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），装集�
         native: false,
     };
 
-    v.extend([index_update, sys_update, docker_update, repo_switch, k8s_update, kernel_update]);
+    v.extend([sys_update, docker_update, repo_switch, k8s_update, kernel_update]);
 
     // ---- K8s day-2 运维（k8s-ops.sh，v1.0；order 240+，按需勾选）----
     // 与发行版无关的单脚本（不区分 deb/rhel），控制面动作限定 roles。
@@ -2647,12 +2639,30 @@ mod tests {
         assert!(parse_vm_login_user("no login line").is_none());
     }
 
+    // 连跑队列按全局 order 排（registry() 直接 sort_by_key(order)，组只是展示分组）：
+    // 流水线位次必须由全局 order 表达，挪组不能按组内位次重编号——time-sync 曾因
+    // 挪进「系统配置」组时重编成 10，排到换源之前先执行（现场翻车）
+    #[test]
+    fn install_pipeline_steps_ascending_by_global_order() {
+        let reg = builtin_steps();
+        let order_of = |id: &str| reg.iter().find(|s| s.id == id).map(|s| s.order).expect(id);
+        let seq = [
+            "detect", "static-ip", "proxy", "mirror", "time-sync", "docker", "k8s-node-prep",
+            "init-precheck", "init", "cni",
+        ];
+        let wins: Vec<u32> = seq.iter().map(|id| order_of(id)).collect();
+        assert!(
+            wins.windows(2).all(|w| w[0] < w[1]),
+            "install pipeline must ascend by global order (queue runs in this order): {wins:?}"
+        );
+    }
+
     // 时间同步步骤: 命令拼装（空 servers 不出 -S）、与 setup-time.sh 的契约对得上
     #[test]
     fn time_sync_params_build_cleanly() {
         use std::collections::BTreeMap;
         let step = builtin_steps().into_iter().find(|s| s.id == "time-sync").expect("time-sync registered");
-        assert_eq!(step.order, 20, "after proxy, before mirror");
+        assert_eq!(step.order, 35, "global sort key: registry()/run queue order by it — after 换源(30), before Docker(40), regardless of group");
         let mut p: BTreeMap<String, String> = BTreeMap::new();
         for param in &step.params {
             p.insert(param.key.clone(), param.default_value());

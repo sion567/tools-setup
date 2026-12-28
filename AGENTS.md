@@ -92,6 +92,31 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
   （`proxy_route_wget`）/ `sync-images.sh` 补拉（skopeo 同为客户端出网）。新写出网命令照此
   办理；`ENV_PROXY_FILE`（deb/rhel/common）与 `KVM_ENV_PROXY_FILE`（kvm）可覆盖路径。
 
+## GUI 向导 / 管理页职责边界（k8s-hosts 踩过的坑）
+
+- **向导步骤只动「本机」**：装软件包、主机级配置、单机 init+CNI 都算；凡是需要知道
+  「别的机器」的编排——集群归属、join 命令分发、跨节点互认、宿主机上的 VM 批量操作——
+  归 K8s 管理 / KVM 管理页。「先装机、后建集群」是常态流程（也是设计流程），
+  向导里跑的机器可能从未归属集群。新增向导步骤先过《装机向导分组重构设计.md》§3.4 判据。
+- **不要假设管理页的状态已就绪**：`cluster_id` 只在 K8s 管理页 apply_membership 时写入，
+  join 命令也存在管理页写入的 `join_commands`。k8s-hosts 因此踩坑：向导里 entries 留空
+  → 空参发到远端 → hosts-add `no entries given` exit 1（2026-12-27，该步骤 12-26 才加）。
+- **卡片预填 ≠ 执行取值**：`param_dynamic_default`（ui/kvm.rs，能读 AppState）只在卡片
+  渲染时带入；真正执行走 `ensure_params`（只有单台 Machine）。需要全量状态的动态默认值
+  必须在 `launch_step` 与 `start_run_queue_flagged` 入队预检里补（现状：
+  `fill_cluster_hosts_entries` / `derive_cluster_hosts_entries`（ui/k8s_mgmt.rs）统一兜底，
+  未归属集群的机器退化为本机自解析——幂等无害）；纯 Machine 能算的才进
+  `dynamic_param_default_from_name`（init/node-prep 的 hostname 是同类坑）。
+- 连跑的**入队预检**（`command_for` 参数不完整 → 整体拒绝开始）要与执行侧防线同步扩展：
+  「运行期才能判定」的参数也要在预检拦下，别让队列跑到一半在远端失败——fail-stop
+  会截断后面的步骤。
+- **`StepDef.order` 是全局排序键**：`registry()` 对整个注册表 `sort_by_key(order)`，
+  连跑队列跟着这个顺序跑，`group` 字段只决定展示分组。挪组时**不能按组内位次重新编号**
+  ——time-sync 挪进「系统配置」组时被重编成 10，全局序列里排到换源之前先执行
+  （2026-12-27 现场翻车）。组内新增/挪动步骤取全局唯一位次值（基础 0-12、
+  换源 30、系统配置 35、Docker 40-43、K8s 45-110、维护 190-230、kops 240+），
+  回归网在 `install_pipeline_steps_ascending_by_global_order`。
+
 ## K8s / containerd / CNI 高频坑（这个项目已经踩过）
 
 ### 1. 镜像地址改写：先查真名，处理前缀包含，覆盖所有镜像

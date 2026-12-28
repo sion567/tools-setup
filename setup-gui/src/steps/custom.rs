@@ -14,7 +14,7 @@
 //! confirm_token = ""
 //! danger = "normal"           # normal / warn / destructive
 //! description = "说明"
-//! group = "docker"            # 可选：basics/mirror/docker/k8s/k8s-ops/kvm/custom；缺省/未知 → custom
+//! group = "docker"            # 可选：basics/mirror/sysconf/docker/k8s/k8s-ops/kvm/custom；缺省/未知 → custom
 //!
 //! [[params]]
 //! key = "mirror"

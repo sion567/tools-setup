@@ -211,8 +211,27 @@ fn is_ip_literal(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// 单台机器的 /etc/hosts 映射行（"<IP> <Node 名>"）。
+/// IP 优先取探测到的主 IP，其次取纯 IP 字面量的 SSH host；Node 名取
+/// node-prep/init 显式值，回落机器名（合法 DNS 名才认）；推不出的返回 None。
+fn machine_hosts_entry(m: &Machine) -> Option<String> {
+    let probe_ip = m.probe.as_ref().map(|p| p.primary_ip.trim()).unwrap_or("");
+    let ip = if is_ip_literal(probe_ip) {
+        probe_ip
+    } else if is_ip_literal(&m.host) {
+        m.host.trim()
+    } else {
+        return None;
+    };
+    let node = node_name_of(m);
+    if node.is_empty() || node == "localhost" {
+        return None;
+    }
+    Some(format!("{ip} {node}"))
+}
+
 /// 所属集群全部成员的 /etc/hosts 映射行（每行 "<IP> <Node 名>"）。
-/// IP 优先取探测到的主 IP，其次取纯 IP 字面量的 SSH host；无法推断的跳过。
+/// 无法推断 IP / Node 名的成员跳过。
 pub(crate) fn cluster_hosts_entries(
     state: &crate::model::AppState,
     cluster_id: Option<&str>,
@@ -223,21 +242,75 @@ pub(crate) fn cluster_hosts_entries(
         if m.cluster_id.as_deref() != Some(cid) {
             continue;
         }
-        let probe_ip = m.probe.as_ref().map(|p| p.primary_ip.trim()).unwrap_or("");
-        let ip = if is_ip_literal(probe_ip) {
-            probe_ip
-        } else if is_ip_literal(&m.host) {
-            m.host.trim()
-        } else {
-            continue;
-        };
-        let node = node_name_of(m);
-        if node.is_empty() || node == "localhost" {
-            continue;
+        if let Some(line) = machine_hosts_entry(m) {
+            out.push(line);
         }
-        out.push(format!("{ip} {node}"));
     }
     out.join("\n")
+}
+
+/// 「配置集群 hosts 解析」entries 空参的推导结果。Err 文案直接给 toast/日志。
+/// 卡片预填（param_dynamic_default）只在渲染期带入，连跑/单步执行走 ensure_params
+/// 拿不到 AppState——留空就会把空参命令发到远端，hosts-add 以 "no entries given"
+/// exit 1（现场踩过）。执行/入队预检统一走这里补齐。
+///
+/// 未归属集群（单机装机不走「K8s 管理」页的集群功能，cluster_id 永远为空）：
+/// 没有"跨节点互认"可补，退化为本机自解析——节点准备/init 已写过同一映射，
+/// 幂等无害；连本机映射都推导不出（无 IP、机器名非法且没填过 Node 名）才报错。
+pub(crate) fn derive_cluster_hosts_entries(
+    state: &crate::model::AppState,
+    m: &Machine,
+) -> Result<String, String> {
+    let entries = match m.cluster_id.as_deref() {
+        Some(cid) => cluster_hosts_entries(state, Some(cid)),
+        None => machine_hosts_entry(m).unwrap_or_default(),
+    };
+    if entries.is_empty() {
+        Err(match m.cluster_id.as_deref() {
+            Some(_) => {
+                "无法推导集群 hosts 映射：请先探测集群成员的主 IP、为每台机器设置合法主机名\
+                 （或在「配置集群 hosts 解析」参数里手填每行 'IP 主机名'）"
+                    .to_string()
+            }
+            None => {
+                format!(
+                    "机器「{}」未归属集群，且推导不出本机映射：需要连接地址为 IP（或先跑探测）、\
+                     机器名为合法 DNS 名（或在「节点准备」里填过 Node 名）；\
+                     也可在「配置集群 hosts 解析」参数里手填每行 'IP 主机名'",
+                    m.name
+                )
+            }
+        })
+    } else {
+        Ok(entries)
+    }
+}
+
+/// 执行前补种 k8s-hosts 的 entries：留空（未手填）时注入集群推导结果，已手填的不动。
+pub(crate) fn fill_cluster_hosts_entries(
+    state: &mut crate::model::AppState,
+    machine_id: &str,
+) -> Result<(), String> {
+    let Some(m) = state.machine(machine_id) else {
+        return Ok(());
+    };
+    let filled = m
+        .params
+        .get("k8s-hosts")
+        .and_then(|p| p.get("entries"))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if filled {
+        return Ok(());
+    }
+    let entries = derive_cluster_hosts_entries(state, m)?;
+    if let Some(mm) = state.machine_mut(machine_id) {
+        mm.params
+            .entry("k8s-hosts".to_string())
+            .or_default()
+            .insert("entries".to_string(), entries);
+    }
+    Ok(())
 }
 
 /// 「查看节点状态」命令：在控制面执行 `kubectl get nodes -o wide`；
@@ -1226,8 +1299,9 @@ mod tests {
 
     use super::{
         apply_membership, apply_reset_progress, clear_progress_before_init, cluster_hosts_entries,
-        default_cluster_idx_of, import_candidates, k8s_nodes_cmd, member_matches_filter,
-        members_ordered, node_name_of, selected_member,
+        default_cluster_idx_of, derive_cluster_hosts_entries, fill_cluster_hosts_entries,
+        import_candidates, k8s_nodes_cmd, member_matches_filter, members_ordered, node_name_of,
+        selected_member,
     };
     use std::collections::BTreeSet;
 
@@ -1502,5 +1576,70 @@ mod tests {
         );
         assert_eq!(node_name_of(&st.machines[2]), "", "非法 DNS 名不作为 Node 名默认");
         assert_eq!(cluster_hosts_entries(&st, None), "");
+    }
+
+    // entries 空参防线：执行/入队预检推导失败要拦在 GUI 侧，不发必死的
+    // "hosts-add"（远端 no entries given exit 1，现场踩过）
+    #[test]
+    fn cluster_hosts_entries_fill_and_derive_guard() {
+        let mut st = crate::model::AppState::default();
+        let mut cp = m("k8s-master", Role::ControlPlane, None, Some("c1"));
+        cp.host = "192.168.122.79".into();
+        cp.probe = Some(crate::model::ProbeReport {
+            primary_ip: "192.168.122.79".into(),
+            ..Default::default()
+        });
+        st.machines.push(cp);
+        // 未归属集群（单机装机不走集群功能）：退化为本机自解析
+        let orphan = m("lonely", Role::Standalone, None, None);
+        st.machines.push(orphan);
+        // 未归属集群且本机映射也推不出（host 非 IP 字面量、没探测、机器名非法）
+        let mut cn = m("主节点", Role::Standalone, None, None);
+        cn.host = "myhost.example".into();
+        st.machines.push(cn);
+        // 归属了集群，但唯一成员（它自己）也推不出：中文机器名 + host 非 IP + 没探测
+        let mut empty_cluster = m("孤节点", Role::ControlPlane, None, Some("c9"));
+        empty_cluster.host = "myhost.example".into();
+        st.machines.push(empty_cluster);
+
+        // 归属集群 + 探测主 IP：推导成功；fill 注入到 params
+        derive_cluster_hosts_entries(&st, &st.machines[0])
+            .expect("clustered+probed machine: entries derivable");
+        assert!(fill_cluster_hosts_entries(&mut st, "k8s-master").is_ok());
+        assert_eq!(
+            st.machines[0].params["k8s-hosts"]["entries"], "192.168.122.79 k8s-master",
+            "empty entries: cluster mappings injected"
+        );
+
+        // 未归属集群：本机自解析兜底（单机装机的 k8s-hosts 由此可用）
+        let self_entry = derive_cluster_hosts_entries(&st, &st.machines[1])
+            .expect("cluster-less machine falls back to self mapping");
+        assert_eq!(self_entry, "10.0.0.1 lonely", "self mapping from host IP + machine name");
+
+        // 已手填的不被覆盖
+        st.machines[0]
+            .params
+            .get_mut("k8s-hosts")
+            .unwrap()
+            .insert("entries".into(), "10.9.9.9 manual".into());
+        assert!(fill_cluster_hosts_entries(&mut st, "k8s-master").is_ok());
+        assert_eq!(
+            st.machines[0].params["k8s-hosts"]["entries"], "10.9.9.9 manual",
+            "manually filled entries are kept"
+        );
+
+        // 无集群且本机映射也推不出：报错说明缺什么（fill 同样 Err，执行侧拦下）
+        let err = derive_cluster_hosts_entries(&st, &st.machines[2])
+            .expect_err("no cluster + no self mapping: must refuse");
+        assert!(err.contains("未归属集群"), "names the machine: {err}");
+        assert!(fill_cluster_hosts_entries(&mut st, "主节点").is_err());
+
+        // 归属集群但成员全推不出：报集群侧原因
+        let err = derive_cluster_hosts_entries(&st, &st.machines[3])
+            .expect_err("cluster whose members are all undeducible: must refuse");
+        assert!(err.contains("集群成员的主 IP"), "points at cluster members: {err}");
+
+        // 机器 id 不存在：fill 视为无事可做（不拦）
+        assert!(fill_cluster_hosts_entries(&mut st, "ghost").is_ok());
     }
 }

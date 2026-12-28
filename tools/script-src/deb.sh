@@ -69,6 +69,9 @@ precheck_load_proxy() {
 # 可能耗时的命令（apt 下载/安装）：起止、耗时、静默过久的心跳、失败复述都由日志模块的
 # log_cmd 接管（GUI 看门狗在长时间无输出时会误判卡死并杀任务）。函数名保留给既有调用点和用例。
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
+# 索引新鲜度（单次脚本运行内）：apt_update 成功后置 1；apt_install 前没刷过就自动补刷。
+# 「刷新软件源索引」独立步骤已移除，装包自带刷新（见 apt_install）。
+APT_INDEX_FRESH=0
 run_with_heartbeat() { # $1=标签; 其余=命令
     local label="$1"; shift
     log_cmd "$label" "$@"
@@ -76,7 +79,14 @@ run_with_heartbeat() { # $1=标签; 其余=命令
 
 # apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
 # 等 dpkg 锁最多 120s，网络卡死时按超时重试而不是无限静默挂起。
+# 装包前固定刷新索引：新装机/清过 lists 的机器不刷就装会 no installation candidate
+# （chrony/k8s prereq 都踩过）。每轮运行只刷一次（显式 apt_update 之后跳过）；
+# 刷新失败不阻断安装——离线机器可能靠本地已有索引装包，装不上时 apt 自报缺包，
+# 且新鲜标记不置位，下一条 apt_install 会重试刷新。
 apt_install() {
+    if [ "$APT_INDEX_FRESH" != 1 ]; then
+        apt_update || log_warn "apt index refresh failed - continuing with existing index"
+    fi
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
         apt-get -o Dpkg::Options::="--force-confdef" \
                 -o Dpkg::Options::="--force-confold" \
@@ -88,14 +98,14 @@ apt_install() {
 }
 
 # apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
-# 网络卡死时按超时重试；与 apt_install 同口径。
+# 网络卡死时按超时重试；与 apt_install 同口径。成功置新鲜标记。
 # shellcheck disable=SC2120
 apt_update() {
     apt-get -o DPkg::Lock::Timeout=120 \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=60 \
             -o Acquire::https::Timeout=60 \
-            update "$@"
+            update "$@" && APT_INDEX_FRESH=1
 }
 
 # ---------- mirror: apt 源换国内镜像 ----------
@@ -322,7 +332,7 @@ do_docker() {
     setup_docker_apt_repo "$MIRROR"
 
     apt_update
-    log_net "apt install docker-ce" apt-get install -y docker-ce docker-ce-cli containerd.io \
+    log_net "apt install docker-ce" apt_install docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin
 
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER:-}" != "root" ]; then
@@ -374,7 +384,7 @@ k8s_repo() {
     echo "  $base"
     use_apt_proxy
 
-    log_net "apt install gnupg" apt-get install -y gnupg
+    log_net "apt install gnupg" apt_install gnupg
     mkdir -p "$(dirname "$K8S_APT_KEYRING")" "$(dirname "$K8S_APT_SOURCES")"
     log_net "download k8s Release.key" curl --connect-timeout 5 --max-time 60 -fsSL "$base/Release.key" \
         | gpg --dearmor --yes -o "$K8S_APT_KEYRING"
@@ -405,7 +415,7 @@ do_k8s() {
     k8s_repo "$series"
 
     apt_update
-    log_net "apt install kubelet/kubeadm/kubectl" apt-get install -y kubelet kubeadm kubectl cri-tools
+    log_net "apt install kubelet/kubeadm/kubectl" apt_install kubelet kubeadm kubectl cri-tools
     # 锁版本: k8s 升级必须走受控流程，apt upgrade 不能自动动它
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -480,9 +490,9 @@ do_kernel_update() {
     [ -n "$metas" ] || die "no kernel meta package found (unknown kernel variant)"
 
     echo "Upgrading kernel meta package(s): $metas"
-    log_net "apt install kernel meta packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y $metas
+    log_net "apt install kernel meta packages" apt_install $metas
     # 固件随内核一起更新（个别系统没有该包，失败忽略）
-    log_try "apt install linux-firmware" env DEBIAN_FRONTEND=noninteractive apt-get install -y linux-firmware
+    log_try "apt install linux-firmware" apt_install linux-firmware
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
@@ -497,7 +507,7 @@ do_docker_update() {
 
     apt_update
     echo "Upgrading Docker CE packages to latest ..."
-    log_net "apt upgrade docker-ce" env DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade \
+    log_net "apt upgrade docker-ce" apt_install --only-upgrade \
         docker-ce docker-ce-cli containerd.io \
         docker-buildx-plugin docker-compose-plugin \
         || die "docker update failed (if Docker was not installed via apt, run 'docker' first)"
@@ -540,7 +550,7 @@ k8s-update only installs patch updates within the installed series"
     # 安装时锁了版本：升级前解锁（解锁面=安装面），装完锁回去；不带
     # --allow-change-held-packages——unhold 没生效时让 apt 显式报 held 错
     apt-mark unhold kubelet kubeadm kubectl cri-tools 2>/dev/null || true
-    log_net "apt upgrade k8s packages" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    log_net "apt upgrade k8s packages" apt_install \
         kubelet kubeadm kubectl cri-tools
     apt-mark hold kubelet kubeadm kubectl cri-tools
     systemctl enable kubelet
@@ -738,7 +748,7 @@ cni_binaries() {
     if [ -e "$dir/loopback" ]; then
         echo "[ok] cni binaries already in $dir"
     else
-        log_net "apt install kubernetes-cni" apt-get install -y kubernetes-cni
+        log_net "apt install kubernetes-cni" apt_install kubernetes-cni
         if [ -e "$dir/loopback" ]; then
             echo "[ok] cni binaries installed -> $dir"
         else

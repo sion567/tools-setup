@@ -225,6 +225,7 @@ EOF
     K8S_APT_KEYRING="$TMP_DIR/apt/keyrings/k8s.gpg" K8S_APT_SOURCES="$TMP_DIR/apt/k8s.sources" \
         run_fn do_k8s_update -k 1.36
     assert_eq 0 "$RC" "同系列补丁放行"
-    assert_contains "apt-get install -y kubelet kubeadm kubectl cri-tools" "$(cat "$TMP_DIR/apt.log")" \
+    # apt_install 会在 install 前带 -o 加固参数（锁等待/重试/超时）：断言用子串，不带 apt-get 前缀
+    assert_contains "install -y kubelet kubeadm kubectl cri-tools" "$(cat "$TMP_DIR/apt.log")" \
         "放行后正常装包（无 --allow-change-held-packages）"
 }

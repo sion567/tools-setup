@@ -71,6 +71,45 @@ reset_containerd_env() {
     FAKE_ONLY=""
 }
 
+# 装包前固定刷新索引（「刷新软件源索引」步骤已移除，刷新内置于 apt_install）：
+# 每轮运行刷一次（显式 apt_update 之后跳过）；run_sh 让两条 apt_install 同处一轮运行
+@test "t_apt_install_refreshes_index_once_per_run" {
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  echo update >> "$TMP_DIR/apt.log"; touch "$TMP_DIR/fresh"; exit 0 ;;
+  *" install "*) echo install >> "$TMP_DIR/apt.log"
+                 [ -f "$TMP_DIR/fresh" ] || { echo "E: no installation candidate" >&2; exit 100; } ;;
+esac
+exit 0
+STUBEOF
+    # 两次 apt_install 必须在同一进程里（run_sh 的 bash -c 会开新进程丢掉 sourced 函数）
+    run_fn bash -c 'unset DEBUG; set -Eeuo pipefail; source "$1"; apt_install ca-certificates; apt_install gnupg' \
+        _ "$SCRIPTS_DIR/setup-deb.sh"
+    assert_eq 0 "$RC" "install rc"
+    assert_eq "update install install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" \
+        "first install refreshes once, later installs skip (freshness flag)"
+}
+
+# 刷新失败不阻断安装（离线机器可能靠本地已有索引装包）；新鲜标记不置位，
+# 下一条 apt_install 会重试刷新
+@test "t_apt_install_survives_index_refresh_failure" {
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  echo update >> "$TMP_DIR/apt.log"; exit 100 ;;
+  *" install "*) echo install >> "$TMP_DIR/apt.log"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    run_fn bash -c 'unset DEBUG; set -Eeuo pipefail; source "$1"; apt_install curl; apt_install gnupg' \
+        _ "$SCRIPTS_DIR/setup-deb.sh"
+    assert_eq 0 "$RC" "refresh failure does not block install"
+    assert_eq "update install update install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" \
+        "flag not set on failure: next install retries refresh"
+    assert_contains "[warn] apt index refresh failed" "$ERR" "warns on stderr"
+}
+
 @test "t_apt_proxy_url_prefers_http_and_avoids_sigpipe" {
     # 大量 apt-config 输出 + pipefail：awk 不能用 exit 提前关管道（会 141 SIGPIPE）
     stub apt-config <<'EOF'
@@ -834,10 +873,12 @@ EOF
     stub apt-get <<'STUBEOF'
 #!/usr/bin/env bash
 echo "apt-get $*" >> "$TMP_DIR/apt.log"
-if [ "$1" = "install" ] && [ "$3" = "kubernetes-cni" ]; then
+# apt_install 会在 install 前带 -o 加固参数：按整行子串匹配，不按位置
+case " $* " in
+  *" install "*kubernetes-cni*)
     mkdir -p "$CNI_BIN_DIR"
-    for p in loopback bridge host-local portmap; do : > "$CNI_BIN_DIR/$p"; done
-fi
+    for p in loopback bridge host-local portmap; do : > "$CNI_BIN_DIR/$p"; done ;;
+esac
 exit 0
 STUBEOF
     run_fn cni_binaries
