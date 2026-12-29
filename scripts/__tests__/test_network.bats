@@ -285,6 +285,70 @@ EOF
     assert_contains "scope=repository:google_containers/kube-apiserver:pull" "$(cat "$TMP_DIR/curl.log")" "token is requested with the image scope"
 }
 
+@test "t_net_precheck_registry_token_timeout_retries" {
+    # 回归（2026-12-29 现场）：代理握手慢 → 第一次 token 抓取超时 → 裸请求必 401，
+    # 被误判成「镜像不可用」挡住 init；第一次失败要重取 token 重试，不该直接判死
+    stub_precheck_tools
+    write_precheck_config
+    printf 'registry.k8s.io/pause:3.10.2\n' > "$TMP_DIR/ctr-images"     # 本地已有 pause：只让私服探测这一项说话
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >> "$TMP_DIR/curl.log"
+case "$*" in
+    *"-D -"*)
+        printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Bearer realm="https://auth.example/token",service="registry.example"\r\n\r\n' ;;
+    *"auth.example/token?service="*)
+        n=$(($(cat "$TMP_DIR/token-n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$TMP_DIR/token-n"
+        if [ "$n" -le 1 ]; then exit 28; fi        # 第一次 token 抓取超时
+        printf '{"token":"tok123"}' ;;
+    *"/manifests/"*)
+        case "$*" in *"Authorization: Bearer tok123"*) printf '200' ;; *) printf '401' ;; esac ;;
+esac
+exit 0
+EOF
+    # shellcheck disable=SC2034
+    FAKE_ONLY=1
+    # shellcheck disable=SC2034
+    FAKE_CMDS="$PRECHECK_FAKE_CMDS"
+    bats_load_script setup-deb.sh
+    run_fn do_precheck
+    assert_eq 0 "$RC" "token timeout on the first image -> retry succeeds, precheck passes"
+    assert_contains "[ok] all 2 kubeadm images reachable" "$OUT" "both images verified after the retry"
+    assert_eq 1 "$(grep -c 'first check failed' <<< "$OUT")" "one retry announcement"
+    assert_eq 3 "$(grep -c 'auth.example/token' "$TMP_DIR/curl.log")" "3 token requests: fail, retry-ok, next image"
+    assert_eq 2 "$(grep -c '/manifests/' "$TMP_DIR/curl.log")" "manifest only requested with the token (no doomed bare request)"
+}
+
+@test "t_net_precheck_registry_token_always_fails_reports_token" {
+    # token 端点持续不通：不再裸跑 manifest（旧逻辑会报误导性的 manifest HTTP 000/401），
+    # 报错要说「token 抓取失败」，且 404 之外不放弃
+    stub_precheck_tools
+    write_precheck_config
+    printf 'registry.k8s.io/pause:3.10.2\n' > "$TMP_DIR/ctr-images"     # 本地已有 pause：只让私服探测这一项说话
+    stub curl <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >> "$TMP_DIR/curl.log"
+case "$*" in
+    *"-D -"*)
+        printf 'HTTP/1.1 401 Unauthorized\r\nWww-Authenticate: Bearer realm="https://auth.example/token",service="registry.example"\r\n\r\n' ;;
+    *"auth.example/token?service="*) exit 28 ;;        # token 端点一直不通
+    *"/manifests/"*) printf '200' ;;
+esac
+exit 0
+EOF
+    # shellcheck disable=SC2034
+    FAKE_ONLY=1
+    # shellcheck disable=SC2034
+    FAKE_CMDS="$PRECHECK_FAKE_CMDS"
+    bats_load_script setup-deb.sh
+    run_fn do_precheck
+    assert_eq 1 "$RC" "still fails when the token endpoint stays down"
+    assert_contains "(bearer token fetch failed after retry; transient proxy/registry issue" "$OUT" "says the token fetch failed instead of a bogus HTTP code"
+    assert_contains "[fail] 2 of 2 kubeadm images unreachable" "$OUT" "both images counted"
+    assert_eq 4 "$(grep -c 'auth.example/token' "$TMP_DIR/curl.log")" "each image retried once (2 images x 2 attempts)"
+    assert_eq 0 "$(grep -c '/manifests/' "$TMP_DIR/curl.log")" "never bare-runs the manifest request without a token"
+}
+
 @test "t_net_precheck_registry_unreachable" {
     stub_precheck_tools
     write_precheck_config

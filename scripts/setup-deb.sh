@@ -1084,7 +1084,7 @@ do_precheck() {
     need_root
     local fails=0 warns=0 proxy="" cfg="" dropin=""
     local sandbox_ref="" imgs="" present=0 img rel name tag full url mcode
-    local hdrs code auth realm service tj mtok
+    local hdrs code auth realm service tj mtok attempt
     local img_ok=0 img_fail=0 swap_out="" free_mb="" ntp="" se="" ipfwd=""
     local repo_host repo_path pause_repo pause_tag k8s_etc cri_out
 
@@ -1304,29 +1304,51 @@ do_precheck() {
                         fi
                         full="${repo_path:+$repo_path/}$name"
                         url="https://${repo_host}/v2/${full}/manifests/${tag}"
+                        # 首次失败常是瞬态抖动：代理握手慢 → token 抓取超时 → 裸请求必 401，
+                        # 被误判成「镜像不可用」（现场：7 张里 1 张 401，重跑就好）。
+                        # 除 404（镜像确实不存在）外都重取 token 再试一次；
+                        # token 没拿到时不裸请求——registry 对无鉴权请求必回 401，纯属噪音。
                         mcode=""
-                        if [ -n "$realm" ] && [ -n "$service" ]; then
-                            tj=$(curl -sS --connect-timeout 3 --max-time 6 \
-                                "${realm}?service=${service}&scope=repository:${full}:pull" 2>/dev/null || true)
-                            mtok=$(printf '%s' "$tj" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-                            [ -n "$mtok" ] || mtok=$(printf '%s' "$tj" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                        attempt=0
+                        while :; do
+                            mtok=""
+                            if [ -n "$realm" ] && [ -n "$service" ]; then
+                                tj=$(curl -sS --connect-timeout 3 --max-time 6 \
+                                    "${realm}?service=${service}&scope=repository:${full}:pull" 2>/dev/null || true)
+                                mtok=$(printf '%s' "$tj" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                                [ -n "$mtok" ] || mtok=$(printf '%s' "$tj" | sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+                            fi
                             if [ -n "$mtok" ]; then
                                 mcode=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $mtok" \
                                     --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
+                            elif [ -n "$realm" ] && [ -n "$service" ]; then
+                                mcode=""
                             else
                                 mcode=$(curl -sS -o /dev/null -w '%{http_code}' \
                                     --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
                             fi
-                        else
-                            mcode=$(curl -sS -o /dev/null -w '%{http_code}' \
-                                --connect-timeout 3 --max-time 6 "$url" 2>/dev/null || true)
-                        fi
+                            case "$mcode" in
+                                200|206|301|302|307) break ;;
+                                404) break ;;
+                                *) ;;    # 401/000/5xx/空(token 没拿到)：视为瞬态，重试
+                            esac
+                            if [ "$attempt" -ge 1 ]; then break; fi
+                            attempt=$((attempt + 1))
+                            echo "[info] $img: first check failed (${mcode:-token fetch failed}), retrying once"
+                            sleep 1
+                        done
                         case "$mcode" in
                             200|206|301|302|307)
                                 img_ok=$((img_ok + 1))
                                 ;;
                             *)
-                                echo "[fail] registry image unavailable: $img (manifest HTTP ${mcode:-000})"
+                                if [ -z "$mcode" ]; then
+                                    echo "[fail] registry image unavailable: $img (bearer token fetch failed after retry; transient proxy/registry issue - re-run precheck)"
+                                elif [ "$mcode" = 401 ]; then
+                                    echo "[fail] registry image unavailable: $img (manifest HTTP 401 even with a fresh token; registry/auth issue - re-run precheck)"
+                                else
+                                    echo "[fail] registry image unavailable: $img (manifest HTTP $mcode)"
+                                fi
                                 img_fail=$((img_fail + 1))
                                 ;;
                         esac
