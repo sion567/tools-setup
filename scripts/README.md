@@ -10,6 +10,7 @@
 |---|---|
 | `setup-ip.sh` | 跨发行版静态 IP（netplan/nmcli/ifupdown/systemd-networkd），带确认或自动回滚兜底 |
 | `setup-time.sh` | chrony 时间同步与时区配置（deb/rhel 双家族） |
+| `setup-security.sh` | 主机安全基线：口令策略/SSH 加固/公钥增删/应急账号/防火墙收口/auditd/日志外送/只读体检与回扫 |
 | `setup-proxy.sh` | 客户端接入 3proxy，配置 apt/dnf/环境变量/docker 代理 |
 | `setup-deb.sh` | Debian/Ubuntu 系：apt 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
 | `setup-rhel.sh` | RHEL 系（Rocky/Alma/Fedora）：dnf 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
@@ -98,6 +99,9 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 | calico | `v3.33.0` | CIDR 解注释兼容已内置 |
 | flannel | master 清单 + 三源回退 | 镜像两代域名已做 sed 兼容；`/opt/cni/bin` 由 `cni_binaries()` 兜底 |
 | registry | `registry:3.1.4` | 2.8 已 EOL；`REGISTRY_IMAGE` 可覆盖 |
+| OpenSSH | `sshd_config.d` 需主配置顶部 `Include`（Debian 11+/Ubuntu 20.04+/RHEL9+ 默认有，缺失时脚本补在第 1 行） | `KbdInteractiveAuthentication` 是 8.7+ 名称，旧版（RHEL8/8.0）自动回退写 `ChallengeResponseAuthentication`（sshd -t 失败即换名重试） |
+| PAM | pwquality ≥ 1.4 / faillock / pwhistory（deb 由 libpam-modules 1.4+ 提供） | deb 走 pam-configs profile + `pam-auth-update --package`；RHEL 走 `authselect enable-feature with-faillock`，pwhistory 直插当前栈文件（apply-changes 会冲掉，重跑恢复） |
+| auditd / rsyslog | 发行版仓库版本 | Ubuntu 24.04+ 默认无 rsyslog/auth.log，脚本按需安装；fail2ban 未纳入（防火墙白名单优先） |
 
 完整兼容面、上游日历与升级记录见 `docs/脚本升级日程与版本兼容台账.md`（若只拷了 `scripts/`，以本表为准）。
 
@@ -361,3 +365,42 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 - **containerd image store 的 docker save 缺层 bug**（moby#49473）：新版 Docker 默认用 containerd 管理镜像，镜像间共享 layer 时 `docker save` 可能只导出元数据（tar 仅几百 KB，真实内容丢失，且这种坏包能通过 sha256 校验）。**各组机器导出前先跑 `./check-images.sh` 提前筛查**；export-images.sh 导出时还有体积自检兜底（输出 < 镜像本体 10% 判 FAILED 并删坏包，v1.4.5 起）；import-images.sh 已兼容 OCI 格式识别。中招镜像本机无法自愈（blob 已缺失/被 GC，删了重下若仍走去重路径还会复发），处置：①其他机器找 CONTENT SIZE 正常的同名镜像导出传过来 ②在用容器 `docker export` 保底（单层扁平镜像，丢元数据）③**首选 skopeo 拷成 tar 再 docker load**（绕过 pull 去重路径，最稳）：`skopeo copy --override-os linux --override-arch amd64 docker://docker.1ms.run/library/<名>:<tag> docker-archive:<名>.tar:<名>:<tag>` 然后 `docker load` 并验收 CONTENT SIZE。引擎升级只防新 pull 的坑，救不了存量。
 - 脚本和 `images.txt` 必须保持 LF 换行（仓库根已配 `.gitattributes`；export-images.sh 对行尾 `\r` 有防御，但别用记事本改完直接存）。
 - `sync-images.sh` 的 docker-daemon 传输与 `docker save` 同受 containerd image store 缺 blob 影响（moby#49473，见上一条），直推前可先跑 `./check-images.sh` 预筛；纯 containerd（无 docker）的 K8s 节点不在它的范围内。
+
+## 八、安全基线（setup-security.sh）
+
+口令/SSH/公钥/应急账号/审计一条龙，设计文档见 `docs/环境运维安全手册.md`。所有改动型子命令幂等
+（受管块整段替换，重复跑不叠加），改 sshd 的两条走内建防锁死顺序：备份 → `sshd -t`（旧版 OpenSSH
+自动换旧参数名重试）→ 失败整体回滚 → `reload`（不 restart）。GUI 向导「安全基线」分组是对应卡片。
+
+```bash
+sudo bash setup-security.sh password [-l 12|14|16] -y      # pwquality + login.defs + faillock + pwhistory
+sudo bash setup-security.sh ssh [-g 白名单组] [--disable-password] [--force] -y
+sudo bash setup-security.sh keys add -u alice -c ops-alice-laptop -y <<'SECEOF'
+__SECRET__pubkey=ssh-ed25519 AAAA... alice-laptop
+SECEOF
+sudo bash setup-security.sh keys revoke [-u alice] ops-zhangsan-laptop   # 备份→只删匹配行→复核
+sudo bash setup-security.sh breakglass -a 10.0.9.0/24,192.168.122.1 -y   # [--pass-stdin 从 stdin 读口令]
+sudo bash setup-security.sh firewall 192.168.122.0/24,10.0.9.0/24 -y     # 22 端口限运维网段
+sudo bash setup-security.sh auditd -y                                     # 公钥/账号改写监控
+sudo bash setup-security.sh logship 10.0.9.60 [514] [--tcp] -y            # 认证日志实时外送
+sudo bash setup-security.sh audit     # 只读：表 A 核对 + 公钥指纹盘点（表 B 材料）
+sudo bash setup-security.sh sweep     # 只读回扫：UID0 / authorized_keys / cron / timer / NOPASSWD
+sudo bash setup-security.sh status
+```
+
+注意事项：
+
+- `keys add`/`breakglass --pass-stdin` 的敏感值经 stdin 的 `__SECRET__<key>=<值>` 行传入（与 kvm-setup
+  同协议），不落命令行——远端 ps 与 GUI 日志都看不到。
+- `ssh --disable-password` 前先部署并验证密钥；GUI 用户先把机器认证方式改成密钥，否则运维台自己会被锁死。
+- `breakglass` 生成的随机口令为 20 位、大小写/数字/安全特殊字符各至少 1（与本脚本 pwquality
+  四类策略自洽；特殊集 `!@%^*_-+=.` 刻意避开 shell/信封易混字符；openssl 优先、urandom 回退、
+  拒绝采样去偏），以 `login pass :` 行打印一次（GUI 日志面板会打码该行，CLI 下当场可见；GUI
+  用户推荐 `--pass-stdin` 自填，最少 12 位）。设置口令走管道直喂 chpasswd，不落临时文件。
+  双人保管、90 天轮换、半年开箱演练。
+- `firewall` 只在 firewalld 已 active 时动 firewalld（K8s 装机链路默认关它，先装机后收口）；
+  ufw 未启用时不擅自 enable。
+- deb 系 PAM 走 pam-configs profile（`/usr/share/pam-configs/setup-security-*`）+ `pam-auth-update --package`，
+  手改 common-* 会被重建冲掉；RHEL 系 faillock 走 `authselect enable-feature with-faillock`，
+  pwhistory 直插当前栈文件（下次 `authselect apply-changes` 会冲掉，重跑本命令恢复）。
+- 路径可用环境变量覆盖（`SSHD_MAIN`/`SSHD_CONF_DIR`/`PAM_DIR`/`PWQUALITY_CONF` 等），测试即依赖此注入。

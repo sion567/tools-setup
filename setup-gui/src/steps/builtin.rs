@@ -16,6 +16,7 @@ pub const GROUP_DOCKER: &str = "docker";
 pub const GROUP_K8S: &str = "k8s";
 pub const GROUP_K8S_OPS: &str = "k8s-ops";
 pub const GROUP_KVM: &str = "kvm";
+pub const GROUP_SECURITY: &str = "security";
 pub const GROUP_CUSTOM: &str = "custom";
 
 /// 分组表：chip 排列顺序；custom 兜底排最后。
@@ -40,6 +41,10 @@ pub fn step_groups() -> Vec<StepGroupDef> {
         StepGroupDef {
             id: GROUP_KVM.into(), title: "KVM 虚拟化".into(), order: 50,
             hint: "装好后进「KVM 管理」页操作虚拟机".into(),
+        },
+        StepGroupDef {
+            id: GROUP_SECURITY.into(), title: "安全基线".into(), order: 55,
+            hint: "主机安全加固：口令/SSH/公钥/应急账号/审计（scripts/setup-security.sh）。排在装机与集群链路之外按需执行——防火墙收口与「初始化」的关防火墙语义相反".into(),
         },
         StepGroupDef { id: GROUP_CUSTOM.into(), title: "自定义步骤".into(), order: 900, hint: String::new() },
     ]
@@ -969,6 +974,223 @@ pub fn builtin_steps() -> Vec<StepDef> {
 apt-get update 后重试；需能访问 NTP 服务器，出网走代理的机器先跑「代理接入」\
 （离线机房可在参数里填内网 NTP）；K8s/etcd 对时钟敏感（证书校验、事件顺序都依赖它），\
 装集群前建议先跑本步；探测里「时间: 未同步」的机器就是它要修的".into(),
+            native: false,
+        },
+        // ---- 安全基线（scripts/setup-security.sh；全局 order 取 115-165 空闲段，
+        //      位次是 registry() 的连跑队列排序键，绝不按组内位次重编号）----
+        StepDef {
+            id: "sec-password".into(),
+            group: GROUP_SECURITY.into(),
+            title: "口令策略与失败锁定".into(),
+            order: 115,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} password -l {minlen} -y".into(),
+            params: vec![
+                ParamDef::select("minlen", "最短口令长度", &[("12", "12"), ("14", "14"), ("16", "16")], 0)
+                    .with_help("pwquality minlen；四类字符各至少 1 个 + 禁字典词"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "口令基线：pwquality 复杂度 + login.defs 90/7/14 有效期 + faillock 连续 5 次失败锁 10 分钟 \
++ pam_pwhistory 口令历史（opasswd 预建 600）。PAM 走各家族正门：deb 投递 pam-configs 片段后 pam-auth-update，\
+RHEL 用 authselect enable-feature with-faillock。存量用户的有效期要单独 chage，本步只改全局默认".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-ssh".into(),
+            group: GROUP_SECURITY.into(),
+            title: "SSH 加固".into(),
+            order: 116,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} ssh -y {allow_groups} {disable_password} {force}".into(),
+            params: vec![
+                ParamDef::text("allow_groups", "登录白名单组(可选)", "", Some("-g"), false)
+                    .with_help("AllowGroups：只有组内成员能登录（组不存在脚本先创建——sshd -t 对缺组不报错但运行期全拒）；留空不启用"),
+                ParamDef::checkbox("disable_password", "关闭密码登录（先确认密钥能登录）", false, "--disable-password")
+                    .with_help("危险：机器条目还是密码认证时勾选 = 运维台自己把自己锁死——先把认证方式改成密钥并验证"),
+                ParamDef::checkbox("force", "覆盖已有加固配置", false, "--force")
+                    .with_help("默认保留已有的 40-setup-security.conf 不覆盖"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "下发 sshd_config.d/40 加固（禁 root 直登、MaxAuthTries=3、VERBOSE 记密钥指纹等）。\
+防锁死顺序内建在脚本里：改前备份 → sshd -t（旧版 OpenSSH 自动换 ChallengeResponseAuthentication 旧名重试）\
+→ 仍失败回滚全部改动 → reload（不 restart）。执行后保持当前会话，另开连接验证再退出".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-keys".into(),
+            group: GROUP_SECURITY.into(),
+            title: "部署公钥 (带归属注释)".into(),
+            order: 117,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} keys add -y {user} {owner} {pubkey}".into(),
+            params: vec![
+                ParamDef::text("user", "目标用户", "", None, true),
+                ParamDef::text("owner", "归属注释(可选)", "", Some("-c"), false)
+                    .with_help("写进 authorized_keys 注释行：# owner: <注释> added: <日期>——离职撤销与台账清点的唯一线索"),
+                ParamDef::text("pubkey", "公钥(一行)", "", None, true)
+                    .via_stdin("--key-stdin")
+                    .with_help("ssh-ed25519/ssh-rsa/ecdsa 公钥整行；经 stdin 下发，不落远端命令行"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "authorized_keys 追加公钥 + 700/600 权限 + RHEL 系 restorecon；重复投递同一把钥匙自动跳过。\
+撤销用 CLI：setup-security.sh keys revoke <标识>（备份→只删匹配行→复核），对多台批量就勾选机器连跑".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-breakglass".into(),
+            group: GROUP_SECURITY.into(),
+            title: "应急账号 break-glass".into(),
+            order: 118,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} breakglass -y -a {source_net} {bgpass}".into(),
+            params: vec![
+                ParamDef::text("source_net", "允许口令登录的网段", "", None, true)
+                    .with_help("逗号分隔 CIDR 或裸 IP，如 10.0.9.0/24,192.168.122.1——必须是带外/跳板网段，绝不能是办公网"),
+                ParamDef::text("bgpass", "口令(可选)", "", None, false)
+                    .via_stdin("--pass-stdin")
+                    .with_help("留空=脚本生成 20 位强随机口令（大小写/数字/安全特殊字符四类各至少 1；\
+                        GUI 日志会把 login pass 行打码，看不到明文）——推荐在密码管理器里生成后填在这里，\
+                        最少 12 位，再双人信封/密码库存档"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "建 breakglass 账号（90 天口令轮换）+ 50-breakglass.conf：口令登录仅对带外网段开放。\
+随机口令以 `login pass :` 行出现在作业日志里，当场抄进双人信封/密码库（双人保管），\
+按 90 天轮换、每半年开箱演练——没演练过的应急账号出事时一定用不了".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-firewall".into(),
+            group: GROUP_SECURITY.into(),
+            title: "22 端口限运维网段".into(),
+            order: 120,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} firewall -y {ops_cidr}".into(),
+            params: vec![
+                ParamDef::text("ops_cidr", "运维网段", "", None, true)
+                    .with_help("逗号分隔 CIDR，如 192.168.122.0/24,10.0.9.0/24——确认本会话来源在清单内再执行"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Warn,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "firewalld rich rule（仅 22 对运维网段开放，移除通用 ssh 服务）/ ufw 等价规则。\
+注意与「初始化」的关闭防火墙语义相反：K8s 装机链路默认关 firewalld，本卡会重新启用并写规则——\
+先装机后收口；ufw 未启用时不擅自 enable（default-deny 可能断别的端口）".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-auditd".into(),
+            group: GROUP_SECURITY.into(),
+            title: "公钥/账号改写监控 (auditd)".into(),
+            order: 125,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} auditd -y".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "auditd 规则：authorized_keys（按本地家目录逐文件 -w，audit 的 -w 不递归）、sshd_config、\
+passwd/shadow/sudoers 的改写监控；规则写入 /etc/audit/rules.d/ 并 augenrules 加载".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-logship".into(),
+            group: GROUP_SECURITY.into(),
+            title: "认证日志实时外送".into(),
+            order: 126,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} logship -y {server} {port}".into(),
+            params: vec![
+                ParamDef::text("server", "日志服务器", "", None, true),
+                ParamDef::text("port", "端口", "514", None, false),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "rsyslog 把 auth,authpriv 实时外送到独立日志服务器（默认 UDP 514，TCP 见脚本 --tcp）——\
+运维有 root，删本机日志是顺手的事，集中外送+留存 180 天以上才有追责依据".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-audit".into(),
+            group: GROUP_SECURITY.into(),
+            title: "基线体检 (只读)".into(),
+            order: 130,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} audit".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只读核对手册表 A：sshd 有效值（sshd -T）、口令策略、PAM 接线、审计与外送配置是否就位，\
+并输出全部 authorized_keys 的公钥指纹（密钥台账表 B 的填报材料）".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-sweep".into(),
+            group: GROUP_SECURITY.into(),
+            title: "回扫后门 (只读)".into(),
+            order: 131,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} sweep".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只读回扫（D+7 用）：UID 0 账号、全盘 authorized_keys 清点、各用户 crontab、\
+cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
             native: false,
         },
         // ---- Docker ----

@@ -130,6 +130,16 @@ setup-rhel logcalls 19
 setup-rhel init 1
 setup-rhel die 1
 setup-rhel err 1
+setup-security swallow 52
+setup-security full 22
+setup-security ortrue 7
+setup-security unlogged 0
+setup-security outbound 3
+setup-security unwrapped 0
+setup-security logcalls 53
+setup-security init 1
+setup-security die 1
+setup-security err 1
 setup-time swallow 26
 setup-time full 11
 setup-time ortrue 11

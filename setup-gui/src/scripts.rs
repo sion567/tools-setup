@@ -17,6 +17,8 @@ pub const SETUP_TIME: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-time.sh"));
 pub const SETUP_PROXY: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-proxy.sh"));
+pub const SETUP_SECURITY: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/setup-security.sh"));
 pub const KVM_SETUP: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/kvm-setup.sh"));
 pub const K8S_OPS: &str =
@@ -61,6 +63,7 @@ pub enum ScriptName {
     SetupIp,
     SetupTime,
     SetupProxy,
+    SetupSecurity,
     KvmSetup,
     K8sOps,
     BkExport,
@@ -81,6 +84,7 @@ impl ScriptName {
             ScriptName::SetupIp => "setup-ip.sh",
             ScriptName::SetupTime => "setup-time.sh",
             ScriptName::SetupProxy => "setup-proxy.sh",
+            ScriptName::SetupSecurity => "setup-security.sh",
             ScriptName::KvmSetup => "kvm-setup.sh",
             ScriptName::K8sOps => "k8s-ops.sh",
             ScriptName::BkExport => "export-images.sh",
@@ -101,6 +105,7 @@ impl ScriptName {
             ScriptName::SetupIp => SETUP_IP,
             ScriptName::SetupTime => SETUP_TIME,
             ScriptName::SetupProxy => SETUP_PROXY,
+            ScriptName::SetupSecurity => SETUP_SECURITY,
             ScriptName::KvmSetup => KVM_SETUP,
             ScriptName::K8sOps => K8S_OPS,
             ScriptName::BkExport => BK_EXPORT,
@@ -473,6 +478,7 @@ mod tests {
         assert_eq!(ScriptName::version_of(SETUP_RHEL), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_IP), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
+        assert_eq!(ScriptName::version_of(SETUP_SECURITY), "1.0");
         assert_eq!(ScriptName::version_of(KVM_SETUP), "1.19");
         // GUI 下发的"确认/回滚"命令要真的存在于 setup-ip.sh 里
         assert!(SETUP_IP.contains("net-confirm") && SETUP_IP.contains("net-rollback"));

@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn step_groups_metadata() {
         let groups = builtin::step_groups();
-        assert_eq!(groups.len(), 8);
+        assert_eq!(groups.len(), 9);
         // chip 顺序必须严格递增，custom 兜底排最后
         let orders: Vec<u32> = groups.iter().map(|g| g.order).collect();
         assert!(orders.windows(2).all(|w| w[0] < w[1]));
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 82, "内置步骤数变化，请同步更新分组快照"); // 74 + containerd 拆步 3 张 + 容器代理卡 2 张 + kvm-reboot 1 张 + k8s-hosts 1 张 + repo-switch + kops-upgrade-precheck - index-update(装包已内置刷新)
+        assert_eq!(reg.len(), 91, "内置步骤数变化，请同步更新分组快照"); // 82 + 安全基线 9 张（setup-security.sh）
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "proxy" => builtin::GROUP_BASICS,
@@ -338,6 +338,8 @@ mod tests {
                 | "kops-logs" | "kops-delete" | "kops-workload-on" | "kops-workload-off"
                 => builtin::GROUP_K8S_OPS,
                 "kvm-check" | "kvm-oslist" | "kvm-osdb-update" | "kvm-install" => builtin::GROUP_KVM,
+                "sec-password" | "sec-ssh" | "sec-keys" | "sec-breakglass" | "sec-firewall"
+                | "sec-auditd" | "sec-logship" | "sec-audit" | "sec-sweep" => builtin::GROUP_SECURITY,
                 _ if id.starts_with("kvm-") || id.starts_with("bk-") => builtin::GROUP_CUSTOM,
                 _ => panic!("步骤 {} 未纳入分组快照", id),
             }
@@ -371,7 +373,7 @@ mod tests {
         let group_order: Vec<&str> = grouped.iter().map(|(g, _)| g.as_str()).collect();
         assert_eq!(
             group_order,
-            vec!["basics", "mirror", "sysconf", "docker", "k8s", "k8s-ops", "kvm", "custom"]
+            vec!["basics", "mirror", "sysconf", "docker", "k8s", "k8s-ops", "kvm", "security", "custom"]
         );
 
         // 组表输入顺序被打乱时仍按 order 输出

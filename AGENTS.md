@@ -6,15 +6,15 @@
 
 ## 目录与职责
 
-- `scripts/`：扁平存放 15 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
+- `scripts/`：扁平存放 16 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
   （`images.txt` 由 `gen-images.sh` / GUI 现场生成，不入库）；目录内只有 `__tests__/` 一个子目录。
 - `scripts/setup-deb.sh` / `scripts/setup-rhel.sh` / `scripts/kvm-setup.sh`：**生成物，勿手改**。
   源片段在 `tools/script-src/`（`common.sh` + 家族片段 + 模板），改完跑 `bash tools/gen-setup.sh`，
   再重建 GUI 才算交付；`scripts/__tests__/gen-parity.bats` 逐字节比对生成物与重新生成结果，手改产物当场红。
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
-  `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`：独立运维脚本。
+  `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`、`scripts/setup-security.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：27 套 Bats 桩测试（`*.bats`，432 用例，其中 16 条 `skip`，不碰系统、不联网）。
+- `scripts/__tests__/`：28 套 Bats 桩测试（`*.bats`，463 用例，其中 16 条 `skip`，不碰系统、不联网）。
   入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
@@ -114,7 +114,7 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
   连跑队列跟着这个顺序跑，`group` 字段只决定展示分组。挪组时**不能按组内位次重新编号**
   ——time-sync 挪进「系统配置」组时被重编成 10，全局序列里排到换源之前先执行
   （2026-12-27 现场翻车）。组内新增/挪动步骤取全局唯一位次值（基础 0-12、
-  换源 30、系统配置 35、Docker 40-43、K8s 45-110、维护 190-230、kops 240+），
+  换源 30、系统配置 35、Docker 40-43、K8s 45-110、安全基线 115-131、维护 190-230、kops 240+），
   回归网在 `install_pipeline_steps_ascending_by_global_order`。
 
 ## K8s / containerd / CNI 高频坑（这个项目已经踩过）
