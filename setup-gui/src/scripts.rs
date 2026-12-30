@@ -125,7 +125,10 @@ impl ScriptName {
         for line in content.lines().take(100) {
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("VERSION=") {
-                return rest.trim_matches('"').trim_matches('\'').to_string();
+                let v = rest.trim_matches('"').trim_matches('\'');
+                // 备份家族的历史版本值自带 v 前缀（VERSION="v1.5.0"）：统一剥掉，
+                // 显示层只加一次 "v"，避免出现 "vv1.5.0"
+                return v.strip_prefix('v').unwrap_or(v).to_string();
             }
         }
         "?".into()
@@ -480,6 +483,12 @@ mod tests {
         assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
         assert_eq!(ScriptName::version_of(SETUP_SECURITY), "1.1");
         assert_eq!(ScriptName::version_of(KVM_SETUP), "1.19");
+        // 备份家族的版本值历史风格带 v 前缀；version_of 统一剥掉（显示层只加一次 v）。
+        // gen-images/check-images 此前只有 "# 版本: v2.1.1" 注释、没有 VERSION= 赋值，
+        // 脚本中心显示成 "v?"——补上赋值行后回归此处
+        assert_eq!(ScriptName::version_of(BK_GEN_IMAGES), "2.1.1");
+        assert_eq!(ScriptName::version_of(BK_CHECK_IMAGES), "1.0.1");
+        assert_eq!(ScriptName::version_of(BK_EXPORT), "1.5.0");
         // GUI 下发的"确认/回滚"命令要真的存在于 setup-ip.sh 里
         assert!(SETUP_IP.contains("net-confirm") && SETUP_IP.contains("net-rollback"));
         // 清单与 oslist 的机器可读块也是两边契约的一部分

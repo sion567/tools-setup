@@ -15,6 +15,8 @@ fi
 #   - 拆分 "docker images 是否成功" 与 "grep 是否有输出" 的判定，
 #     本地无镜像/只有 dangling 时不再因 pipefail + grep 退出码 1 误报"执行失败"
 # ============================================================
+# 机器可读版本号：GUI 脚本中心按行首 VERSION= 赋值解析（version_of）
+VERSION="v2.1.1"
 set -uo pipefail
 
 # >>> LOG-MODULE-BEGIN (copied from tools/script-src/log.sh; keep in sync) >>>

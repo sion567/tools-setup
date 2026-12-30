@@ -40,7 +40,7 @@
 | 时间同步 | setup-time.sh v1.0（chrony，deb/rhel 双家族，装+配+当场验证）；GUI 向导新增步骤（order 20，位于代理接入 order 12 之后）；探测带 `---TIME---` 段，属性面板/巡检显示「时间: 时区 · 已同步/未同步」 |
 | 台账导出 | 侧栏「台账」菜单：机器清单 + 探测现状导出 CSV（带 BOM，Excel 直开）/Markdown；密码永不导出 |
 | 其他 | 探测/体检驱动的步骤建议跳过；Join 编排（控制面抓 join → 下发 worker）；定时巡检 |
-| 宿主机端口面 | 原「近期规划」第 8 项（2026-12-30）：setup-security.sh v1.1 `port` 子命令（限源放行/--any 显式防呆、22+--any 拒绝归 firewall 管、firewalld/ufw 三分支幂等、changed/skipped 打标）+ `ports` 只读盘点（LISTEN/DNAT/K8s NodePort/NAT VM 四段独立降级，---PORTS--- 块）；GUI sec-port(121)/sec-ports(129) 两卡，盘点表进属性窗口「端口面」段。DNAT 映射卡留中期 16（需求触发） |
+| 宿主机端口面 | 原「近期规划」第 8 项（2026-12-30）：setup-security.sh v1.1 `port` 子命令（限源放行/--any 显式防呆、22+--any 拒绝归 firewall 管、firewalld/ufw 三分支幂等、changed/skipped 打标）+ `ports` 只读盘点（LISTEN/DNAT/K8s NodePort/NAT VM 四段独立降级，---PORTS--- 块）；GUI sec-port(121)/sec-ports(129) 两卡，盘点表进属性窗口「端口面」段；同日运维台新增「端口维护」子页（盘点表 + 放行/撤销表单，与向导卡共用 app.port_audit 缓存）。DNAT 映射卡留中期 15（需求触发） |
 
 ---
 

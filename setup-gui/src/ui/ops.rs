@@ -21,11 +21,13 @@ pub enum OpsSub {
     Adhoc,
     K8s,
     Docker,
+    Ports,
     Registry,
     Maint,
     Files,
     Patrol,
     Syspeek,
+    SysSvc,
     Charts,
     VmCache,
 }
@@ -85,6 +87,36 @@ pub struct K8sData {
     pub events: Vec<EventRow>,
 }
 
+// ---------- 服务 / 进程数据 ----------
+/// 一行 systemd 服务：运行态来自 `systemctl list-units`，自启态来自 `systemctl list-unit-files`（join）。
+/// 只有 unit-files 里有的服务（已安装未加载）load/active/sub 为 "-"；
+/// load=not-found 表示 unit 文件在磁盘上不存在（被卸载/改名/启用软链残留——依赖引用残留）。
+/// （取名 UnitRow：SvcRow 已被 K8s Service 行占用）
+#[derive(Clone, Debug)]
+pub struct UnitRow {
+    pub unit: String,
+    pub load: String,
+    pub active: String,
+    pub sub: String,
+    pub enabled: String,
+    pub desc: String,
+}
+
+/// 一行进程（ps top 200；只显示 comm 进程名，不带完整命令行——cmdline 里有代理 URL 等
+/// 敏感参数，列表场景不展示，要看走命令台 `ps -fp <pid>` 或 /proc/<pid>/cmdline）
+#[derive(Clone, Debug)]
+pub struct PsRow {
+    pub pid: String,
+    pub ppid: String,
+    pub user: String,
+    pub cpu: String,
+    pub mem: String,
+    pub rss: String,
+    pub stat: String,
+    pub etime: String,
+    pub comm: String,
+}
+
 // ---------- Docker 数据 ----------
 #[derive(Clone, Debug)]
 pub struct CtrRow {
@@ -92,6 +124,8 @@ pub struct CtrRow {
     pub state: String,
     pub status: String,
     pub image: String,
+    /// compose 项目名（容器上的 com.docker.compose.project 标签；空 = 非 compose 容器）
+    pub project: String,
 }
 
 #[derive(Clone, Debug)]
@@ -101,10 +135,27 @@ pub struct ImgRow {
     pub created: String,
 }
 
+/// compose 项目一行（COMPOSE_LS_CMD 的 `proj|` 行；由容器标签聚合，v1/v2 项目都认）
+#[derive(Clone, Debug)]
+pub struct ComposeProj {
+    pub name: String,
+    pub running: u32,
+    pub total: u32,
+    /// 逗号分隔的容器名（展示时截断）
+    pub containers: String,
+    /// com.docker.compose.project.working_dir 标签（up 用；手工裸 docker run 的"伪项目"没有）
+    pub workdir: String,
+    /// com.docker.compose.project.config_files 标签（up 用）
+    pub config_files: String,
+}
+
 #[derive(Clone, Default)]
 pub struct DockerData {
     pub containers: Vec<CtrRow>,
     pub images: Vec<ImgRow>,
+    pub compose: Vec<ComposeProj>,
+    /// COMPOSENO 行（docker compose 插件不可用提示）；空 = 无警告
+    pub compose_warn: String,
 }
 
 // ---------- 私服数据 ----------
@@ -218,6 +269,36 @@ pub struct OpsState {
     pub vm_cache_data: BTreeMap<String, Vec<VmCacheRow>>,
     /// "mid:list" 拉取中
     pub vm_cache_loading: BTreeSet<String>,
+    /// 端口维护：选中的机器（盘点数据不在这里——共用 app.port_audit，与向导 sec-ports 卡/属性窗口一份缓存）
+    pub ports_sel: String,
+    /// "mid:pull" 盘点拉取中（放行/撤销动作的反馈走 action_runs 徽标，不占这里）
+    pub ports_loading: BTreeSet<String>,
+    /// 放行/撤销表单草稿（跨帧保留）
+    pub ports_action_add: bool,
+    pub ports_port: String,
+    pub ports_proto: String,
+    pub ports_cidr: String,
+    pub ports_any: bool,
+    /// 服务 / 进程子页：当前小标签（true=服务 false=进程）
+    pub sys_svc_tab: bool,
+    /// 服务 / 进程子页：选中的机器
+    pub sys_sel: String,
+    /// "{mid}:svc" / "{mid}:ps" 拉取中
+    pub sys_loading: BTreeSet<String>,
+    /// machine_id -> 服务清单（列表一次拉全；详情按需单独拉）
+    pub svc_data: BTreeMap<String, Vec<UnitRow>>,
+    /// 服务名过滤（大小写不敏感子串）
+    pub svc_filter: String,
+    /// "mid:unit" 展开态（三角按钮）
+    pub svc_shown: BTreeSet<String>,
+    /// "mid:unit" -> systemctl status 文本（按需拉取后缓存）
+    pub svc_detail: BTreeMap<String, String>,
+    /// machine_id -> 进程清单（top 200）
+    pub ps_data: BTreeMap<String, Vec<PsRow>>,
+    /// 进程排序字段（"%cpu" | "%mem"，改排序即重拉）
+    pub ps_sort: String,
+    /// 进程名/用户过滤（大小写不敏感子串）
+    pub ps_filter: String,
 }
 
 // ---------- 命令 ----------
@@ -243,9 +324,45 @@ pub fn k8s_logs_cmd(ns: &str, pod: &str) -> String {
 }
 
 pub const DOCKER_PS_CMD: &str =
-    "echo '---OPS:DOCKER-PS---'; docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}' 2>&1";
+    "echo '---OPS:DOCKER-PS---'; docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}|{{.Label \"com.docker.compose.project\"}}' 2>&1";
 pub const DOCKER_IMAGES_CMD: &str =
     "echo '---OPS:DOCKER-IMAGES---'; docker images --format '{{.Repository}}:{{.Tag}}|{{.Size}}|{{.CreatedSince}}' 2>&1";
+/// Compose 项目拉取：列表走容器标签（com.docker.compose.project），与 v1/v2 项目都兼容、
+/// 不依赖 `docker compose ls`（v1 没有该子命令）；up/down/logs 动作才需要 v2 插件。
+/// working_dir/config_files 也来自标签，up 时无需用户填路径。
+/// 行格式 `proj|项目名|运行数|总数|容器csv|工作目录|config_files`；插件缺失打一行 COMPOSENO。
+/// awk 侧用项目名形态过滤（[a-zA-Z0-9][a-zA-Z0-9_-]*），docker 不存在/权限错误的报错行含空格被滤掉。
+pub const COMPOSE_LS_CMD: &str = concat!(
+    "echo '---OPS:COMPOSE---'; ",
+    "docker compose version >/dev/null 2>&1 || echo 'COMPOSENO|docker compose 插件不可用（v1 docker-compose 无项目管理；装机链路装的是 docker-compose-plugin）'; ",
+    "docker ps -a --format '{{.Label \"com.docker.compose.project\"}}|{{.State}}|{{.Names}}|{{.Label \"com.docker.compose.project.working_dir\"}}|{{.Label \"com.docker.compose.project.config_files\"}}' 2>&1 ",
+    "| awk -F'|' '$1 ~ /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/{p[$1]++;if($2==\"running\")r[$1]++;c[$1]=c[$1]==\"\"?$3:c[$1]\",\"$3;if(w[$1]==\"\")w[$1]=$4;if(f[$1]==\"\")f[$1]=$5}",
+    "END{for(k in p)printf \"proj|%s|%d|%d|%s|%s|%s\\n\",k,r[k]+0,p[k],c[k],w[k],f[k]}'"
+);
+/// 服务清单一次拉全：运行态（list-units）+ 自启态（list-unit-files），GUI 侧按服务名 join。
+/// 两条都是毫秒级；逐个 `systemctl status` / `is-enabled` 才慢，列表不做逐个查询。
+pub const SVC_LIST_CMD: &str = concat!(
+    "echo '---OPS:SVC-UNITS---'; ",
+    "systemctl list-units --type=service --all --no-pager --no-legend 2>&1; ",
+    "echo '---OPS:SVC-FILES---'; ",
+    "systemctl list-unit-files --type=service --no-pager --no-legend 2>&1"
+);
+/// 单服务详情（展开三角按需拉）。status 在服务未运行时退出码为 3——`|| true` 归零，
+/// 否则作业被判 failed（输出其实没问题）
+pub fn svc_status_cmd(unit: &str) -> String {
+    format!(
+        "echo '---OPS:SVC-STATUS---'; systemctl status '{}' --no-pager -l 2>&1 || true",
+        unit
+    )
+}
+/// 进程清单：top 200（GUI 侧 bash -c 无 pipefail，head 截断不会把 ps 的 SIGPIPE 变成失败）。
+/// 只取 comm 不取完整命令行——cmdline 里有代理 URL 等敏感参数（AGENTS.md ps 泄露面）
+pub fn ps_pull_cmd(sort: &str) -> String {
+    format!(
+        "echo '---OPS:PS---'; ps -eo pid,ppid,user:20,%cpu,%mem,rss,stat,etime,comm --sort=-{} --no-headers 2>&1 | head -200",
+        sort
+    )
+}
 /// 私服面板状态拉取：容器、数据目录占用、仓库→tags、缓存实例。全部自包含
 /// （不依赖上传脚本）；curl 一律 --noproxy '*'（代理机器上 localhost 会被
 /// 代理劫持成 502）。行格式见 parse_registry_status。
@@ -459,7 +576,7 @@ pub fn parse_docker_ps(out: &str) -> Vec<CtrRow> {
             if t.is_empty() || !t.contains('|') {
                 return None;
             }
-            let p: Vec<&str> = t.splitn(4, '|').collect();
+            let p: Vec<&str> = t.splitn(5, '|').collect();
             if p.len() < 4 {
                 return None;
             }
@@ -468,6 +585,7 @@ pub fn parse_docker_ps(out: &str) -> Vec<CtrRow> {
                 state: p[1].trim().into(),
                 status: p[2].trim().into(),
                 image: p[3].trim().into(),
+                project: p.get(4).map(|s| s.trim().to_string()).unwrap_or_default(),
             })
         })
         .collect()
@@ -489,6 +607,139 @@ pub fn parse_docker_images(out: &str) -> Vec<ImgRow> {
                 repo: p[0].trim().into(),
                 size: p[1].trim().into(),
                 created: p[2].trim().into(),
+            })
+        })
+        .collect()
+}
+
+/// 解析 COMPOSE_LS_CMD 的输出：`proj|项目名|运行数|总数|容器csv|工作目录|config_files`
+/// 收进项目行，`COMPOSENO|提示` 作为警告返回，其余行（docker 报错等）忽略。
+pub fn parse_compose_ls(out: &str) -> (Option<String>, Vec<ComposeProj>) {
+    let mut warn = None;
+    let mut projs = Vec::new();
+    for l in extract_after(out, "---OPS:COMPOSE---").lines() {
+        let t = l.trim();
+        if let Some(w) = t.strip_prefix("COMPOSENO|") {
+            warn = Some(w.trim().to_string());
+            continue;
+        }
+        let Some(t) = t.strip_prefix("proj|") else { continue };
+        let p: Vec<&str> = t.splitn(6, '|').collect();
+        if p.len() < 6 {
+            continue;
+        }
+        projs.push(ComposeProj {
+            name: p[0].trim().into(),
+            running: p[1].trim().parse().unwrap_or(0),
+            total: p[2].trim().parse().unwrap_or(0),
+            containers: p[3].trim().into(),
+            workdir: p[4].trim().into(),
+            config_files: p[5].trim().into(),
+        });
+    }
+    projs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    (warn, projs)
+}
+
+/// 解析 SVC_LIST_CMD：`---OPS:SVC-UNITS---`（unit load active sub desc...）与
+/// `---OPS:SVC-FILES---`（unitfile state [vendor preset]）两段按服务名 join。
+/// 以 unit-files 为底（全量已安装服务，含未加载的），list-units 叠加运行态；
+/// 排序：运行中的在前，其余按名字。
+pub fn parse_svc_list(out: &str) -> Vec<UnitRow> {
+    let body = extract_after(out, "---OPS:SVC-UNITS---");
+    let (units_part, files_part) = match body.split_once("---OPS:SVC-FILES---") {
+        Some((a, b)) => (a.to_string(), Some(b.to_string())),
+        None => (body.to_string(), None),
+    };
+    // 运行态：unit -> (load, active, sub, desc)。前 4 个 token 定长，描述吸收余列（可含空格）
+    let mut run: std::collections::BTreeMap<String, (String, String, String, String)> = Default::default();
+    for l in units_part.lines() {
+        let t = l.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        if toks.len() < 4 {
+            continue;
+        }
+        run.insert(
+            toks[0].trim().to_string(),
+            (
+                toks[1].trim().to_string(),
+                toks[2].trim().to_string(),
+                toks[3].trim().to_string(),
+                if toks.len() > 4 { toks[4..].join(" ") } else { String::new() },
+            ),
+        );
+    }
+    // 自启态：unit -> state（第 2 个 token；systemd ≥254 的 VENDOR PRESET 列在后面，忽略）
+    let mut en: std::collections::BTreeMap<String, String> = Default::default();
+    if let Some(fp) = files_part {
+        for l in fp.lines() {
+            let t = l.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let toks: Vec<&str> = t.split_whitespace().collect();
+            if toks.len() < 2 {
+                continue;
+            }
+            en.insert(toks[0].trim().to_string(), toks[1].trim().to_string());
+        }
+    }
+    // 行集 = files ∪ units：已安装未加载的服务也进列表（active/sub 显示 "-"）
+    let mut names: std::collections::BTreeSet<String> = en.keys().cloned().collect();
+    names.extend(run.keys().cloned());
+    let mut rows: Vec<UnitRow> = names
+        .into_iter()
+        .map(|unit| {
+            let (load, active, sub, desc) = match run.get(&unit) {
+                Some((ld, a, s, d)) => (ld.clone(), a.clone(), s.clone(), d.clone()),
+                None => ("-".to_string(), "-".to_string(), "-".to_string(), String::new()),
+            };
+            let enabled = en.get(&unit).cloned().unwrap_or_else(|| "-".to_string());
+            UnitRow {
+                unit,
+                load,
+                active,
+                sub,
+                enabled,
+                desc,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let ka = (a.active != "active", a.unit.to_lowercase());
+        let kb = (b.active != "active", b.unit.to_lowercase());
+        ka.cmp(&kb)
+    });
+    rows
+}
+
+/// 解析进程清单：pid ppid user %cpu %mem rss stat etime comm——前 8 列定长，comm 吸收余列
+/// （进程名可含空格，如 "tmux: server"）
+pub fn parse_ps(out: &str) -> Vec<PsRow> {
+    extract_after(out, "---OPS:PS---")
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let toks: Vec<&str> = t.split_whitespace().collect();
+            if toks.len() < 9 {
+                return None;
+            }
+            Some(PsRow {
+                pid: toks[0].into(),
+                ppid: toks[1].into(),
+                user: toks[2].into(),
+                cpu: toks[3].into(),
+                mem: toks[4].into(),
+                rss: toks[5].into(),
+                stat: toks[6].into(),
+                etime: toks[7].into(),
+                comm: toks[8..].join(" "),
             })
         })
         .collect()
@@ -577,6 +828,12 @@ pub fn parse_vm_cache_list(out: &str) -> Vec<VmCacheRow> {
 // ---------- 作业完成处理（handle_finished 里 ops- 前缀统一入口） ----------
 
 pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: bool) {
+    // 动态 tag：单服务 status（展开三角按需拉取）——按服务名回填详情缓存
+    if let Some(unit) = tag.strip_prefix("ops-svc-status:") {
+        let body = extract_after(out, "---OPS:SVC-STATUS---").trim().to_string();
+        app.ops.svc_detail.insert(format!("{mid}:{unit}"), body);
+        return;
+    }
     match tag {
         "ops-k8s-nodes" | "ops-k8s-pods" | "ops-k8s-svc" | "ops-k8s-deploy" | "ops-k8s-events" => {
             let what = tag.trim_start_matches("ops-k8s-");
@@ -619,6 +876,46 @@ pub fn handle_ops_finished(app: &mut App, tag: &str, mid: &str, out: &str, ok: b
             if ok {
                 run_vm_cache_cmd(app, mid, "cache-list", "虚拟机缓存列表", "ops-vmcache-list");
             }
+        }
+        "ops-ports" => {
+            // 端口面盘点：与向导 sec-ports 卡共用 app.port_audit 缓存（属性窗口「端口面」段同步刷新）
+            app.ops.ports_loading.remove(&format!("{mid}:pull"));
+            match crate::steps::builtin::parse_ports(out) {
+                Some(entries) => {
+                    app.port_audit.insert(
+                        mid.to_string(),
+                        crate::steps::builtin::PortAudit {
+                            at: crate::util::now_string(),
+                            entries,
+                        },
+                    );
+                }
+                None => {
+                    // 缺 ---END--- = 输出截断：保留上次数据（语义同 kvm-inventory / sec-ports 卡）
+                    app.toast("端口面输出不完整（可能被截断），保留上次数据；详见日志");
+                }
+            }
+        }
+        "ops-port-act" => {
+            // 放行/撤销成功后自动重拉一次盘点，表格立即反映（同 ops-vmcache-del 的自动重拉）
+            if ok {
+                ports_pull(app, mid);
+            }
+        }
+        "ops-compose-ls" => {
+            app.ops.docker_loading.remove(&format!("{mid}:compose"));
+            let d = app.ops.docker_data.entry(mid.to_string()).or_default();
+            let (warn, projs) = parse_compose_ls(out);
+            d.compose = projs;
+            d.compose_warn = warn.unwrap_or_default();
+        }
+        "ops-svc-list" => {
+            app.ops.sys_loading.remove(&format!("{mid}:svc"));
+            app.ops.svc_data.insert(mid.to_string(), parse_svc_list(out));
+        }
+        "ops-ps" => {
+            app.ops.sys_loading.remove(&format!("{mid}:ps"));
+            app.ops.ps_data.insert(mid.to_string(), parse_ps(out));
         }
         "ops-file" => { /* 结果已写日志 */ }
         _ => {}
@@ -1026,6 +1323,71 @@ fn run_vm_cache_cmd(
     run_ops_cmd_uploads(app, machine_id, title, &inner, tag, 600, uploads);
 }
 
+/// 运维台端口维护：上传 setup-security.sh 后执行子命令（port add·remove 动作；盘点见 ports_pull）。
+/// 远端家目录动态解析，不用 home_cache（sudo 下 $HOME 会被强制改成 /root）——同 run_k8sops_action
+fn run_security_cmd(
+    app: &mut App,
+    machine_id: &str,
+    args: &str,
+    title: &str,
+    tag: &str,
+    timeout_secs: u64,
+) {
+    let script = crate::scripts::ScriptName::SetupSecurity;
+    let uploads = vec![(
+        script.file_name().to_string(),
+        script.content().as_bytes().to_vec(),
+    )];
+    let inner = format!(
+        "H=$(eval echo ~\"$SUDO_USER\" 2>/dev/null || echo \"$HOME\"); \
+         bash \"$H/.config/linux-setup-gui/{}\" {}",
+        script.file_name(),
+        args
+    );
+    run_ops_cmd_uploads(app, machine_id, title, &inner, tag, timeout_secs, uploads);
+}
+
+/// 端口面盘点：比 run_security_cmd 多一个 `---OPS:PORTS---` 标记（handle_ops_finished 按它切段），
+/// 结果写入与向导 sec-ports 卡共用的 app.port_audit
+fn ports_pull(app: &mut App, machine_id: &str) {
+    let script = crate::scripts::ScriptName::SetupSecurity;
+    let uploads = vec![(
+        script.file_name().to_string(),
+        script.content().as_bytes().to_vec(),
+    )];
+    let inner = format!(
+        "H=$(eval echo ~\"$SUDO_USER\" 2>/dev/null || echo \"$HOME\"); \
+         echo '---OPS:PORTS---'; \
+         bash \"$H/.config/linux-setup-gui/{}\" ports",
+        script.file_name()
+    );
+    run_ops_cmd_uploads(app, machine_id, "端口面盘点", &inner, "ops-ports", 120, uploads);
+}
+
+/// 服务清单拉取（一次拉全，两条 systemctl 毫秒级）
+fn svc_list_pull(app: &mut App, machine_id: &str) {
+    run_ops_cmd(app, machine_id, "服务清单", SVC_LIST_CMD, "ops-svc-list", 60);
+}
+
+/// 进程清单拉取（top 200，按 ps_sort 排序）
+fn ps_pull(app: &mut App, machine_id: &str) {
+    let sort = if app.ops.ps_sort.is_empty() { "%cpu" } else { app.ops.ps_sort.as_str() };
+    run_ops_cmd(app, machine_id, "进程列表", &ps_pull_cmd(sort), "ops-ps", 60);
+}
+
+/// 单个服务的 systemctl status（展开三角按需拉；rc 已在命令里归零）。
+/// 动态 tag 带服务名，handle_ops_finished 按前缀回填 svc_detail
+fn svc_status_fetch(app: &mut App, machine_id: &str, unit: &str) {
+    run_ops_cmd(
+        app,
+        machine_id,
+        &format!("服务状态 {}", unit),
+        &svc_status_cmd(unit),
+        &format!("ops-svc-status:{}", unit),
+        60,
+    );
+}
+
 /// K8s管理页：只读测试当前集群环境（k8s-ops.sh status：节点/Pod/kubelet/etcd/证书）
 pub fn run_k8sops_env_test(app: &mut App, machine_id: &str) {
     run_k8sops_action(app, machine_id, "status", "测试当前环境", "ops-env-test", 120);
@@ -1063,9 +1425,11 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
         let subs = [
             (OpsSub::Adhoc, "命令台"),
             (OpsSub::Syspeek, "系统速查"),
+            (OpsSub::SysSvc, "服务 / 进程"),
             (OpsSub::Charts, "实时图表"),
             (OpsSub::K8s, "K8s 运维"),
             (OpsSub::Docker, "Docker 运维"),
+            (OpsSub::Ports, "端口维护"),
             (OpsSub::Registry, "私服运维"),
             (OpsSub::Maint, "集群维护"),
             (OpsSub::VmCache, "虚拟机缓存"),
@@ -1085,9 +1449,11 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
     match app.ops.sub.unwrap() {
         OpsSub::Adhoc => render_adhoc(app, ui),
         OpsSub::Syspeek => render_syspeek(app, ui),
+        OpsSub::SysSvc => render_sys_svc(app, ui),
         OpsSub::Charts => render_charts(app, ui),
         OpsSub::K8s => render_k8s(app, ui),
         OpsSub::Docker => render_docker(app, ui),
+        OpsSub::Ports => render_ports(app, ui),
         OpsSub::Registry => render_registry(app, ui),
         OpsSub::Maint => render_maint(app, ui),
         OpsSub::VmCache => render_vm_cache(app, ui),
@@ -1889,6 +2255,14 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
             app.ops.docker_loading.insert(format!("{mid}:images"));
             run_ops_cmd(app, &mid, "Docker 镜像列表", DOCKER_IMAGES_CMD, "ops-docker-images", 60);
         }
+        let loading_cmp = app.ops.docker_loading.contains(&format!("{mid}:compose"));
+        if ui.add_enabled(!loading_cmp, if loading_cmp { egui::Button::new("拉取中…") } else { egui::Button::new("拉取 Compose 项目") })
+            .on_hover_text("按容器标签聚合 compose 项目（v1/v2 兼容）；up/down 动作需要 docker compose v2 插件")
+            .clicked()
+        {
+            app.ops.docker_loading.insert(format!("{mid}:compose"));
+            run_ops_cmd(app, &mid, "Compose 项目列表", COMPOSE_LS_CMD, "ops-compose-ls", 60);
+        }
         if ui
             .small_button("清理 system prune")
             .on_hover_text("docker system prune -f：清理停止容器/悬空镜像/网络（不含卷）")
@@ -1940,8 +2314,8 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
     if !data.containers.is_empty() {
         ui.heading(format!("容器（{}）", data.containers.len()));
         egui::ScrollArea::vertical().id_salt("docker_ctrs").max_height(320.0).show(ui, |ui| {
-            egui::Grid::new(("docker_ctrs", mid.as_str())).num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
-                for h in ["名称", "状态", "详情", "镜像", "", ""] {
+            egui::Grid::new(("docker_ctrs", mid.as_str())).num_columns(7).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in ["名称", "状态", "详情", "镜像", "项目", "", ""] {
                     ui.label(egui::RichText::new(h).weak());
                 }
                 ui.end_row();
@@ -1957,6 +2331,11 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
                     );
                     ui.label(egui::RichText::new(c.status.as_str()).small());
                     ui.label(egui::RichText::new(c.image.as_str()).weak().small());
+                    ui.label(
+                        egui::RichText::new(if c.project.is_empty() { "-" } else { c.project.as_str() })
+                            .weak()
+                            .small(),
+                    );
                     ui.horizontal(|ui| {
                         if running {
                             if ui.small_button("停止").on_hover_text("stop").clicked() {
@@ -1970,6 +2349,77 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
                         }
                         if ui.small_button("日志").on_hover_text("最近 200 行日志").clicked() {
                             run_ops_cmd(app, &mid, &format!("日志 {}", c.name), &format!("docker logs --tail 200 '{}' 2>&1", c.name), "ops-act", 60);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        ui.separator();
+    }
+
+    if !data.compose.is_empty() || !data.compose_warn.is_empty() {
+        ui.heading(format!("Compose 项目（{}）", data.compose.len()));
+        if !data.compose_warn.is_empty() {
+            ui.label(
+                egui::RichText::new(&data.compose_warn)
+                    .color(egui::Color32::from_rgb(210, 160, 40))
+                    .small(),
+            );
+        }
+        egui::ScrollArea::vertical().id_salt("docker_compose").max_height(220.0).show(ui, |ui| {
+            egui::Grid::new(("docker_compose", mid.as_str())).num_columns(6).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in ["项目", "运行/总数", "容器", "目录", "", ""] {
+                    ui.label(egui::RichText::new(h).weak());
+                }
+                ui.end_row();
+                for p in &data.compose {
+                    ui.label(p.name.as_str());
+                    ui.label(format!("{}/{}", p.running, p.total));
+                    let cs = if p.containers.chars().count() > 40 {
+                        format!("{}…", p.containers.chars().take(40).collect::<String>())
+                    } else {
+                        p.containers.clone()
+                    };
+                    ui.label(egui::RichText::new(cs).weak().small());
+                    ui.label(egui::RichText::new(p.workdir.as_str()).weak().small());
+                    ui.horizontal(|ui| {
+                        let can_up = !p.workdir.is_empty() && !p.config_files.is_empty();
+                        if ui
+                            .add_enabled(can_up, egui::Button::new("up"))
+                            .on_hover_text("cd 目录 && docker compose -f <配置> -p 项目 up -d")
+                            .clicked()
+                        {
+                            let cmd = format!(
+                                "cd '{}' && docker compose -f '{}' -p '{}' up -d 2>&1",
+                                p.workdir, p.config_files, p.name
+                            );
+                            run_ops_cmd(app, &mid, &format!("compose up {}", p.name), &cmd, "ops-act", 300);
+                        }
+                        if ui
+                            .small_button("down")
+                            .on_hover_text("docker compose -p 项目 down：停止并删除容器与网络（数据卷保留）")
+                            .clicked()
+                        {
+                            k8s_action_tagged(
+                                app,
+                                &mid,
+                                &format!("compose down {}", p.name),
+                                &format!("docker compose -p '{}' down 2>&1", p.name),
+                                "ops-act",
+                                Some((
+                                    "Compose down".into(),
+                                    format!("将停止并删除项目「{}」的容器与网络（数据卷保留）。确认？", p.name),
+                                )),
+                            );
+                        }
+                        if ui
+                            .small_button("日志")
+                            .on_hover_text("docker compose -p 项目 logs --tail 200")
+                            .clicked()
+                        {
+                            let cmd = format!("docker compose -p '{}' logs --tail 200 2>&1", p.name);
+                            run_ops_cmd(app, &mid, &format!("compose logs {}", p.name), &cmd, "ops-act", 60);
                         }
                     });
                     ui.end_row();
@@ -1996,6 +2446,456 @@ fn render_docker(app: &mut App, ui: &mut egui::Ui) {
             });
         });
     }
+}
+
+// ---- 端口维护 ----
+
+fn port_entries<'a>(
+    a: &'a crate::steps::builtin::PortAudit,
+    kind: &str,
+) -> Vec<&'a crate::steps::builtin::PortAuditEntry> {
+    a.entries.iter().filter(|e| e.kind == kind).collect()
+}
+
+fn render_ports(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.heading("端口维护");
+        ui.label("机器：");
+        if app.ops.ports_sel.is_empty() {
+            app.ops.ports_sel = app.selected.clone().unwrap_or_default();
+        }
+        machine_combo(ui, "ports_machine", &app.state.machines, &mut app.ops.ports_sel);
+        let mid = app.ops.ports_sel.clone();
+        let loading = app.ops.ports_loading.contains(&format!("{mid}:pull"));
+        if ui
+            .add_enabled(
+                !loading,
+                if loading { egui::Button::new("拉取中…") } else { egui::Button::new("盘点") },
+            )
+            .on_hover_text("运行 setup-security.sh ports（只读）：本机 LISTEN / DNAT / K8s NodePort / NAT VM")
+            .clicked()
+        {
+            app.ops.ports_loading.insert(format!("{mid}:pull"));
+            ports_pull(app, &mid);
+        }
+    });
+    ui.separator();
+
+    let mid = app.ops.ports_sel.clone();
+
+    // ---- 放行 / 撤销（动作区在上常驻可见；盘点数据在下方占满剩余窗口高度） ----
+    ui.heading("放行 / 撤销");
+    ui.label(
+        egui::RichText::new(
+            "后端立场同「22 端口限运维网段」：firewalld active 才动 / ufw 未启用不擅自 enable / 都没有提示手工（云安全组/nftables）。\
+装机链路默认关 firewalld 的机器上\"放行\"是空操作（端口本就全开）；撤销 = 删除该端口全部来源的放行规则",
+        )
+        .weak()
+        .small(),
+    );
+    if app.ops.ports_proto.is_empty() {
+        app.ops.ports_proto = "tcp".into();
+    }
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_label("动作")
+            .selected_text(if app.ops.ports_action_add { "放行 add" } else { "撤销 remove" })
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.ops.ports_action_add, true, "放行 add");
+                ui.selectable_value(&mut app.ops.ports_action_add, false, "撤销 remove");
+            });
+        ui.label("端口：");
+        ui.add(egui::TextEdit::singleline(&mut app.ops.ports_port).desired_width(90.0).hint_text("如 8080"));
+        egui::ComboBox::from_label("协议")
+            .selected_text(app.ops.ports_proto.as_str())
+            .width(70.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.ops.ports_proto, "tcp".to_string(), "tcp");
+                ui.selectable_value(&mut app.ops.ports_proto, "udp".to_string(), "udp");
+            });
+        ui.label("来源 CIDR：");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.ops.ports_cidr)
+                .desired_width(220.0)
+                .hint_text("逗号分隔，如 192.168.122.0/24"),
+        );
+        ui.checkbox(&mut app.ops.ports_any, "全网放行");
+    });
+
+    let add = app.ops.ports_action_add;
+    let port_v = app.ops.ports_port.trim().to_string();
+    let port_ok = port_v.parse::<u32>().map(|n| (1..=65535).contains(&n)).unwrap_or(false);
+    let cidr_v = app.ops.ports_cidr.trim().to_string();
+    let cidr_ok = cidr_v.is_empty() || cidr_v.chars().all(|c| c.is_ascii_alphanumeric() || "./,".contains(c));
+    // XOR：CIDR 与「全网放行」必须二选一（都不给 / 都给都拒绝，脚本侧同样兜底）
+    let source_ok = !add || (app.ops.ports_any != cidr_v.is_empty());
+    if !port_v.is_empty() && !port_ok {
+        ui.label(
+            egui::RichText::new("端口必须是 1-65535 的数字")
+                .small()
+                .color(egui::Color32::from_rgb(220, 90, 90)),
+        );
+    }
+    if add && !source_ok {
+        ui.label(
+            egui::RichText::new("放行需要「来源 CIDR」或「全网放行」二选一")
+                .small()
+                .color(egui::Color32::from_rgb(220, 90, 90)),
+        );
+    }
+    let spec = format!("{}/{}", port_v, app.ops.ports_proto);
+    let args = if add {
+        if app.ops.ports_any {
+            format!("port add -y {} --any", spec)
+        } else {
+            format!("port add -y {} {}", spec, cidr_v)
+        }
+    } else {
+        format!("port remove -y {}", spec)
+    };
+    ui.label(
+        egui::RichText::new(format!("将执行：bash setup-security.sh {}", args))
+            .monospace()
+            .weak()
+            .small(),
+    );
+    let ready = port_ok && cidr_ok && source_ok && !mid.is_empty();
+    if ui
+        .add_enabled(ready, egui::Button::new(if add { "放行" } else { "撤销" }))
+        .clicked()
+    {
+        let title = format!("端口{} {}", if add { "放行" } else { "撤销" }, spec);
+        run_security_cmd(app, &mid, &args, &title, "ops-port-act", 120);
+    }
+
+    // ---- 盘点数据（四段合一个滚动区占满剩余高度；段内不再各自限高） ----
+    ui.separator();
+    match app.port_audit.get(&mid) {
+        None => {
+            ui.label(
+                egui::RichText::new(
+                    "（点「盘点」拉取。VM 映射、NodePort、本地服务全挤在宿主机同一层网络栈——这里看每个对外端口归谁）",
+                )
+                .weak(),
+            );
+        }
+        Some(a) => {
+            // auto_shrink(false)：占满剩余窗口高度（默认收缩模式内容少时只显示一小块）
+            egui::ScrollArea::vertical().id_salt("ports_all").auto_shrink([false, false]).show(ui, |ui| {
+                let listen = port_entries(a, "listen");
+                if !listen.is_empty() {
+                    ui.heading(format!("监听 LISTEN（{}）", listen.len()));
+                    egui::Grid::new(("ports_listen", mid.as_str())).num_columns(3).spacing([10.0, 3.0]).show(ui, |ui| {
+                        for h in ["协议", "本地地址:端口", "进程"] {
+                            ui.label(egui::RichText::new(h).weak());
+                        }
+                        ui.end_row();
+                        for e in &listen {
+                            ui.label(e.cols.first().cloned().unwrap_or_default());
+                            ui.label(e.cols.get(1).cloned().unwrap_or_default());
+                            ui.label(egui::RichText::new(e.cols.get(2).cloned().unwrap_or_default()).weak());
+                            ui.end_row();
+                        }
+                    });
+                }
+                let dnats = port_entries(a, "dnat");
+                if !dnats.is_empty() {
+                    ui.heading(format!("DNAT / 映射（{}）", dnats.len()));
+                    for e in &dnats {
+                        let rule = e.cols.first().cloned().unwrap_or_default();
+                        let rule = if rule.chars().count() > 120 {
+                            format!("{}…", rule.chars().take(120).collect::<String>())
+                        } else {
+                            rule
+                        };
+                        ui.label(egui::RichText::new(rule).monospace().small());
+                    }
+                }
+                let nps = port_entries(a, "nodeport");
+                if !nps.is_empty() {
+                    ui.heading(format!("K8s NodePort（{}）", nps.len()));
+                    egui::Grid::new(("ports_np", mid.as_str())).num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
+                        for h in ["ns/name", "port:nodePort/proto"] {
+                            ui.label(egui::RichText::new(h).weak());
+                        }
+                        ui.end_row();
+                        for e in &nps {
+                            ui.label(e.cols.first().cloned().unwrap_or_default());
+                            ui.label(e.cols.get(1).cloned().unwrap_or_default());
+                            ui.end_row();
+                        }
+                    });
+                }
+                let vms = port_entries(a, "vm");
+                if !vms.is_empty() {
+                    ui.heading(format!("NAT VM（{}）", vms.len()));
+                    egui::Grid::new(("ports_vm", mid.as_str())).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+                        for h in ["名称", "状态", "IP", "MAC"] {
+                            ui.label(egui::RichText::new(h).weak());
+                        }
+                        ui.end_row();
+                        for e in &vms {
+                            ui.label(e.cols.first().cloned().unwrap_or_default());
+                            ui.label(e.cols.get(1).cloned().unwrap_or_default());
+                            ui.label(e.cols.get(2).cloned().unwrap_or_default());
+                            ui.label(egui::RichText::new(e.cols.get(3).cloned().unwrap_or_default()).weak());
+                            ui.end_row();
+                        }
+                    });
+                }
+                if a.entries.is_empty() {
+                    ui.label(egui::RichText::new("盘点为空（各段都取不到；日志里 [warn] 有原因）").weak());
+                }
+                ui.label(
+                    egui::RichText::new(format!("盘点时间：{} · 右侧属性窗口「端口面」段同步显示", a.at))
+                        .weak()
+                        .small(),
+                );
+            });
+        }
+    }
+}
+
+// ---- 服务 / 进程 ----
+
+fn render_sys_svc(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.heading("服务 / 进程");
+        ui.separator();
+        if ui.selectable_label(app.ops.sys_svc_tab, egui::RichText::new("服务").size(15.0)).clicked() {
+            app.ops.sys_svc_tab = true;
+        }
+        if ui.selectable_label(!app.ops.sys_svc_tab, egui::RichText::new("进程").size(15.0)).clicked() {
+            app.ops.sys_svc_tab = false;
+        }
+        ui.separator();
+        ui.label("机器：");
+        if app.ops.sys_sel.is_empty() {
+            app.ops.sys_sel = app.selected.clone().unwrap_or_default();
+        }
+        machine_combo(ui, "sys_svc_machine", &app.state.machines, &mut app.ops.sys_sel);
+    });
+    ui.separator();
+    let mid = app.ops.sys_sel.clone();
+    if mid.is_empty() {
+        ui.label(egui::RichText::new("（先选择一台机器）").weak());
+        return;
+    }
+    if app.ops.sys_svc_tab {
+        render_svc_view(app, ui, &mid);
+    } else {
+        render_ps_view(app, ui, &mid);
+    }
+}
+
+/// 服务视图：清单一次拉全（毫秒级两条 systemctl），详情（status）展开三角时按需拉单服务
+fn render_svc_view(app: &mut App, ui: &mut egui::Ui, mid: &str) {
+    // 首次进入自动拉一次（k8s 区块同口径：无数据且不在拉取中）
+    let loading = app.ops.sys_loading.contains(&format!("{mid}:svc"));
+    if !app.ops.svc_data.contains_key(mid) && !loading {
+        app.ops.sys_loading.insert(format!("{mid}:svc"));
+        svc_list_pull(app, mid);
+    }
+    ui.horizontal(|ui| {
+        let count = app.ops.svc_data.get(mid).map(|v| v.len()).unwrap_or(0);
+        if count > 0 {
+            ui.heading(format!("服务（{}）", count));
+        } else {
+            ui.heading("服务");
+        }
+        ui.label("过滤：");
+        ui.add(egui::TextEdit::singleline(&mut app.ops.svc_filter).desired_width(200.0).hint_text("服务名/描述，如 ssh"));
+        if ui
+            .add_enabled(!loading, if loading { egui::Button::new("拉取中…") } else { egui::Button::new("刷新") })
+            .clicked()
+        {
+            app.ops.sys_loading.insert(format!("{mid}:svc"));
+            svc_list_pull(app, mid);
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "运行态 list-units × 自启态 list-unit-files（一次拉全）；▶ 展开看单服务 status（按需拉取）。v1 只读：start/stop/enable 等写动作暂不提供（stop sshd 会锁死运维台），需要时走命令台",
+        )
+        .weak()
+        .small(),
+    );
+
+    let Some(rows) = app.ops.svc_data.get(mid).cloned() else {
+        return;
+    };
+    let filter = app.ops.svc_filter.trim().to_lowercase();
+    let shown: Vec<&UnitRow> = rows
+        .iter()
+        .filter(|r| {
+            filter.is_empty()
+                || r.unit.to_lowercase().contains(&filter)
+                || r.desc.to_lowercase().contains(&filter)
+        })
+        .collect();
+    ui.separator();
+    // auto_shrink(false)：占满工具栏以下的剩余窗口高度（默认收缩模式内容少时只显示一小块）
+    egui::ScrollArea::vertical().id_salt("svc_rows").auto_shrink([false, false]).show(ui, |ui| {
+        if shown.is_empty() {
+            ui.label(egui::RichText::new("（无匹配服务）").weak());
+            return;
+        }
+        for r in &shown {
+            let key = format!("{mid}:{}", r.unit);
+            let opened = app.ops.svc_shown.contains(&key);
+            ui.horizontal(|ui| {
+                if ui.small_button(if opened { "▼" } else { "▶" }).clicked() {
+                    if opened {
+                        app.ops.svc_shown.remove(&key);
+                    } else {
+                        app.ops.svc_shown.insert(key.clone());
+                        // 详情按需拉：展开时没缓存才拉（详情区有「刷新状态」手动重拉）
+                        if !app.ops.svc_detail.contains_key(&key) {
+                            svc_status_fetch(app, mid, &r.unit);
+                        }
+                    }
+                }
+                ui.label(egui::RichText::new(r.unit.as_str()).monospace());
+                if r.load == "not-found" {
+                    ui.label(egui::RichText::new("not-found").color(egui::Color32::from_rgb(220, 120, 40)))
+                        .on_hover_text(
+                            "unit 文件在磁盘上不存在（被卸载/改名/启用软链残留）——别的 unit 还在引用它；\
+                             用 systemctl list-dependencies --reverse <名> 或 grep -r <名> /etc/systemd/system 找到引用后清理",
+                        );
+                }
+                let active_color = if r.active == "active" {
+                    egui::Color32::from_rgb(70, 180, 100)
+                } else if r.active == "failed" {
+                    egui::Color32::from_rgb(220, 90, 90)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.label(
+                    egui::RichText::new(if r.active == "-" { "未加载" } else { r.active.as_str() })
+                        .color(active_color),
+                );
+                if r.active != "-" {
+                    ui.label(egui::RichText::new(r.sub.as_str()).weak());
+                }
+                let en_color = match r.enabled.as_str() {
+                    "enabled" => egui::Color32::from_rgb(70, 140, 220),
+                    "disabled" => egui::Color32::GRAY,
+                    _ => egui::Color32::from_rgb(160, 150, 120),
+                };
+                ui.label(egui::RichText::new(r.enabled.as_str()).color(en_color));
+                ui.label(egui::RichText::new(r.desc.as_str()).weak());
+            });
+            if opened {
+                let detail = app.ops.svc_detail.get(&key).cloned();
+                ui.indent(key.as_str(), |ui| {
+                    match detail {
+                        Some(d) if !d.is_empty() => {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(d).monospace()).selectable(true),
+                            );
+                        }
+                        _ => {
+                            ui.label(egui::RichText::new("（status 拉取中，或无输出——详见日志面板）").weak().small());
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("刷新状态").clicked() {
+                            svc_status_fetch(app, mid, &r.unit);
+                        }
+                        if ui.small_button("日志 200 行").clicked() {
+                            run_ops_cmd(
+                                app,
+                                mid,
+                                &format!("服务日志 {}", r.unit),
+                                &format!("journalctl -u '{}' -n 200 --no-pager", r.unit),
+                                "ops-svc-logs",
+                                60,
+                            );
+                        }
+                    });
+                });
+                ui.separator();
+            }
+        }
+    });
+}
+
+/// 进程视图：top 200 按 CPU/内存排序（排序切换即重拉，ps 毫秒级）；只读
+fn render_ps_view(app: &mut App, ui: &mut egui::Ui, mid: &str) {
+    let loading = app.ops.sys_loading.contains(&format!("{mid}:ps"));
+    if !app.ops.ps_data.contains_key(mid) && !loading {
+        app.ops.sys_loading.insert(format!("{mid}:ps"));
+        ps_pull(app, mid);
+    }
+    let count = app.ops.ps_data.get(mid).map(|v| v.len()).unwrap_or(0);
+    let sort_label = if app.ops.ps_sort == "%mem" { "内存" } else { "CPU" };
+    ui.horizontal(|ui| {
+        ui.heading(format!("进程 top 200 · 按{}（{} 行）", sort_label, count));
+        if ui.small_button("按 CPU").clicked() && app.ops.ps_sort != "%cpu" {
+            app.ops.ps_sort = "%cpu".into();
+            app.ops.sys_loading.insert(format!("{mid}:ps"));
+            ps_pull(app, mid);
+        }
+        if ui.small_button("按内存").clicked() && app.ops.ps_sort != "%mem" {
+            app.ops.ps_sort = "%mem".into();
+            app.ops.sys_loading.insert(format!("{mid}:ps"));
+            ps_pull(app, mid);
+        }
+        ui.label("过滤：");
+        ui.add(egui::TextEdit::singleline(&mut app.ops.ps_filter).desired_width(180.0).hint_text("进程名/用户"));
+        if ui
+            .add_enabled(!loading, if loading { egui::Button::new("拉取中…") } else { egui::Button::new("刷新") })
+            .clicked()
+        {
+            app.ops.sys_loading.insert(format!("{mid}:ps"));
+            ps_pull(app, mid);
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "只读；只显示进程名（完整命令行可能含代理 URL 等敏感参数）——看完整列表或结束进程走命令台",
+        )
+        .weak()
+        .small(),
+    );
+    let Some(rows) = app.ops.ps_data.get(mid).cloned() else {
+        return;
+    };
+    let filter = app.ops.ps_filter.trim().to_lowercase();
+    let shown: Vec<&PsRow> = rows
+        .iter()
+        .filter(|r| {
+            filter.is_empty()
+                || r.comm.to_lowercase().contains(&filter)
+                || r.user.to_lowercase().contains(&filter)
+        })
+        .collect();
+    ui.separator();
+    egui::ScrollArea::vertical().id_salt("ps_rows").auto_shrink([false, false]).show(ui, |ui| {
+        egui::Grid::new(("ps_rows", mid)).num_columns(9).spacing([10.0, 2.0]).show(ui, |ui| {
+            for h in ["PID", "PPID", "用户", "CPU%", "MEM%", "RSS(KB)", "状态", "时长", "进程名"] {
+                ui.label(egui::RichText::new(h).weak());
+            }
+            ui.end_row();
+            for r in &shown {
+                ui.monospace(r.pid.as_str());
+                ui.label(egui::RichText::new(r.ppid.as_str()).weak().small());
+                ui.label(egui::RichText::new(r.user.as_str()).small());
+                let cpu: f32 = r.cpu.parse().unwrap_or(0.0);
+                ui.label(
+                    egui::RichText::new(r.cpu.as_str())
+                        .color(if cpu >= 50.0 { egui::Color32::from_rgb(220, 120, 40) } else { egui::Color32::GRAY })
+                        .monospace(),
+                );
+                ui.monospace(r.mem.as_str());
+                ui.label(egui::RichText::new(r.rss.as_str()).weak().small());
+                ui.label(egui::RichText::new(r.stat.as_str()).small());
+                ui.label(egui::RichText::new(r.etime.as_str()).weak().small());
+                ui.label(r.comm.as_str());
+                ui.end_row();
+            }
+        });
+    });
 }
 
 // ---- 集群维护 ----
@@ -3158,12 +4058,15 @@ mod tests {
 
     #[test]
     fn parse_docker_ps_basic() {
-        let out = "junk\n---OPS:DOCKER-PS---\nweb1|running|Up 2 hours|nginx:1.27\ndb|exited|Exited (0) 3 days ago|postgres:16\n\n";
+        let out = "junk\n---OPS:DOCKER-PS---\nweb1|running|Up 2 hours|nginx:1.27|blog\ndb|exited|Exited (0) 3 days ago|postgres:16|\n\n";
         let v = parse_docker_ps(out);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].name, "web1");
         assert_eq!(v[0].state, "running");
         assert_eq!(v[1].image, "postgres:16");
+        // 第 5 字段 = compose 项目标签；空 = 非 compose 容器
+        assert_eq!(v[0].project, "blog");
+        assert_eq!(v[1].project, "");
     }
 
     #[test]
@@ -3173,6 +4076,81 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].repo, "nginx:1.27");
         assert_eq!(v[1].size, "116MB");
+    }
+
+    #[test]
+    fn parse_compose_ls_basic() {
+        let out = "junk\n---OPS:COMPOSE---\nCOMPOSENO|插件不可用\n\
+                   proj|blog|2|3|web,api,db|/root/blog|/root/blog/docker-compose.yml\n\
+                   proj|tools|0|1|cron|/root/tools|/root/tools/compose.yaml\n\
+                   bash: docker: command not found\n";
+        let (warn, projs) = parse_compose_ls(out);
+        assert_eq!(warn.as_deref(), Some("插件不可用"));
+        assert_eq!(projs.len(), 2);
+        assert_eq!(projs[0].name, "blog");
+        assert_eq!(projs[0].running, 2);
+        assert_eq!(projs[0].total, 3);
+        assert_eq!(projs[0].containers, "web,api,db");
+        assert_eq!(projs[0].workdir, "/root/blog");
+        assert_eq!(projs[0].config_files, "/root/blog/docker-compose.yml");
+        // 按名字排序（大小写不敏感）
+        assert_eq!(projs[1].name, "tools");
+        assert_eq!(projs[1].running, 0);
+        assert_eq!(projs[1].total, 1);
+    }
+
+    #[test]
+    fn parse_svc_list_joins_units_and_files() {
+        let out = "junk\n\
+                   ---OPS:SVC-UNITS---\n\
+                   ssh.service loaded active running OpenSSH server daemon\n\
+                   docker.service loaded failed failed Docker Application Container Engine\n\
+                   user@1000.service loaded active running User Manager for UID 1000\n\
+                   ghost.service not-found inactive dead ghost.service\n\
+                   ---OPS:SVC-FILES---\n\
+                   ssh.service enabled\n\
+                   docker.service enabled\n\
+                   backup.service disabled\n\
+                   auditd.service static\n";
+        let rows = parse_svc_list(out);
+        // files ∪ units = ssh/docker/user@1000/ghost/backup/auditd 共 6 行；运行中（active）排最前
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].unit, "ssh.service");
+        let get = |n: &str| rows.iter().find(|r| r.unit == n).expect("row");
+        let ssh = get("ssh.service");
+        assert_eq!(ssh.load, "loaded");
+        assert_eq!(ssh.active, "active");
+        assert_eq!(ssh.sub, "running");
+        assert_eq!(ssh.enabled, "enabled");
+        assert_eq!(ssh.desc, "OpenSSH server daemon");
+        // not-found：unit 文件不在磁盘上（依赖引用残留），LOAD 列要透传给 UI 做标记
+        let ghost = get("ghost.service");
+        assert_eq!(ghost.load, "not-found");
+        assert_eq!(ghost.active, "inactive");
+        // 只在 unit-files 里、未加载的服务：load/active/sub = "-"，enabled 有值
+        let backup = get("backup.service");
+        assert_eq!(backup.load, "-");
+        assert_eq!(backup.active, "-");
+        assert_eq!(backup.enabled, "disabled");
+        assert_eq!(get("auditd.service").enabled, "static");
+        // 排序：active 的 2 行在最前；failed/not-found/未加载的按名字排在后
+        assert_eq!(rows.iter().take(2).all(|r| r.active == "active"), true);
+        assert_eq!(get("docker.service").active, "failed");
+    }
+
+    #[test]
+    fn parse_ps_comm_with_spaces_and_short_rows() {
+        let out = "---OPS:PS---\n\
+                   1 0 root 0.1 0.3 20480 Ss 5-03:11 systemd\n\
+                   812 1 huang 12.5 1.2 102400 Sl 2-14:03 tmux: server\n\
+                   truncated\n\n";
+        let v = parse_ps(out);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].pid, "1");
+        assert_eq!(v[0].comm, "systemd");
+        // comm 含空格：余列吸收
+        assert_eq!(v[1].comm, "tmux: server");
+        assert_eq!(v[1].cpu, "12.5");
     }
 
     #[test]

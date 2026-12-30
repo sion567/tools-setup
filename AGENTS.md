@@ -117,6 +117,13 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
   换源 30、系统配置 35、Docker 40-43、K8s 45-110、安全基线 115-131、维护 190-230、kops 240+），
   回归网在 `install_pipeline_steps_ascending_by_global_order`。
 
+## GUI 布局惯例（踩过的坑）
+
+- **子页主内容区要占满窗口**：宿主是裸 CentralPanel，没有外层滚动/填充机制；`ScrollArea` 默认
+  auto_shrink 收缩模式，内容少就缩成一小块（服务/进程、端口维护两页首版都犯过）。主列表/数据区
+  一律 `auto_shrink([false, false])` 占满剩余高度；`max_height` 只用于页面内的次级小区块。
+  动作表单（表单+按钮）放页面上方常驻、数据区在下占满（端口维护页按此重排过）。
+
 ## K8s / containerd / CNI 高频坑（这个项目已经踩过）
 
 ### 1. 镜像地址改写：先查真名，处理前缀包含，覆盖所有镜像
