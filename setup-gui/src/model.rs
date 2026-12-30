@@ -658,21 +658,13 @@ fn strip_secrets(state: &mut AppState, store: &crate::secrets::Store) {
     // 一律不落盘：直接从副本里剔除，重启后参数框为空 = 走「留空自动生成」的设计路径。
     // 创建成功的凭据已由 capture_vm_pass 自动记入 vm_created_creds（钥匙串），「记录凭据」取用不受影响。
     // 注意要在下面 `!keychain` 早退之前：这不是"加密存放"，是"参数不落盘"，与钥匙串可用性无关。
-    let reg = crate::steps::registry(&state.settings);
-    let secret_params: Vec<(&str, &str)> = reg
-        .iter()
-        .flat_map(|s| {
-            s.params
-                .iter()
-                .filter(|p| p.is_stdin_secret())
-                .map(move |p| (s.id.as_str(), p.key.as_str()))
-        })
-        .collect();
+    // （密钥参数名单与配置导出共用 crate::steps::stdin_secret_param_keys）
+    let secret_params = crate::steps::stdin_secret_param_keys(&state.settings);
     if !secret_params.is_empty() {
         for m in &mut state.machines {
             for (step_id, key) in &secret_params {
-                if let Some(p) = m.params.get_mut(*step_id) {
-                    p.remove(*key);
+                if let Some(p) = m.params.get_mut(step_id) {
+                    p.remove(key);
                 }
             }
         }

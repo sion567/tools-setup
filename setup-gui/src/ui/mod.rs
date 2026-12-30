@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod batch;
+pub mod config_transfer;
 pub mod highlight;
 pub mod history;
 pub mod k8s_mgmt;
@@ -771,6 +772,7 @@ pub(crate) fn draw_dialogs(app: &mut App, ctx: &egui::Context) {
     netplan_dialog(app, ctx);
     net_guard_dialog(app, ctx);
     first_config_dialog(app, ctx);
+    config_transfer::export_dialog(app, ctx);
     kvm::console_window(app, ctx);
     kvm::clone_dialog(app, ctx);
     kvm::cred_dialog(app, ctx);

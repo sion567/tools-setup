@@ -67,6 +67,7 @@ fn param_k8s_series(help: &str) -> ParamDef {
         label: "K8s 大版本".into(),
         ptype: ParamType::Select { options },
         help: help.into(),
+        visible_if: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn param_kops_series(help: &str) -> ParamDef {
         label: "目标系列（留当前系列=补丁升级）".into(),
         ptype: ParamType::Select { options },
         help: help.into(),
+        visible_if: None,
     }
 }
 pub const NATIVE_JOIN_WORKER: &str = "join-worker";
@@ -987,7 +989,10 @@ pub fn builtin_steps() -> Vec<StepDef> {
                     &[("1", "阿里云"), ("2", "清华 TUNA"), ("3", "中科大"), ("custom", "自定义域名")],
                     0,
                 ),
-                ParamDef::text("custom_host", "自定义域名", "", None, false),
+                // 仅在镜像下拉选「自定义域名」时显示：选编号镜像时 custom_host
+                // 根本不生效（specialize 只在 mirror=custom 时读它），藏着才不误导
+                ParamDef::text("custom_host", "自定义域名", "", None, false)
+                    .visible_if("mirror", "custom"),
                 ParamDef::checkbox("restore_official", "恢复官方源（仅 deb 系）", false, "")
                     .with_help("RHEL 系脚本不支持 CLI 恢复官方源"),
             ],
@@ -3074,6 +3079,32 @@ mod tests {
             wins.windows(2).all(|w| w[0] < w[1]),
             "install pipeline must ascend by global order (queue runs in this order): {wins:?}"
         );
+    }
+
+    // 换源卡参数联动：custom_host 仅在镜像下拉选「自定义域名」时显示。
+    // specialize_params 只在 mirror=custom 时读 custom_host——UI 藏/显必须与执行语义一致，
+    // 否则就是"选了阿里云、自定义框填了中科大、看不出谁生效"的误导
+    #[test]
+    fn mirror_custom_host_visibility_follows_mirror_select() {
+        let step = builtin_steps().into_iter().find(|s| s.id == "mirror").expect("mirror registered");
+        let ch = step.params.iter().find(|p| p.key == "custom_host").expect("custom_host param");
+        assert_eq!(
+            ch.visible_if,
+            Some(("mirror".to_string(), "custom".to_string())),
+            "linkage declared on the param"
+        );
+        let mirror_sel = step.params.iter().find(|p| p.key == "mirror").expect("mirror select");
+        assert!(mirror_sel.visible_if.is_none(), "the select itself is always shown");
+
+        use std::collections::BTreeMap;
+        let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("mirror".to_string(), "1".to_string());
+        assert!(!ch.is_visible(&p), "阿里云 selected: custom box hidden");
+        p.insert("mirror".to_string(), "3".to_string());
+        assert!(!ch.is_visible(&p), "中科大 selected: custom box hidden");
+        p.insert("mirror".to_string(), "custom".to_string());
+        assert!(ch.is_visible(&p), "custom selected: custom box shown");
+        assert!(mirror_sel.is_visible(&p), "unconditional params always visible");
     }
 
     // 时间同步步骤: 命令拼装（空 servers 不出 -S）、与 setup-time.sh 的契约对得上

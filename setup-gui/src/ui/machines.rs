@@ -64,6 +64,19 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
                     })
                     .response
                     .on_hover_text("把机器清单与探测现状导出成台账文件（现状 = 最近一次探测）");
+                    ui.menu_button("配置", |ui| {
+                        if ui.button("导出配置…（勾选机器）").clicked() {
+                            app.config_export = Some(crate::ui::config_transfer::ExportDlg::new());
+                        }
+                        if ui.button("导入配置…（合并）").clicked() {
+                            crate::ui::config_transfer::import_config(app);
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "把勾选的机器（自动带跳板机/分组，VM 凭据标记）导出成单个 JSON，\
+                         换电脑/出差带配置用；导入按 id 合并。密码与任务历史不随包",
+                    );
                     if ui.small_button("首配命令").on_hover_text("无 DHCP 机器的物理控制台首配").clicked() {
                         app.first_cfg = Some(crate::app::FirstConfig {
                             iface: String::new(),

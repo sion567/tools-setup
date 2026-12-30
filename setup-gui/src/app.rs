@@ -369,6 +369,8 @@ pub(crate) struct App {
     pub confirm: Option<ConfirmDialog>,
     pub netplan: Option<NetplanDialog>,
     pub first_cfg: Option<FirstConfig>,
+    /// 配置导出勾选对话框（台账菜单「导出配置」打开）
+    pub config_export: Option<crate::ui::config_transfer::ExportDlg>,
     /// 预检通过（清理后）待执行的步骤
     pub pending_step: Option<(String, String)>,
 
@@ -606,6 +608,7 @@ impl App {
             confirm: None,
             netplan: None,
             first_cfg: None,
+            config_export: None,
             pending_step: None,
             wizard: Default::default(),
             k8sm: Default::default(),

@@ -168,7 +168,7 @@ fn parse_param(p: CustomParamToml) -> Result<ParamDef> {
         "checkbox" => ParamType::Checkbox { default: value_to_string(&p.default) == "true", flag: p.flag.clone() },
         other => anyhow::bail!("未知参数类型: {other}"),
     };
-    Ok(ParamDef { key: p.key, label: p.label, ptype, help: p.help })
+    Ok(ParamDef { key: p.key, label: p.label, ptype, help: p.help, visible_if: None })
 }
 
 fn parse_step(t: CustomStepToml) -> Result<StepDef> {

@@ -24,6 +24,20 @@ pub fn find_step<'a>(reg: &'a [StepDef], id: &str) -> Option<&'a StepDef> {
     reg.iter().find(|s| s.id == id)
 }
 
+/// 全注册表里标记为密钥（via_stdin）的 (step_id, param_key) 列表。
+/// 两处脱敏共用：state.json 落盘（model::strip_secrets）与配置导出（config_io::build_export）。
+pub fn stdin_secret_param_keys(settings: &Settings) -> Vec<(String, String)> {
+    registry(settings)
+        .iter()
+        .flat_map(|s| {
+            s.params
+                .iter()
+                .filter(|p| p.is_stdin_secret())
+                .map(move |p| (s.id.clone(), p.key.clone()))
+        })
+        .collect()
+}
+
 /// 按组收集步骤 id：组按 `StepGroupDef.order` 排，组内步骤按全局 `order` 排。
 /// 过滤（families/roles/bk-*/非基础 kvm-*）由调用方传入谓词，注册表不做机器相关判断。
 /// 返回 owned String 而非引用，避免渲染阶段与 `step_card(&mut App, …)` 的借用冲突。

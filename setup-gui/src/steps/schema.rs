@@ -27,6 +27,12 @@ pub struct ParamDef {
     pub label: String,
     pub ptype: ParamType,
     pub help: String,
+    /// 渲染联动：仅当同卡片另一参数的值等于给定值时才显示输入行。
+    /// None = 恒显示。只影响 UI 呈现，保存与执行语义不变——隐藏参数的值仍在参数表里，
+    /// 命中条件时（command_for / specialize）才被真正取用。
+    /// 典型：mirror 的 custom_host 仅在 mirror=custom 时显示（选了编号镜像时
+    /// 自定义框有值也不生效，藏着它才不会误导）。
+    pub visible_if: Option<(String, String)>,
 }
 
 impl ParamDef {
@@ -41,6 +47,19 @@ impl ParamDef {
                 via_stdin: None,
             },
             help: String::new(),
+            visible_if: None,
+        }
+    }
+    /// 渲染联动：声明「仅当参数 key 的值等于 value 时显示本参数」（见字段注释）
+    pub fn visible_if(mut self, key: &str, value: &str) -> Self {
+        self.visible_if = Some((key.into(), value.into()));
+        self
+    }
+    /// 该参数在当前参数表下是否应显示（wizard 渲染循环据此跳过整行）
+    pub fn is_visible(&self, params: &std::collections::BTreeMap<String, String>) -> bool {
+        match &self.visible_if {
+            None => true,
+            Some((k, v)) => params.get(k).map(|x| x == v).unwrap_or(false),
         }
     }
     /// 把该参数标记为密钥：值经 stdin 传给脚本，命令行上只留 flag（见 ParamType::Text）
@@ -62,6 +81,7 @@ impl ParamDef {
             label: label.into(),
             ptype: ParamType::Select { options: opts },
             help: String::new(),
+            visible_if: None,
         }
         .with_default_idx(default_idx)
     }
@@ -80,6 +100,7 @@ impl ParamDef {
             label: label.into(),
             ptype: ParamType::Checkbox { default, flag: flag.into() },
             help: String::new(),
+            visible_if: None,
         }
     }
     pub fn with_help(mut self, help: &str) -> Self {
@@ -98,6 +119,28 @@ impl ParamDef {
             }
         }
     }
+    /// 参数输入框的占位提示：help 第一句的短形态。
+    /// help 是悬停说明（经常上百字），240px 宽的输入框只能放约 17 个汉字——
+    /// 整段塞进 hint_text 会被剪得看不懂（登录密码/云镜像 URL/ISO 路径等全部如此）。
+    /// 规则：截到第一个句读符（。；，（ 或换行），超 16 字再截断加 …；
+    /// 完整 help 由渲染端挂悬停，占位只负责"这个框填什么"的最短提示。
+    pub fn short_hint(&self) -> String {
+        short_hint(&self.help)
+    }
+}
+
+/// help → 输入框占位提示（见 ParamDef::short_hint 注释）
+pub fn short_hint(help: &str) -> String {
+    if help.is_empty() {
+        return String::new();
+    }
+    let cut = help.find(['。', '；', '，', '（', '\n']).unwrap_or(help.len());
+    let mut s = help[..cut].trim_end().to_string();
+    const MAX: usize = 16;
+    if s.chars().count() > MAX {
+        s = s.chars().take(MAX - 1).collect::<String>() + "…";
+    }
+    s
 }
 
 /// 特殊能力标签（由执行器/向导识别）
@@ -498,5 +541,27 @@ mod tests {
             wrap_final("bash x.sh docker 1", true, true),
             "DEBUG=1 sudo -S -p '' -E bash x.sh docker 1"
         );
+    }
+
+    // 占位提示 = help 第一句的短形态：240px 输入框只放得下约 17 个汉字，
+    // 整段 help 塞 hint_text 会被剪得看不懂（登录密码/云镜像 URL 等 93 个框全部如此）
+    #[test]
+    fn short_hint_takes_first_clause_and_caps_length() {
+        assert_eq!(short_hint(""), "");
+        // 登录密码：第一句就是"填什么"的答案
+        assert_eq!(
+            short_hint("留空=自动生成。密码不经过命令行、也不写进日志；创建完成后在清单该 VM 的「记录凭据」里查看"),
+            "留空=自动生成"
+        );
+        // 截在逗号：网段参数的第一小节是格式本身
+        assert_eq!(
+            short_hint("网关=网段+1，DHCP=网段+2 ~ 广播-1（可留空自定义起止）"),
+            "网关=网段+1"
+        );
+        // 第一句超 16 字 → 截断加 …（不悬停时也认得出是省略）
+        let long = short_hint("执行「列出可用 os-variant」后此参数变下拉框（候选=本机真实可用值）");
+        assert!(long.chars().count() <= 16 && long.ends_with('…'), "got: {long}");
+        // 无句读符的短 help 原样保留
+        assert_eq!(short_hint("必填"), "必填");
     }
 }

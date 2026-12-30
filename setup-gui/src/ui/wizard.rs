@@ -636,7 +636,16 @@ pub(crate) fn step_card_batched(
                     .spacing([8.0, 3.0])
                     .show(ui, |ui| {
                         for p in &step.params {
-                            ui.label(&p.label);
+                            // 渲染联动：visible_if 不满足的参数整行不画（值仍留在参数表，
+                            // 命中条件时执行语义不变——如 mirror=custom 才显示自定义域名框）
+                            if !p.is_visible(&params) {
+                                continue;
+                            }
+                            // 标签悬停也给完整 help：占位短提示看不够时，鼠标移过来就能看全
+                            let lab = ui.label(&p.label);
+                            if !p.help.is_empty() {
+                                lab.on_hover_text(&p.help);
+                            }
                             let mut val = params.get(&p.key).cloned().unwrap_or_default();
                             // 未设置过（空）的参数 → 带入动态默认
                             // （如 VM 登录用户 = 宿主机登录账号、桥接网卡 = 探测到的默认路由网卡）；
@@ -766,12 +775,15 @@ pub(crate) fn step_card_batched(
                                         .response
                                         .on_hover_text(hover);
                                     } else {
-                                        let mut fe = egui::TextEdit::singleline(&mut val)
-                                            .desired_width(240.0);
+                                        // 占位只放 help 第一句的短形态（整段 help 240px 只能
+                                        // 放约 17 个汉字，会被剪得看不懂）；完整说明挂输入框悬停
+                                        let fe = egui::TextEdit::singleline(&mut val)
+                                            .desired_width(240.0)
+                                            .hint_text(p.short_hint());
+                                        let resp = ui.add(fe);
                                         if !p.help.is_empty() {
-                                            fe = fe.hint_text(&p.help);
+                                            resp.on_hover_text(&p.help);
                                         }
-                                        ui.add(fe);
                                     }
                                     if let Some(px) = prefix {
                                         ui.label(egui::RichText::new(format!("(前缀 {px})")).weak().small());
@@ -838,7 +850,12 @@ pub(crate) fn step_card_batched(
                                 }
                                 ParamType::Checkbox { flag, .. } => {
                                     let mut b = val == "true";
-                                    ui.checkbox(&mut b, flag);
+                                    let resp = ui.checkbox(&mut b, flag);
+                                    // checkbox 的 help 此前完全不渲染（Text 走占位、Select 走
+                                    // ComboBox 悬停，唯独它哪里都没有）——补挂悬停
+                                    if !p.help.is_empty() {
+                                        resp.on_hover_text(&p.help);
+                                    }
                                     val = if b { "true".into() } else { "false".into() };
                                 }
                             }
