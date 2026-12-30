@@ -74,7 +74,7 @@ sudo bash kvm-setup.sh create -n vm1 --cloud
 ## 三、输出契约
 
 - 状态打标：`[STATUS] ok|changed|skipped|failed`（行首，取最后一次出现）；未打标时按退出码兜底（0=ok）。`changed` / `skipped` 都按成功语义推进连跑队列。
-- 结构化输出：`kvm-setup.sh inventory` 用 `---END---` 定界、`oslist` 用 `---OSIDS---` 定界；凭据通过 `---RESULT-BEGIN---` 结果块回传。
+- 结构化输出：`kvm-setup.sh inventory` 用 `---END---` 定界、`oslist` 用 `---OSIDS---` 定界、`setup-security.sh ports` 用 `---PORTS---` 定界（`---END---` 收尾缺失即视为截断丢弃）；凭据通过 `---RESULT-BEGIN---` 结果块回传。
 - 关键失败诊断：`kubeadm init` 失败保留 `dump_kube_init_diag()` 输出；`verify_containerd_cri` 失败保留 plugins/config/journal。
 
 ### 标准重试模块
@@ -381,6 +381,9 @@ SECEOF
 sudo bash setup-security.sh keys revoke [-u alice] ops-zhangsan-laptop   # 备份→只删匹配行→复核
 sudo bash setup-security.sh breakglass -a 10.0.9.0/24,192.168.122.1 -y   # [--pass-stdin 从 stdin 读口令]
 sudo bash setup-security.sh firewall 192.168.122.0/24,10.0.9.0/24 -y     # 22 端口限运维网段
+sudo bash setup-security.sh port add 8080/tcp 192.168.122.0/24 -y        # 放行端口（限源；--any=全网放行，22 被拒绝）
+sudo bash setup-security.sh port remove 8080/tcp -y                       # 撤销该端口全部来源的放行规则
+sudo bash setup-security.sh ports                                         # 只读盘点：LISTEN / DNAT / K8s NodePort / NAT VM
 sudo bash setup-security.sh auditd -y                                     # 公钥/账号改写监控
 sudo bash setup-security.sh logship 10.0.9.60 [514] [--tcp] -y            # 认证日志实时外送
 sudo bash setup-security.sh audit     # 只读：表 A 核对 + 公钥指纹盘点（表 B 材料）
@@ -400,6 +403,13 @@ sudo bash setup-security.sh status
   双人保管、90 天轮换、半年开箱演练。
 - `firewall` 只在 firewalld 已 active 时动 firewalld（K8s 装机链路默认关它，先装机后收口）；
   ufw 未启用时不擅自 enable。
+- `port` 与 `firewall` 同后端立场（firewalld active 才动 / ufw 未启用不擅自 enable / 都没有提示手工
+  云安全组或 nftables），不程序化写 iptables/nftables；幂等打标：已存在 → `[STATUS] skipped`、
+  有增删 → `[STATUS] changed`，撤销会删掉该端口**全部来源**的放行规则（其背后的服务可能随之不可达）。
+  `port add` 缺来源网段必须显式 `--any` 才全网放行；22 端口 `--any` 直接拒绝（22 归 `firewall` 限源管）。
+- `ports` 盘点只读：本机 LISTEN（tcp/udp + 进程）、DNAT/REDIRECT 规则（iptables 或 nft 二选一探测）、
+  K8s NodePort（有 kubectl 凭据才查，NO_PROXY 覆盖集群网段）、NAT VM（有 virsh 才列）；任一段取不到
+  只 [warn] + 空段（"没有"和"失败"是两回事），`---PORTS---` 块供 GUI 解析、显示在属性窗口「端口面」段。
 - deb 系 PAM 走 pam-configs profile（`/usr/share/pam-configs/setup-security-*`）+ `pam-auth-update --package`，
   手改 common-* 会被重建冲掉；RHEL 系 faillock 走 `authselect enable-feature with-faillock`，
   pwhistory 直插当前栈文件（下次 `authselect apply-changes` 会冲掉，重跑本命令恢复）。

@@ -37,7 +37,7 @@ fi
 # ============================================================
 set -Eeuo pipefail
 
-VERSION="1.0"
+VERSION="1.1"
 
 if [ "${DEBUG:-0}" = "1" ]; then
     set -x
@@ -431,6 +431,10 @@ trap 'on_error $? "$BASH_COMMAND" "$LINENO"' ERR
 
 need_root() { [ "$(id -u)" -eq 0 ] || die "Must run as root: sudo bash $0 $*"; }
 
+have() { # have CMD —— 存在性检查：command -v 的输出被 $() 吞掉，不写 >/dev/null（log-gaps swallow 棘轮）
+    [ -n "$(command -v "$1")" ]
+}
+
 usage() {
     echo "setup-security.sh v$VERSION"
     cat <<'EOF'
@@ -452,6 +456,12 @@ Actions:
                                           without it a random password is generated and
                                           printed once
   firewall CIDR[,CIDR...] [-y]            restrict ssh(22) to the given source cidrs
+  port add <p[/proto]> <CIDR[,..]|--any> [-y]
+                                          open a port on firewalld/ufw restricted to the
+                                          listed sources (--any = everywhere; never for 22)
+  port remove <p[/proto>] [-y]            remove every allow rule for that port/proto
+  ports                                   read-only: exposure inventory (listeners, DNAT,
+                                          K8s NodePort, NAT VMs) as a ---PORTS--- block
   auditd [-y]                              auditd watches for authorized_keys / account
                                           / sshd_config changes
   logship <server> [port] [--tcp] [-y]    ship auth logs to a central rsyslog server
@@ -1397,6 +1407,257 @@ do_firewall() { # firewall CIDR[,CIDR...] [-y]（手工解析：-y 放在网段�
     echo "[STATUS] ok"
 }
 
+# ---------- port（放行/撤销，与 firewall 同族：firewalld rich rule / ufw，绝不擅自拉起） ----------
+
+do_port() { # port add <port[/proto]> <CIDR[,..]|--any> [-y] | port remove <port[/proto]> [-y]
+            # 手工解析：-y/--any 位置无关（与 do_firewall 同风格）
+    need_root "$@"
+    local action spec port proto any=0 cidrs="" src_desc="" qout added existing uout c fam rule s
+    local changed=0
+    local -a pos=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) ASSUME=1 ;;
+            --any) any=1 ;;
+            -h|--help) usage; exit 0 ;;
+            --) shift; pos+=("$@"); break ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+    set -- ${pos[@]+"${pos[@]}"}
+    action=${1:-}
+    spec=${2:-}
+    [ "$action" = add ] || [ "$action" = remove ] \
+        || die "usage: port add <port[/proto]> <cidr[,..]|--any> | port remove <port[/proto]>   e.g. port add 8080/tcp 192.168.122.0/24"
+    [ -n "$spec" ] || die "usage: port $action <port[/proto]> [...]   e.g. port add 8080/tcp 192.168.122.0/24"
+    port=${spec%%/*}
+    proto=tcp
+    case "$spec" in */*) proto=${spec#*/} ;; esac
+    case "$proto" in tcp|udp) ;; *) die "bad protocol in '$spec' (tcp|udp)" ;; esac
+    case "$port" in ''|*[!0-9]*) die "bad port in '$spec' (expected e.g. 8080 or 53/udp)" ;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "port out of range in '$spec' (1-65535)"
+
+    if [ "$action" = add ]; then
+        local rest=""
+        shift 2
+        while [ $# -gt 0 ]; do
+            rest="${rest:+$rest,}$1"
+            shift
+        done
+        if [ -n "$rest" ] && [ "$any" -eq 1 ]; then
+            die "give a CIDR list or --any, not both"
+        fi
+        if [ -n "$rest" ]; then
+            # $() 里报错不中止主流程：validate 失败必须显式 return（do_firewall 同款）
+            cidrs=$(validate_cidr_list "$rest") || return 1
+        elif [ "$any" -ne 1 ]; then
+            die "port add needs a source CIDR list or --any - restrict sources whenever you can"
+        fi
+        if [ "$any" -eq 1 ] && [ "$port" = 22 ]; then
+            die "port 22 is baseline-managed by the 'firewall' action (source-restricted) - use: firewall <cidr,...>"
+        fi
+        if [ -n "$cidrs" ]; then src_desc="from: $cidrs"; else src_desc="everywhere"; fi
+        confirm_or_die "allow ${proto}/${port} ${src_desc} on firewalld/ufw (inactive backends stay untouched)"
+    else
+        if [ "$any" -eq 1 ] || [ "$#" -gt 2 ]; then
+            die "port remove takes no source arguments (it drops every allow rule for ${proto}/${port})"
+        fi
+        confirm_or_die "remove every allow rule for ${proto}/${port} from firewalld/ufw (services behind it may become unreachable)"
+    fi
+
+    # firewalld active 判定不写 >/dev/null（log-gaps swallow 棘轮）：--state 输出进变量、看退出码
+    # （与 do_firewall 的 rc 语义一致：active=rc 0，inactive/未运行=非 0；缺省 1 = 工具不存在）
+    local fw_state="" fw_rc=1
+    if have firewall-cmd; then
+        if fw_state=$(firewall-cmd --state 2>&1); then
+            fw_rc=0
+        else
+            fw_rc=$?
+        fi
+    fi
+
+    if [ "$fw_rc" -eq 0 ]; then
+        # firewalld 是 active 才动——init 步骤默认关 firewalld（K8s 装机铺路），这里绝不擅自拉起
+        if [ "$action" = add ]; then
+            local -a rules=()
+            if [ -n "$cidrs" ]; then
+                # shellcheck disable=SC2086
+                for c in $cidrs; do
+                    case "$c" in *:*) fam="ipv6" ;; *) fam="ipv4" ;; esac
+                    rules+=("rule family=\"$fam\" source address=\"$c\" port port=\"$port\" protocol=\"$proto\" accept")
+                done
+            else
+                # --any：不带 family/source 段，对 zone 内全部来源生效
+                rules+=("rule port port=\"$port\" protocol=\"$proto\" accept")
+            fi
+            for rule in "${rules[@]}"; do
+                # --query-rich-rule：规则不存在时 rc 1；真报错也走 add 分支，由 add 失败兜底报错
+                if qout=$(firewall-cmd --permanent --query-rich-rule="$rule" 2>&1) && [ "$qout" = "yes" ]; then
+                    log_info "rich rule already present, skip"
+                else
+                    log_cmd "rich-rule add [$rule]" firewall-cmd --permanent --add-rich-rule="$rule" \
+                        || die "firewalld add-rich-rule failed - check 'firewall-cmd --list-all'"
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then
+                log_cmd "firewalld reload" firewall-cmd --reload \
+                    || die "firewalld reload failed - check 'firewall-cmd --list-all' before closing this session"
+                echo "[ok] firewalld: ${proto}/${port} now allowed (${src_desc})"
+            else
+                echo "[ok] firewalld: ${proto}/${port} already allowed - nothing to do"
+            fi
+        else
+            existing=$(firewall-cmd --permanent --list-rich-rules 2>&1) || existing=""
+            # 端口+协议匹配、来源不限：rich rule 文本里的 port port="<p>" protocol="<proto>"
+            while IFS= read -r rule; do
+                [ -n "$rule" ] || continue
+                log_cmd "rich-rule remove" firewall-cmd --permanent --remove-rich-rule="$rule" \
+                    || die "firewalld remove-rich-rule failed for: $rule"
+                changed=1
+            done < <(printf '%s\n' "$existing" | grep -F -- "port port=\"$port\" protocol=\"$proto\"")
+            if [ "$changed" -eq 1 ]; then
+                log_cmd "firewalld reload" firewall-cmd --reload \
+                    || die "firewalld reload failed - check 'firewall-cmd --list-all' before closing this session"
+                echo "[ok] firewalld: every allow rule for ${proto}/${port} removed"
+            else
+                echo "[ok] firewalld: no rich rule matches ${proto}/${port} - nothing to do"
+            fi
+        fi
+        if [ "$changed" -eq 1 ]; then echo "[STATUS] changed"; else echo "[STATUS] skipped"; fi
+
+    elif have ufw; then
+        uout=$(ufw status 2>&1) || uout=""
+        if ! printf '%s\n' "$uout" | grep -q "Status: active"; then
+            die "ufw is inactive - enabling it with default-deny may cut other ports; enable it manually first, then re-run"
+        fi
+        # show added 是幂等检查的真源；老 ufw 不支持该子命令时退化为"靠 ufw 自身的 skip"
+        added=$(ufw show added 2>&1) || added=""
+        if [ "$action" = add ]; then
+            local -a specs=()
+            if [ -n "$cidrs" ]; then
+                # shellcheck disable=SC2086
+                for c in $cidrs; do
+                    specs+=("allow from $c to any port $port proto $proto")
+                done
+            else
+                specs+=("allow $port/$proto")
+            fi
+            for s in "${specs[@]}"; do
+                # 幂等：ufw show added 逐字比对（do_firewall 的 ufw 分支没做这个检查，这里补上）
+                if printf '%s\n' "$added" | grep -Fqx "ufw $s"; then
+                    log_info "ufw rule already present, skip: ufw $s"
+                else
+                    # shellcheck disable=SC2086  # 规则串按词拆给 ufw
+                    log_cmd "ufw $s" ufw $s || die "ufw failed for: ufw $s"
+                    changed=1
+                fi
+            done
+            if [ "$changed" -eq 1 ]; then
+                echo "[ok] ufw: ${proto}/${port} now allowed (${src_desc})"
+            else
+                echo "[ok] ufw: ${proto}/${port} already allowed - nothing to do"
+            fi
+        else
+            # 该端口的规则行 = "ufw allow <p>/<proto>" 或 "ufw allow from <c> to any port <p> proto <proto>"
+            # \$ 锚定行尾，防 80/8080 子串误匹配
+            while IFS= read -r s; do
+                [ -n "$s" ] || continue
+                s=${s#ufw }
+                # shellcheck disable=SC2086  # 规则串按词拆给 ufw delete
+                log_cmd "ufw delete" ufw --force delete $s || die "ufw delete failed for: $s"
+                changed=1
+            done < <(printf '%s\n' "$added" | grep -E "allow ${port}/${proto}\$|to any port ${port} proto ${proto}\$")
+            if [ "$changed" -eq 1 ]; then
+                echo "[ok] ufw: every allow rule for ${proto}/${port} removed"
+            else
+                echo "[ok] ufw: no allow rule matches ${proto}/${port} - nothing to do"
+            fi
+        fi
+        if [ "$changed" -eq 1 ]; then echo "[STATUS] changed"; else echo "[STATUS] skipped"; fi
+
+    else
+        die "neither firewalld nor ufw found - apply the ${proto}/${port} allow rule in your cloud security group / nftables manually${fw_state:+ (firewalld probe: $fw_state)}"
+    fi
+}
+
+# ---------- ports（只读端口面盘点） ----------
+# 降级契约与 kvm-setup.sh do_inventory 同口径：任一段取不到只 [warn] + 空段，整份盘点不失败——
+# "没有"和"失败"是两回事。GUI 解析 ---PORTS--- 与 ---END--- 之间的 kind|key|val 行，
+# 缺 ---END--- 视为输出截断、整体丢弃。全程零新增 >/dev/null 与 || true（log-gaps 坏指标棘轮），
+# 探测失败一律 2>&1 捕获后 log_warn（诊断见 AGENTS.md §给脚本加诊断）。
+
+do_ports() {
+    need_root
+    local out names vm state mac ip line
+    echo "port exposure audit (read-only): listeners / DNAT / K8s NodePort / NAT VMs"
+    echo "---PORTS---"
+
+    # ---- 本机监听（tcp/udp 各查一次，列布局一致：State Recv-Q Send-Q Local Peer Process） ----
+    if have ss; then
+        out=$(ss -H -lntp 2>&1) || { log_warn "ss -lntp failed: $out"; out=""; }
+        printf '%s\n' "$out" | awk '{ n=split($0,a,"\""); printf "listen|tcp|%s|%s\n", $4, (n>=2?a[2]:"") }'
+        out=$(ss -H -lnup 2>&1) || { log_warn "ss -lnup failed: $out"; out=""; }
+        printf '%s\n' "$out" | awk '{ n=split($0,a,"\""); printf "listen|udp|%s|%s\n", $4, (n>=2?a[2]:"") }'
+    else
+        log_warn "ss not found - listen section skipped"
+    fi
+
+    # ---- 已有入向映射（-j DNAT/REDIRECT；libvirt 的 MASQUERADE 是出向 SNAT，不列） ----
+    if have iptables; then
+        out=$(iptables -t nat -S 2>&1) || { log_warn "iptables -t nat -S failed: $out"; out=""; }
+        printf '%s\n' "$out" | awk '/-j (DNAT|REDIRECT)/ {print "dnat|" $0}'
+    elif have nft; then
+        out=$(nft list ruleset 2>&1) || { log_warn "nft list ruleset failed: $out"; out=""; }
+        printf '%s\n' "$out" | sed 's/^[[:space:]]*//' \
+            | awk '/dnat|redirect/ && $1 !~ /^(table|chain|#|})/ {print "dnat|" $0}'
+    else
+        log_warn "neither iptables nor nft found - DNAT section skipped"
+    fi
+
+    # ---- K8s NodePort（kube-proxy 把它们开在本机所有接口上，和本地服务抢同一层网络栈） ----
+    if have kubectl; then
+        if [ -z "${KUBECONFIG:-}" ] && [ ! -f /etc/kubernetes/admin.conf ]; then
+            log_warn "kubectl found but no credentials (no KUBECONFIG, no /etc/kubernetes/admin.conf) - NodePort section skipped"
+        else
+            # kubectl 是 Go 工具，直连 apiserver：NO_PROXY 必须覆盖集群网段（同 k8s-ops.sh setup_kube）
+            local np="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.svc,.cluster.local"
+            export no_proxy="$np" NO_PROXY="$np"
+            [ -n "${KUBECONFIG:-}" ] || export KUBECONFIG=/etc/kubernetes/admin.conf
+            out=$(kubectl --request-timeout=10s get svc -A \
+                    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,TYPE:.spec.type,PORTS:.spec.ports[*].port,NODEPORT:.spec.ports[*].nodePort,PROTO:.spec.ports[*].protocol' 2>&1) \
+                || { log_warn "kubectl get svc failed: $out"; out=""; }
+            # 列: NS NAME TYPE PORTS NODEPORT PROTO（-A 自动前置命名空间列）；多端口逗号连在同一字段
+            printf '%s\n' "$out" | awk -F'  +' '$3 == "NodePort" { print "nodeport|" $1 "/" $2 "|" $5 ":" $4 "/" $6 }'
+        fi
+    else
+        log_warn "kubectl not found - NodePort section skipped"
+    fi
+
+    # ---- NAT VM（domifaddr 与 kvm-setup.sh inventory 同口径） ----
+    if have virsh; then
+        names=$(virsh list --all --name 2>&1) \
+            || { log_warn "'virsh list' failed (libvirt not running?) - VM section left empty"; names=""; }
+        while IFS= read -r vm; do
+            [ -n "$vm" ] || continue
+            state=$(virsh domstate "$vm" 2>&1) || state=unknown
+            mac=""; ip=""
+            if line=$(virsh domifaddr "$vm" 2>&1 | awk '/ipv4/ {print $2, $4; exit}'); then
+                # shellcheck disable=SC2086
+                read -r mac ip <<< "$line"
+            fi
+            printf 'vm|%s|%s|%s|%s\n' "$vm" "$state" "$ip" "$mac"
+        done < <(printf '%s\n' "$names")
+    else
+        log_warn "virsh not found - KVM VM section skipped"
+    fi
+
+    echo "---END---"
+    echo "[ok] port exposure audit finished (parsed table shows up in the GUI properties panel)"
+    echo "[STATUS] ok"
+}
+
 # ---------- auditd ----------
 
 do_auditd() { # auditd [-y]
@@ -1738,6 +1999,8 @@ main() {
         keys)       shift; do_keys "$@" ;;
         breakglass) shift; do_breakglass "$@" ;;
         firewall)   shift; do_firewall "$@" ;;
+        port)       shift; do_port "$@" ;;
+        ports)      do_ports ;;
         auditd)     shift; do_auditd "$@" ;;
         logship)    shift; do_logship "$@" ;;
         audit)      do_audit ;;

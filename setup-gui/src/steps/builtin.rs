@@ -417,6 +417,63 @@ fn provider_name(host: &str) -> &'static str {
     "国内源"
 }
 
+/// ---PORTS--- 段标记（与 setup-security.sh 的 `ports` 子命令对应；---END--- 是全局收尾守卫）
+pub const PORTS_BEGIN: &str = "---PORTS---";
+
+/// sec-ports 盘点的一行（setup-security.sh `ports` 子命令的 ---PORTS--- 块）
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortAuditEntry {
+    /// 行类型：listen / dnat / nodeport / vm（脚本新增段时 GUI 原样透传）
+    pub kind: String,
+    /// kind 之后按 | 切出的字段；展示方式由渲染侧按 kind 决定
+    pub cols: Vec<String>,
+}
+
+/// 一次 sec-ports 盘点的完整结果（易变数据：只进内存缓存，不落 state.json）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PortAudit {
+    /// 采集时间（本地可读格式）
+    pub at: String,
+    pub entries: Vec<PortAuditEntry>,
+}
+
+/// 解析 `ports` 子命令的 ---PORTS--- 块（行格式 kind|col|col|...）。
+/// 截断守卫：块内必须有收尾 ---END---，缺了说明 SSH 半路断开/输出被截断，
+/// 返回 None，调用方保留上次数据（语义同 kvm::inventory_complete）。
+/// 块没起头（命令没跑成）同样返回 None。
+pub fn parse_ports(out: &str) -> Option<Vec<PortAuditEntry>> {
+    let mut lines = out.lines().skip_while(|l| l.trim() != PORTS_BEGIN);
+    lines.next()?;
+    let mut entries = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        let t = line.trim_end();
+        if t == "---END---" {
+            closed = true;
+            break;
+        }
+        // 碰到别的段标记 = 契约被破坏，按截断处理；空行跳过
+        if t.starts_with("---") {
+            break;
+        }
+        if t.is_empty() {
+            continue;
+        }
+        let mut parts = t.splitn(4, '|');
+        let kind = parts.next().unwrap_or("").trim().to_string();
+        let cols: Vec<String> = parts.map(|s| s.trim().to_string()).collect();
+        if kind.is_empty() || cols.is_empty() {
+            continue;
+        }
+        entries.push(PortAuditEntry { kind, cols });
+    }
+    if closed {
+        Some(entries)
+    } else {
+        None
+    }
+}
+
 /// 解析探测输出里的现状段落（---NET--- / ---MIRROR--- / ---DOCKER--- / ---ROUTE---）
 pub fn parse_probe(out: &str) -> crate::model::ProbeReport {
     use crate::model::{DiskInfo, NicInfo, ProbeReport};
@@ -1111,6 +1168,36 @@ RHEL 用 authselect enable-feature with-faillock。存量用户的有效期要�
             native: false,
         },
         StepDef {
+            id: "sec-port".into(),
+            group: GROUP_SECURITY.into(),
+            title: "端口放行/撤销".into(),
+            order: 121,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} port {action} {port_spec} {cidr} {any_src}".into(),
+            params: vec![
+                ParamDef::select("action", "动作", &[("add", "放行 add"), ("remove", "撤销 remove")], 0),
+                ParamDef::text("port_spec", "端口", "", None, true)
+                    .with_help("端口[/协议]，如 8080 或 53/udp（协议缺省 tcp）"),
+                ParamDef::text("cidr", "来源网段", "", None, false)
+                    .with_help("逗号分隔 CIDR，与「全网放行」二选一；撤销动作忽略本项"),
+                ParamDef::checkbox("any_src", "全网放行", false, "--any")
+                    .with_help("对所有来源放行（须显式勾选；22 端口会被脚本拒绝——22 走「22 端口限运维网段」卡）"),
+            ],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "在宿主机防火墙上放行/撤销一个端口（firewalld rich rule / ufw allow，限源或全网）。\
+幂等：已存在 → skipped，有增删 → changed。与 sec-firewall 同一后端立场：firewalld 仅 active 才动、\
+ufw 未启用不擅自 enable、都没有则提示手工（云安全组/nftables），不程序化写 iptables/nftables。\
+撤销会删除该端口全部来源的放行规则，其背后的服务可能随之不可达".into(),
+            native: false,
+        },
+        StepDef {
             id: "sec-auditd".into(),
             group: GROUP_SECURITY.into(),
             title: "公钥/账号改写监控 (auditd)".into(),
@@ -1151,6 +1238,28 @@ passwd/shadow/sudoers 的改写监控；规则写入 /etc/audit/rules.d/ 并 aug
             suggest_skip_if_direct: false,
             description: "rsyslog 把 auth,authpriv 实时外送到独立日志服务器（默认 UDP 514，TCP 见脚本 --tcp）——\
 运维有 root，删本机日志是顺手的事，集中外送+留存 180 天以上才有追责依据".into(),
+            native: false,
+        },
+        StepDef {
+            id: "sec-ports".into(),
+            group: GROUP_SECURITY.into(),
+            title: "端口面盘点 (只读)".into(),
+            order: 129,
+            families: vec![],
+            roles: vec![],
+            script: Some(ScriptSource::Embedded(ScriptName::SetupSecurity)),
+            template: "bash {script} ports".into(),
+            params: vec![],
+            needs_root: true,
+            pty: false,
+            confirm_token: None,
+            danger: Danger::Normal,
+            caps: CapFlags::default(),
+            suggest_skip_if_direct: false,
+            description: "只读盘点宿主机的对外端口面：本机 LISTEN（tcp/udp + 进程名）、现有 DNAT/REDIRECT 规则、\
+K8s NodePort（有 kubectl 凭据才查，NO_PROXY 覆盖集群网段 + 10s 超时）、NAT VM 清单（有 virsh 才列）。\
+任一段取不到只 [warn] + 空段，不判失败；解析后的表格显示在右侧属性窗口「端口面」段，\
+重复执行即刷新。回答\"宿主机上每个对外端口归谁\"——VM 映射、NodePort、本地服务都挤同一层网络栈".into(),
             native: false,
         },
         StepDef {
@@ -2443,6 +2552,31 @@ netplan 与 NetworkManager 两条路径都有".into();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ports_sections_and_truncation() {
+        let out = "port exposure audit (read-only): listeners / DNAT / K8s NodePort / NAT VMs\n\
+                   ---PORTS---\n\
+                   listen|tcp|0.0.0.0:22|sshd\n\
+                   listen|udp|0.0.0.0:53|dnsmasq\n\
+                   dnat|-A PREROUTING -d 10.0.0.5/32 -p tcp --dport 8080 -j DNAT --to-destination 192.168.122.50:8080\n\
+                   nodeport|default/nginx|31234:80/TCP\n\
+                   vm|web1|running|192.168.122.50/24|52:54:00:aa\n\
+                   ---END---\n\
+                   [STATUS] ok\n";
+        let entries = parse_ports(out).expect("完整块应可解析");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].kind, "listen");
+        assert_eq!(entries[0].cols.join("|"), "tcp|0.0.0.0:22|sshd");
+        assert_eq!(entries[2].kind, "dnat");
+        assert_eq!(entries[3].cols.join("|"), "default/nginx|31234:80/TCP");
+        assert_eq!(entries[4].cols.join("|"), "web1|running|192.168.122.50/24|52:54:00:aa");
+        // 缺收尾 ---END--- = 截断 -> None（调用方保留上次数据）
+        let truncated = out.replace("---END---\n", "");
+        assert!(parse_ports(&truncated).is_none());
+        // 块没起头（命令没跑成）-> None
+        assert!(parse_ports("no marker at all").is_none());
+    }
 
     fn distro(family: Option<Family>, id: &str) -> DistroInfo {
         DistroInfo {

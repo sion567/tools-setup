@@ -478,12 +478,14 @@ mod tests {
         assert_eq!(ScriptName::version_of(SETUP_RHEL), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_IP), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
-        assert_eq!(ScriptName::version_of(SETUP_SECURITY), "1.0");
+        assert_eq!(ScriptName::version_of(SETUP_SECURITY), "1.1");
         assert_eq!(ScriptName::version_of(KVM_SETUP), "1.19");
         // GUI 下发的"确认/回滚"命令要真的存在于 setup-ip.sh 里
         assert!(SETUP_IP.contains("net-confirm") && SETUP_IP.contains("net-rollback"));
         // 清单与 oslist 的机器可读块也是两边契约的一部分
         assert!(KVM_SETUP.contains("do_inventory") && KVM_SETUP.contains("OSIDS_BEGIN"));
+        // port/ports 子命令与 ---PORTS--- 定界块：GUI 卡片与属性窗口表格的契约
+        assert!(SETUP_SECURITY.contains("do_port") && SETUP_SECURITY.contains("---PORTS---"));
     }
 
     #[test]

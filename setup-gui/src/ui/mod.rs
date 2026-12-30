@@ -708,6 +708,49 @@ pub(crate) fn props_panel(app: &mut App, root: &mut egui::Ui) {
                             ui.end_row();
                         }
                     }
+                    // ---- 端口面（sec-ports 盘点；内存缓存，重跑卡片即刷新） ----
+                    if let Some(a) = app.port_audit.get(&mid) {
+                        let trunc90 = |s: &str| -> String {
+                            if s.chars().count() > 90 {
+                                format!("{}…", s.chars().take(90).collect::<String>())
+                            } else {
+                                s.to_string()
+                            }
+                        };
+                        section(ui, "端口面 (sec-ports)");
+                        row(ui, "盘点时间", a.at.clone());
+                        for e in a.entries.iter().take(200) {
+                            let (k, v) = match e.kind.as_str() {
+                                "listen" => (
+                                    format!("listen {}", e.cols.first().cloned().unwrap_or_default()),
+                                    e.cols.get(1..).map(|c| c.join(" · ")).unwrap_or_default(),
+                                ),
+                                "dnat" => (
+                                    "dnat".to_string(),
+                                    trunc90(e.cols.first().cloned().unwrap_or_default().as_str()),
+                                ),
+                                "nodeport" => ("NodePort".to_string(), e.cols.join(" ")),
+                                "vm" => (
+                                    format!("vm {}", e.cols.first().cloned().unwrap_or_default()),
+                                    e.cols.get(1..).map(|c| c.join(" · ")).unwrap_or_default(),
+                                ),
+                                _ => (e.kind.clone(), e.cols.join(" ")),
+                            };
+                            row(ui, &k, v);
+                        }
+                        if a.entries.len() > 200 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "…另有 {} 条，详见作业日志",
+                                    a.entries.len() - 200
+                                ))
+                                .weak()
+                                .size(PROPS_FONT_SIZE),
+                            );
+                            ui.end_row();
+                        }
+                        row(ui, "刷新", "重跑「端口面盘点 (只读)」卡".into());
+                    }
                 });
         });
     });

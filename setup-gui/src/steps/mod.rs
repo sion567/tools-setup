@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 91, "内置步骤数变化，请同步更新分组快照"); // 82 + 安全基线 9 张（setup-security.sh）
+        assert_eq!(reg.len(), 93, "内置步骤数变化，请同步更新分组快照"); // 82 + 安全基线 11 张（setup-security.sh）
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "proxy" => builtin::GROUP_BASICS,
@@ -339,7 +339,8 @@ mod tests {
                 => builtin::GROUP_K8S_OPS,
                 "kvm-check" | "kvm-oslist" | "kvm-osdb-update" | "kvm-install" => builtin::GROUP_KVM,
                 "sec-password" | "sec-ssh" | "sec-keys" | "sec-breakglass" | "sec-firewall"
-                | "sec-auditd" | "sec-logship" | "sec-audit" | "sec-sweep" => builtin::GROUP_SECURITY,
+                | "sec-port" | "sec-auditd" | "sec-logship" | "sec-ports" | "sec-audit"
+                | "sec-sweep" => builtin::GROUP_SECURITY,
                 _ if id.starts_with("kvm-") || id.starts_with("bk-") => builtin::GROUP_CUSTOM,
                 _ => panic!("步骤 {} 未纳入分组快照", id),
             }

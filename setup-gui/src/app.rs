@@ -408,6 +408,8 @@ pub(crate) struct App {
     pub log_panel_rect: Option<egui::Rect>,
     /// 右侧属性窗口是否展开（折叠后保留一条窄边，可再次展开）
     pub props_expanded: bool,
+    /// 端口面盘点缓存（sec-ports 卡的结果，machine_id -> 结果）；易变数据只进内存，不落盘
+    pub port_audit: std::collections::HashMap<String, crate::steps::builtin::PortAudit>,
     /// K8s 版本窗口探测：进行中标记 / 结果通道 / 设置页提示文案（见 probe_k8s_series）
     pub k8s_probing: bool,
     k8s_probe_rx: Option<std::sync::mpsc::Receiver<Result<crate::steps::k8s_series::ProbeResult, String>>>,
@@ -632,6 +634,7 @@ impl App {
             net_guard_force_done: Default::default(),
             log_panel_rect: None,
             props_expanded: true,
+            port_audit: Default::default(),
         };
         app.settings_draft = app.state.settings.clone();
         app.pool.sync_machines(&app.state.machines);
@@ -1716,6 +1719,28 @@ impl App {
                     }
                     self.mark_dirty();
                 }
+                // sec-ports：端口面盘点入库——属性窗口「端口面」段的数据源；
+                // 截断（缺收尾 ---END---）时保留上次数据，语义同 kvm-inventory
+                "sec-ports" => match crate::steps::builtin::parse_ports(&out_text) {
+                    Some(entries) => {
+                        let n = entries.len();
+                        self.port_audit.insert(
+                            mid.clone(),
+                            crate::steps::builtin::PortAudit {
+                                at: crate::util::now_string(),
+                                entries,
+                            },
+                        );
+                        self.toast(format!("端口面盘点完成（{n} 条），已更新属性窗口"));
+                    }
+                    None => {
+                        self.toast("端口面输出不完整（可能被截断），保留上次数据；详见日志");
+                        self.push_log(
+                            &mid,
+                            "[warn] ---PORTS--- 块不完整（缺收尾 ---END---），保留上次盘点\n",
+                        );
+                    }
+                },
                 // os-variant 列表按宿主机解析保存：创建虚拟机的 osvar 参数据此变下拉。
                 // 候选随 state.json 落盘，重启后仍有效，不必每次先重跑 oslist
                 "kvm-oslist" => {

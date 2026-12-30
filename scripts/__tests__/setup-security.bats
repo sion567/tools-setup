@@ -713,6 +713,311 @@ EOF
     assert_contains "security group" "$ERR" "points at the manual path"
 }
 
+# ---------- port / ports ----------
+
+@test "t_port_firewalld_add_adds_rich_rules_and_reports_changed" {
+    mk_base_fixture
+    stub firewall-cmd <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    --state) exit 0 ;;
+    --permanent)
+        case "$2" in
+            --query-rich-rule*) exit 1 ;;
+            *) echo "$*" >> "$TMP_DIR/firewalld.log" ;;
+        esac
+        exit 0 ;;
+    --reload) echo "reload" >> "$TMP_DIR/firewalld.log"; exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get firewall-cmd"
+    run_fn do_port add 8080/tcp 192.168.122.0/24,fd00::/64 -y
+    assert_eq 0 "$RC" "exit code"
+    local log
+    log=$(cat "$TMP_DIR/firewalld.log")
+    assert_contains 'rule family="ipv4" source address="192.168.122.0/24" port port="8080" protocol="tcp" accept' "$log" "ipv4 rich rule"
+    assert_contains 'rule family="ipv6" source address="fd00::/64" port port="8080" protocol="tcp" accept' "$log" "ipv6 rich rule"
+    assert_contains "reload" "$log" "changes applied"
+    assert_contains "[STATUS] changed" "$OUT" "changed marker"
+    # udp 端口
+    run_fn do_port add 53/udp 10.0.9.0/24 -y
+    assert_eq 0 "$RC" "udp exit code"
+    log=$(cat "$TMP_DIR/firewalld.log")
+    assert_contains 'port port="53" protocol="udp"' "$log" "udp rule"
+    # 无 proto 缺省 tcp
+    run_fn do_port add 9090 10.0.9.0/24 -y
+    assert_eq 0 "$RC" "default proto exit code"
+    log=$(cat "$TMP_DIR/firewalld.log")
+    assert_contains 'port port="9090" protocol="tcp"' "$log" "default tcp rule"
+}
+
+@test "t_port_firewalld_skip_existing_reports_skipped" {
+    mk_base_fixture
+    stub firewall-cmd <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    --state) exit 0 ;;
+    --permanent)
+        case "$2" in
+            --query-rich-rule*) echo yes; exit 0 ;;
+            *) echo "$*" >> "$TMP_DIR/firewalld.log" ;;
+        esac
+        exit 0 ;;
+    --reload) echo "reload" >> "$TMP_DIR/firewalld.log"; exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get firewall-cmd"
+    run_fn do_port add 8080/tcp 192.168.122.0/24 -y
+    assert_eq 0 "$RC" "exit code"
+    assert_contains "[STATUS] skipped" "$OUT" "skipped marker"
+    assert_contains "already present" "$OUT" "skip note"
+    assert_fails "no add/reload happened" test -e "$TMP_DIR/firewalld.log"
+}
+
+@test "t_port_firewalld_any_and_22_guard" {
+    mk_base_fixture
+    stub firewall-cmd <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    --state) exit 0 ;;
+    --permanent)
+        case "$2" in
+            --query-rich-rule*) exit 1 ;;
+            *) echo "$*" >> "$TMP_DIR/firewalld.log" ;;
+        esac
+        exit 0 ;;
+    --reload) echo "reload" >> "$TMP_DIR/firewalld.log"; exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get firewall-cmd"
+    run_fn do_port add 8080 --any -y
+    assert_eq 0 "$RC" "exit code"
+    local log
+    log=$(cat "$TMP_DIR/firewalld.log")
+    assert_contains 'rule port port="8080" protocol="tcp" accept' "$log" "source-less rule"
+    assert_not_contains "source address" "$log" "no source segment"
+    # 22 + --any 是基线红线：拒绝并指向 firewall 子命令
+    run_fn do_port add 22 --any -y
+    assert_eq 1 "$RC" "22 + --any refused"
+    assert_contains "firewall <cidr" "$ERR" "points at the firewall action"
+    # CIDR 与 --any 二选一
+    run_fn do_port add 8080/tcp 10.0.9.0/24 --any -y
+    assert_eq 1 "$RC" "cidr + --any refused"
+    # 缺来源
+    run_fn do_port add 8080/tcp -y
+    assert_eq 1 "$RC" "add needs a source"
+    # 坏端口 / 坏协议 / 坏动作
+    run_fn do_port add 70000 10.0.9.0/24 -y
+    assert_eq 1 "$RC" "port out of range"
+    run_fn do_port add 8080/sctp 10.0.9.0/24 -y
+    assert_eq 1 "$RC" "bad proto"
+    run_fn do_port restart 8080/tcp -y
+    assert_eq 1 "$RC" "unknown action"
+}
+
+@test "t_port_ufw_add_and_skip_existing" {
+    mk_base_fixture
+    stub ufw <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "status "*) [ -f "$TMP_DIR/ufw-active" ] && echo "Status: active" || echo "Status: inactive"; exit 0 ;;
+esac
+case "$1" in
+    show) grep -v '^#' "$TMP_DIR/ufw-added" 2>/dev/null; exit 0 ;;
+    allow) echo "ufw $*" >> "$TMP_DIR/ufw.log"; exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get ufw"
+    touch "$TMP_DIR/ufw-active"
+    run_fn do_port add 8080/tcp 10.0.9.0/24 -y
+    assert_eq 0 "$RC" "exit code"
+    local log
+    log=$(cat "$TMP_DIR/ufw.log")
+    assert_contains "ufw allow from 10.0.9.0/24 to any port 8080 proto tcp" "$log" "allow-from rule"
+    assert_contains "[STATUS] changed" "$OUT" "changed marker"
+    # 幂等：show added 已含同一规则 -> skip，不再追加（do_firewall 的 ufw 分支没有的检查）
+    printf 'ufw allow from 10.0.9.0/24 to any port 8080 proto tcp\n' > "$TMP_DIR/ufw-added"
+    rm -f "$TMP_DIR/ufw.log"
+    run_fn do_port add 8080/tcp 10.0.9.0/24 -y
+    assert_eq 0 "$RC" "idempotent exit code"
+    assert_contains "[STATUS] skipped" "$OUT" "skipped marker"
+    assert_fails "no new rule added" test -e "$TMP_DIR/ufw.log"
+    # --any：不带来源
+    run_fn do_port add 53/udp --any -y
+    assert_eq 0 "$RC" "--any exit code"
+    log=$(cat "$TMP_DIR/ufw.log")
+    assert_contains "ufw allow 53/udp" "$log" "any rule"
+    # inactive 拒绝
+    rm -f "$TMP_DIR/ufw-active"
+    run_fn do_port add 8080/tcp 10.0.9.0/24 -y
+    assert_eq 1 "$RC" "ufw inactive refused"
+    assert_contains "inactive" "$ERR" "says why"
+}
+
+@test "t_port_remove_removes_matching_rules_only" {
+    mk_base_fixture
+    # firewalld：只删端口+协议匹配的 rich rule，其他端口不动
+    printf 'rule family="ipv4" source address="192.168.122.0/24" port port="8080" protocol="tcp" accept\nrule family="ipv4" port port="9090" protocol="tcp" accept\n' \
+        > "$TMP_DIR/rich-rules"
+    stub firewall-cmd <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    --state) exit 0 ;;
+    --permanent)
+        case "$2" in
+            --list-rich-rules) cat "$TMP_DIR/rich-rules" ;;
+            *) echo "$*" >> "$TMP_DIR/firewalld.log" ;;
+        esac
+        exit 0 ;;
+    --reload) echo "reload" >> "$TMP_DIR/firewalld.log"; exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get firewall-cmd"
+    run_fn do_port remove 8080/tcp -y
+    assert_eq 0 "$RC" "exit code"
+    local log
+    log=$(cat "$TMP_DIR/firewalld.log")
+    assert_contains '--remove-rich-rule=rule family="ipv4" source address="192.168.122.0/24" port port="8080"' "$log" "matched rule removed"
+    assert_not_contains "9090" "$log" "unrelated rule untouched"
+    assert_contains "reload" "$log" "changes applied"
+    assert_contains "[STATUS] changed" "$OUT" "changed marker"
+    # 无匹配 -> skipped，不 reload
+    printf 'rule family="ipv4" port port="9090" protocol="tcp" accept\n' > "$TMP_DIR/rich-rules"
+    rm -f "$TMP_DIR/firewalld.log"
+    run_fn do_port remove 8080/tcp -y
+    assert_eq 0 "$RC" "no-match exit code"
+    assert_contains "[STATUS] skipped" "$OUT" "skipped marker"
+    assert_fails "no reload on no-op" test -e "$TMP_DIR/firewalld.log"
+
+    # ufw：删该端口全部来源规则；行尾锚定防 80/8080 子串误匹配
+    stub ufw <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "status "*) [ -f "$TMP_DIR/ufw-active" ] && echo "Status: active" || echo "Status: inactive"; exit 0 ;;
+    "--force delete") echo "ufw $*" >> "$TMP_DIR/ufw.log"; exit 0 ;;
+esac
+case "$1" in
+    show) grep -v '^#' "$TMP_DIR/ufw-added" 2>/dev/null; exit 0 ;;
+esac
+exit 0
+EOF
+    touch "$TMP_DIR/ufw-active"
+    printf 'ufw allow 80/tcp\nufw allow 8080/tcp\nufw allow from 10.0.0.0/8 to any port 8080 proto tcp\nufw allow 9090/tcp\n' \
+        > "$TMP_DIR/ufw-added"
+    FAKE_CMDS="apt-get ufw"
+    run_fn do_port remove 8080/tcp -y
+    assert_eq 0 "$RC" "ufw remove exit code"
+    log=$(cat "$TMP_DIR/ufw.log")
+    assert_contains "ufw --force delete allow 8080/tcp" "$log" "exact rule deleted"
+    assert_contains "ufw --force delete allow from 10.0.0.0/8 to any port 8080 proto tcp" "$log" "source rule deleted"
+    assert_not_contains "9090" "$log" "unrelated rule untouched"
+    assert_not_contains "delete allow 80/tcp" "$log" "80/tcp not dragged in by 8080"
+    assert_contains "[STATUS] changed" "$OUT" "ufw changed marker"
+    # 80/tcp 精确删一条（锚定生效）
+    rm -f "$TMP_DIR/ufw.log"
+    run_fn do_port remove 80/tcp -y
+    assert_eq 0 "$RC" "80 remove exit code"
+    log=$(cat "$TMP_DIR/ufw.log")
+    assert_contains "ufw --force delete allow 80/tcp" "$log" "80/tcp deleted"
+    assert_grep_count "delete" "$TMP_DIR/ufw.log" 1 "only one rule matched"
+}
+
+@test "t_ports_lists_all_sections_with_stubs" {
+    mk_base_fixture
+    stub ss <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *-lntp*)
+        printf 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=800,fd=3))\n'
+        printf 'LISTEN 0 4096 127.0.0.53%%53:53 0.0.0.0:* users:(("systemd-resolve",pid=1000,fd=17))\n'
+        ;;
+    *-lnup*)
+        printf 'UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=900,fd=14))\n'
+        ;;
+esac
+exit 0
+EOF
+    stub iptables <<'EOF'
+#!/usr/bin/env bash
+cat <<'IPT'
+-A PREROUTING -d 203.0.113.5/32 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 192.168.122.50:8080
+-A OUTPUT -j DOCKER
+-A POSTROUTING -s 192.168.122.0/24 ! -d 192.168.122.0/24 -j MASQUERADE
+IPT
+exit 0
+EOF
+    stub kubectl <<'EOF'
+#!/usr/bin/env bash
+echo "$no_proxy|$NO_PROXY" >> "$TMP_DIR/kubectl.env"
+cat <<'K'
+default            kubernetes            ClusterIP   443             TCP
+default            nginx                 NodePort    80              31234            TCP
+kube-system        coredns               NodePort    53,9153         31777,32567      UDP,TCP
+K
+exit 0
+EOF
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    list) printf 'web1\ndb1\n'; exit 0 ;;
+    domstate) echo running; exit 0 ;;
+    domifaddr)
+        printf ' Name       MAC address        Protocol     Address\n'
+        printf '-------------------------------------------------------\n'
+        printf ' vnet0      52:54:00:aa:01     ipv4         192.168.122.50/24\n'
+        exit 0 ;;
+esac
+exit 0
+EOF
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get ss iptables kubectl virsh"
+    run_fn do_ports
+    assert_eq 0 "$RC" "exit code"
+    assert_contains "---PORTS---" "$OUT" "block begin"
+    assert_contains "---END---" "$OUT" "truncation guard"
+    assert_contains "[STATUS] ok" "$OUT" "status marker"
+    assert_contains "listen|tcp|0.0.0.0:22|sshd" "$OUT" "tcp listener"
+    assert_contains "listen|tcp|127.0.0.53%53:53|systemd-resolve" "$OUT" "second listener"
+    assert_contains "listen|udp|0.0.0.0:5353|avahi-daemon" "$OUT" "udp listener"
+    assert_contains "dnat|-A PREROUTING -d 203.0.113.5/32" "$OUT" "dnat rule listed"
+    assert_not_contains "MASQUERADE" "$OUT" "outbound SNAT not listed"
+    assert_contains "nodeport|default/nginx|31234:80/TCP" "$OUT" "nodeport row"
+    assert_contains "nodeport|kube-system/coredns|31777,32567:53,9153/UDP,TCP" "$OUT" "multi-port nodeport"
+    assert_not_contains "default/kubernetes" "$OUT" "ClusterIP filtered"
+    assert_contains "vm|web1|running|192.168.122.50/24|52:54:00:aa:01" "$OUT" "vm row with ip"
+    assert_contains "vm|db1|running|192.168.122.50/24|52:54:00:aa:01" "$OUT" "second vm row"
+    # kubectl 是 Go 工具：NO_PROXY 必须覆盖集群网段
+    local kenv
+    kenv=$(cat "$TMP_DIR/kubectl.env")
+    assert_contains "10.0.0.0/8" "$kenv" "cluster cidr in no_proxy"
+    assert_contains "cluster.local" "$kenv" "svc suffix in no_proxy"
+    assert_not_contains "[warn]" "$ERR" "all sections present, no warns"
+}
+
+@test "t_ports_degrades_when_tools_missing" {
+    FAKE_ONLY=1
+    FAKE_CMDS="apt-get"
+    run_fn do_ports
+    assert_eq 0 "$RC" "degraded run still succeeds"
+    assert_contains "---PORTS---" "$OUT" "block begin"
+    assert_contains "---END---" "$OUT" "truncation guard"
+    assert_contains "[STATUS] ok" "$OUT" "status marker"
+    assert_contains "ss not found" "$ERR" "warns about missing ss"
+    assert_contains "neither iptables nor nft" "$ERR" "warns about missing nat tool"
+    assert_contains "kubectl not found" "$ERR" "warns about missing kubectl"
+    assert_contains "virsh not found" "$ERR" "warns about missing virsh"
+}
+
 # ---------- auditd / logship ----------
 
 @test "t_auditd_writes_per_home_rules_and_loads" {
