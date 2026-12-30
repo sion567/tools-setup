@@ -113,6 +113,71 @@ pub struct NewJob {
     pub log_path: String,
 }
 
+const HEARTBEAT_PREFIX: &str = "[info] still running: ";
+const HEARTBEAT_SUFFIX: &str = "s without output)";
+
+/// 识别脚本侧心跳行（tools/script-src/log.sh 的 _log_hb_start 产物）：
+/// `[info] still running: <标签> (<N>s without output)` → (标签, N)。非心跳行返回 None。
+fn heartbeat_of(line: &str) -> Option<(String, u64)> {
+    let rest = line.strip_prefix(HEARTBEAT_PREFIX)?;
+    let close = rest.strip_suffix(HEARTBEAT_SUFFIX)?;
+    let open = close.rfind('(')?;
+    let num: u64 = close[open + 1..].parse().ok()?;
+    Some((close[..open].trim_end().to_string(), num))
+}
+
+/// 归档折叠：连续同标签的心跳行折成一行摘要
+/// `[info] still running: <标签> ×<条数>（累计静默 <总秒数>s）`——
+/// 总秒数取最后一行心跳的累计值（心跳行内的秒数本身就是"距上次输出的累计静默"）。
+/// 单条心跳保留原样（谈不上重复）；中间隔了其他输出则各自成组；实时面板不受影响
+/// （那是喂看门狗的保命信号，必须逐条）。
+pub fn collapse_heartbeats(text: &str) -> String {
+    fn flush(out: &mut Vec<String>, label: &str, count: u64, last: u64, original: &str) {
+        if count >= 2 {
+            out.push(format!(
+                "{HEARTBEAT_PREFIX}{label} ×{count}（累计静默 {last}s）"
+            ));
+        } else if count == 1 {
+            out.push(original.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut run_label = String::new();
+    let mut run_count = 0u64;
+    let mut run_last = 0u64;
+    let mut run_line = String::new();
+    for line in text.lines() {
+        match heartbeat_of(line) {
+            // 同标签连续心跳 → 并入当前组
+            Some((label, n)) if run_count > 0 && label == run_label => {
+                run_count += 1;
+                run_last = n;
+            }
+            // 换标签的心跳 → 结束上一组，开新组
+            Some((label, n)) => {
+                flush(&mut out, &run_label, run_count, run_last, &run_line);
+                run_label = label;
+                run_count = 1;
+                run_last = n;
+                run_line = line.to_string();
+            }
+            // 普通输出行 → 结束上一组，原样保留
+            None => {
+                flush(&mut out, &run_label, run_count, run_last, &run_line);
+                run_label.clear();
+                run_count = 0;
+                out.push(line.to_string());
+            }
+        }
+    }
+    flush(&mut out, &run_label, run_count, run_last, &run_line);
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
 impl HistoryStore {
     /// 降级构造：打不开数据库时使用，全部操作静默为空（不影响主流程）
     pub fn degraded() -> Self {
@@ -154,10 +219,13 @@ impl HistoryStore {
 
     /// 日志全文归档为独立文件，返回相对文件名（空文本返回空串不落盘）。
     /// 文件名里的步骤 tag 可能含 `:`/`/`（preflight-lock:xxx 等），统一替换成 `_`。
+    /// 归档前折叠连续心跳行（collapse_heartbeats）：实时面板逐条保留（保命信号），
+    /// 历史里只留一行摘要，避免 664MB 下载类任务几十行重复心跳刷屏。
     pub fn archive_log(&self, batch_id: i64, job_id: u64, step_tag: &str, text: &str) -> Result<String> {
         if text.trim().is_empty() {
             return Ok(String::new());
         }
+        let text = collapse_heartbeats(text);
         let safe: String = step_tag
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' { c } else { '_' })
@@ -448,6 +516,38 @@ mod tests {
         store.adhoc_push("   ");
         assert!(store.adhoc_list(20).is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 历史归档折叠连续心跳：同标签 N 行 → 一行摘要（条数 × 最后一条的累计秒数）；
+    // 单条心跳与普通输出原样保留；无心跳文本不动；末尾换行保留
+    #[test]
+    fn collapse_heartbeats_groups_runs_by_label() {
+        let text = "Get:1 foo\n\
+            [info] still running: apt-get update (10s without output)\n\
+            [info] still running: apt-get update (20s without output)\n\
+            [info] still running: apt-get update (90s without output)\n\
+            Get:2 bar\n\
+            [info] still running: apt-get update (10s without output)\n\
+            [info] still running: dnf upgrade kernel (30s without output)\n";
+        let out = collapse_heartbeats(text);
+        assert!(
+            out.contains("still running: apt-get update ×3（累计静默 90s）"),
+            "3-line run collapses to one summary: {out}"
+        );
+        assert!(!out.contains("(20s without output)"), "intermediate heartbeats folded away: {out}");
+        assert!(out.contains("Get:1 foo") && out.contains("Get:2 bar"), "plain output untouched");
+        let tail: Vec<&str> = out.lines().skip(2).collect();
+        assert_eq!(
+            tail,
+            vec![
+                "Get:2 bar",
+                "[info] still running: apt-get update (10s without output)",
+                "[info] still running: dnf upgrade kernel (30s without output)",
+            ],
+            "singleton heartbeats keep their original lines"
+        );
+        assert_eq!(collapse_heartbeats("a\nb\n"), "a\nb\n", "no heartbeats: unchanged");
+        assert!(out.ends_with('\n'), "trailing newline preserved");
     }
 
     #[test]

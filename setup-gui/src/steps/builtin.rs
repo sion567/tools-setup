@@ -1784,7 +1784,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags::default(),
+        caps: CapFlags { long_job: true, ..CapFlags::default() },
         suggest_skip_if_direct: false,
         description: "刷新索引并升级全部软件包（deb: apt upgrade 非交互、配置冲突保留原值；\
             rhel: dnf upgrade）。**不含内核**——内核更新请用专门的「更新系统内核」步骤（需重启）。\
@@ -1805,7 +1805,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags::default(),
+        caps: CapFlags { long_job: true, ..CapFlags::default() },
         suggest_skip_if_direct: false,
         description: "单独升级内核（deb: 探测元包 generic/virtual/hwe 等后显式升级 + 固件；\
             rhel: dnf update kernel*）。**需重启才生效**——建议在可接受的重启窗口执行，\
@@ -1826,7 +1826,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags::default(),
+        caps: CapFlags { long_job: true, ..CapFlags::default() },
         suggest_skip_if_direct: false,
         description: "把 docker-ce/containerd/buildx/compose 插件升到仓库最新版\
             （不动仓库与 daemon.json 配置）。升级会自动重启 docker daemon，容器按 restart 策略恢复".into(),
@@ -1869,7 +1869,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags::default(),
+        caps: CapFlags { long_job: true, ..CapFlags::default() },
         suggest_skip_if_direct: false,
         description: "系列内补丁升级 kubelet/kubeadm/kubectl（deb: 解锁→升级→再锁版本；\
             rhel: --disableexcludes 绕过 repo 排除）。本机已装 kubeadm 的系列与所选不同时\
@@ -2364,6 +2364,7 @@ netplan 与 NetworkManager 两条路径都有".into();
     checkimg.description = "containerd 存储的已知坑（moby#49473）；退出码 2=有嫌疑镜像".into();
 
     let mut export = bk_base("bk-export", "导出镜像包", 30, ScriptSource::Embedded(ScriptName::BkExport));
+    export.caps.long_job = true; // 镜像包 GB 级：总超时下限 24h，不被全局 1h 掐断
     export.template = "mkdir -p {workdir} && cd {workdir} && ALLOW_PULL={allow_pull} WITH_MERGED={with_merged} bash {script} {group}".into();
     export.needs_root = true;
     export.params = vec![
@@ -2391,6 +2392,7 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_load = bk_base("bk-import-load", "汇总机: 校验并 docker load", 52, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_load.caps.long_job = true; // docker load 多 GB 包
     imp_load.template = "mkdir -p {workdir} && cd {workdir} && bash {script} load-only {dir}".into();
     imp_load.needs_root = true;
     imp_load.params = vec![
@@ -2399,6 +2401,7 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_registry = bk_base("bk-import-registry", "汇总机: load + push 到 registry", 54, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_registry.caps.long_job = true; // load + push 多 GB 包
     imp_registry.template = "mkdir -p {workdir} && cd {workdir} && bash {script} registry {dir} {url}".into();
     imp_registry.needs_root = true;
     imp_registry.danger = Danger::Warn;
@@ -2409,6 +2412,7 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_harbor = bk_base("bk-import-harbor", "汇总机: load + push 到 Harbor", 56, ScriptSource::Embedded(ScriptName::BkImport));
+    imp_harbor.caps.long_job = true; // load + push 多 GB 包
     imp_harbor.template = "mkdir -p {workdir} && cd {workdir} && bash {script} harbor {dir} {url}".into();
     imp_harbor.needs_root = true;
     imp_harbor.danger = Danger::Warn;
@@ -2516,6 +2520,7 @@ netplan 与 NetworkManager 两条路径都有".into();
         默认只提示重启，勾选才真重启".into();
 
     let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
+    pushimg.caps.long_job = true; // 全量镜像直推，GB 级
     pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {all} {images}".into();
     pushimg.needs_root = true;
     pushimg.danger = Danger::Warn;
@@ -3221,6 +3226,36 @@ mod tests {
         assert!(!other.caps.long_job);
         assert_eq!(other.exec_timeout(3600).as_secs(), 3600);
         assert_eq!(other.exec_timeout(5).as_secs(), 30, "minimum 30s kept");
+    }
+
+    // 包升级家族与镜像备份家族都是大流量长作业（内核/固件几百 MB、全量升级可达 GB、
+    // 镜像包 GB 级）：总超时下限 24h，不被全局 1h 掐断——kernel-update 实测被总超时杀过
+    #[test]
+    fn package_update_and_image_transfer_steps_are_long_jobs() {
+        let reg = builtin_steps();
+        for id in [
+            "sys-update",
+            "kernel-update",
+            "docker-update",
+            "k8s-update",
+            "bk-export",
+            "bk-import-load",
+            "bk-import-registry",
+            "bk-import-harbor",
+            "bk-push-images",
+        ] {
+            let s = reg
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert!(s.caps.long_job, "{id} must be long_job (multi-GB transfers)");
+            assert_eq!(s.exec_timeout(3600).as_secs(), 24 * 3600, "{id} timeout floor");
+        }
+        // 对照组：轻量步骤不吃 24h（换源只写配置、清单生成是本地扫描、resize 是秒级 virsh）
+        for id in ["mirror", "bk-gen", "bk-check", "kvm-resize"] {
+            let s = reg.iter().find(|x| x.id == id).unwrap_or_else(|| panic!("{id} registered"));
+            assert!(!s.caps.long_job, "{id} stays at global timeout");
+        }
     }
 
     // libvirt 判活：探测命令现在只输出一行归一状态；解析端对多状态行按"任一 active"处理，

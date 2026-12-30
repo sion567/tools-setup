@@ -379,7 +379,8 @@ do_kernel_update() {
     need_root
     detect_distro
     echo "Updating kernel packages ..."
-    pkg_upgrade -y 'kernel*'
+    # 内核+固件几百 MB：走 log_net（心跳喂 GUI 无输出看门狗），与 sys-update 同口径
+    log_net "dnf upgrade kernel" pkg_upgrade -y 'kernel*'
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
@@ -391,7 +392,7 @@ do_docker_update() {
     need_root
     detect_distro
     echo "Upgrading Docker CE packages to latest ..."
-    pkg_upgrade -y docker-ce docker-ce-cli containerd.io \
+    log_net "dnf upgrade docker-ce" pkg_upgrade -y docker-ce docker-ce-cli containerd.io \
         || die "docker update failed (if Docker was not installed via this script, run 'docker' first)"
 
     echo ""

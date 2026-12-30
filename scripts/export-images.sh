@@ -291,7 +291,9 @@ log_try() { # log_try <标签> <命令…>：替代「cmd || true」里失败会
     local label="$1"; shift
     local t0=$SECONDS rc=0
     _log_evt "try   [$label] $*"
+    _log_hb_start "$label"   # log_try 也可能包长命令（如内核固件 664MB 下载）：与 log_cmd 同心率
     "$@" || rc=$?
+    _log_hb_stop
     _log_evt "done  [$label] rc=$rc $((SECONDS - t0))s"
     [ "$rc" -eq 0 ] || log_warn "$label failed (exit=$rc, $((SECONDS - t0))s) - continuing"
     return 0

@@ -132,9 +132,13 @@ _demo_live() {                     # 先出一行，等测试放行后再出一�
 }
 _demo_heartbeat() {
     log_init demo
-    # 阻塞等测试放行（$TMP_DIR/go）：LOG_HB_POLL=0.05 下心跳密集，断言「≥2 行且递增」
-    # 与并行负载解耦（负载只影响行数增速，不影响递增语义）
+    # 阻塞等测试放行（$TMP_DIR/go）：LOG_HB_POLL=1 下心跳按间隔递增，
+    # 断言「≥2 行且递增」与并行负载解耦（负载只影响行数增速，不影响递增语义）
     log_cmd "silent apt" bash -c 'while [ ! -e "$TMP_DIR/go" ]; do /bin/sleep 0.05; done'
+}
+_demo_try_heartbeat() {
+    log_init demo
+    log_try "silent firmware" bash -c 'while [ ! -e "$TMP_DIR/go" ]; do /bin/sleep 0.05; done'
 }
 _demo_trace() {
     TRACE=1
@@ -216,6 +220,26 @@ export DEMO_FUNCS
     assert_contains "[warn] addon kube-proxy failed (exit=2," "$OUT" "terminal gets the warning"
     assert_contains "continued" "$OUT" "script continued"
     assert_contains "done  [addon kube-proxy] rc=2" "$(evt_of)" "event file records the failure"
+}
+
+# log_try 也包长命令（内核固件 664MB 下载实测被无输出看门狗杀过）：与 log_cmd 同心率
+@test "t_log_try_heartbeat_when_silent" {
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+exec /bin/sleep "$@"
+EOF
+    export HEARTBEAT_INTERVAL=2 LOG_HB_POLL=1
+    ( bash "$TMP_DIR/demo.sh" _demo_try_heartbeat ) >"$TMP_DIR/hb-out" 2>&1 &
+    local pid=$!
+    real_sleep 6
+    : > "$TMP_DIR/go"
+    wait "$pid"
+    local hb n1 n2
+    hb="$(grep -oE 'still running: silent firmware \([0-9]+s without output\)' "$TMP_DIR/hb-out" || true)"
+    assert_contains "still running: silent firmware (2s without output)" "$hb" "log_try gets heartbeats too"
+    n1="$(printf '%s\n' "$hb" | sed -n '1s/.*(\([0-9]*\)s.*/\1/p')"
+    n2="$(printf '%s\n' "$hb" | sed -n '2s/.*(\([0-9]*\)s.*/\1/p')"
+    [ -n "$n1" ] && [ -n "$n2" ] && [ "$n2" -gt "$n1" ] || { echo "  FAIL [heartbeats must grow] got: $hb" >&2; return 1; }
 }
 
 @test "t_log_probe_returns_rc_and_stays_quiet" {
