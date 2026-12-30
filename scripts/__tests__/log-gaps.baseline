@@ -70,9 +70,9 @@ push-images logcalls 3
 push-images init 1
 push-images die 1
 push-images err 0
-setup-deb swallow 92
+setup-deb swallow 94
 setup-deb full 46
-setup-deb ortrue 56
+setup-deb ortrue 58
 setup-deb unlogged 0
 setup-deb outbound 24
 setup-deb unwrapped 10
@@ -120,9 +120,9 @@ setup-registry logcalls 4
 setup-registry init 1
 setup-registry die 0
 setup-registry err 0
-setup-rhel swallow 95
+setup-rhel swallow 97
 setup-rhel full 46
-setup-rhel ortrue 57
+setup-rhel ortrue 59
 setup-rhel unlogged 0
 setup-rhel outbound 11
 setup-rhel unwrapped 6
@@ -136,7 +136,7 @@ setup-security ortrue 7
 setup-security unlogged 0
 setup-security outbound 3
 setup-security unwrapped 0
-setup-security logcalls 53
+setup-security logcalls 72
 setup-security init 1
 setup-security die 1
 setup-security err 1

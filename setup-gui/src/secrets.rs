@@ -21,6 +21,10 @@ pub const SERVICE: &str = "linux-setup-gui";
 pub fn machine_key(machine_id: &str) -> String {
     format!("machine:{machine_id}")
 }
+/// 私钥口令的键（与机器密码分开一条；切换认证方式后旧条目由 prune 收拾）
+pub fn keyfile_key(machine_id: &str) -> String {
+    format!("keyfile:{machine_id}")
+}
 pub fn vm_key(host_machine_id: &str, vm_name: &str) -> String {
     format!("vm:{host_machine_id}:{vm_name}")
 }

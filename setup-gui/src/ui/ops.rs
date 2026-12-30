@@ -1657,9 +1657,12 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
             ("日志目录占用 Top", "du -sh /var/log/* 2>/dev/null | sort -rh | head -10"),
             ("最近系统报错", "journalctl -p err -n 50 --no-pager"),
             ("端口监听", "ss -tlnp"),
+            ("TCP 连接状态分布", "ss -s; echo; ss -H -tan 2>/dev/null | awk '{print $1}' | sort | uniq -c | sort -rn"),
             ("失败的服务", "systemctl --failed"),
             ("内核消息", "dmesg -T | tail -30"),
             ("谁在吃磁盘", "du -h --max-depth=2 / 2>/dev/null | sort -rh | head -20"),
+            ("Inode 占用", "df -i"),
+            ("被删仍占用的文件", "ls -l /proc/[0-9]*/fd 2>/dev/null | grep -F '(deleted)' | head -20"),
         ];
         egui::ComboBox::from_id_salt("adhoc_diag")
             .selected_text("常用诊断")

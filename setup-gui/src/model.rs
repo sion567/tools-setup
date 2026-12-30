@@ -386,6 +386,10 @@ pub struct Machine {
     /// 旧 state.json 没有这个字段 → false（密码仍是明文，下次保存时自动迁入钥匙串）
     #[serde(default)]
     pub password_in_keychain: bool,
+    /// 私钥口令已存入系统钥匙串（与 password_in_keychain 同口径，键 keyfile:<id>）。
+    /// 旧 state.json 没有这个字段 → false（口令仍按明文处理，下次保存时自动迁入钥匙串）
+    #[serde(default)]
+    pub passphrase_in_keychain: bool,
     pub notes: String,
     pub created_at: String,
 }
@@ -413,6 +417,7 @@ impl Machine {
             jump_via: None,
             remember_password: false,
             password_in_keychain: false,
+            passphrase_in_keychain: false,
             notes: String::new(),
             created_at: crate::util::now_string(),
         }
@@ -527,8 +532,8 @@ impl AppState {
     }
 }
 
-/// 把内存里的 state 与系统钥匙串对齐（启动时和每次落盘前各做一次）。三类密钥口径一致：
-/// 机器登录密码、VM 登录凭据、代理密码。
+/// 把内存里的 state 与系统钥匙串对齐（启动时和每次落盘前各做一次）。四类密钥口径一致：
+/// 机器登录密码、私钥口令、VM 登录凭据、代理密码。
 /// * 要记住的密码写进钥匙串，并把 `*_in_keychain` 标记留在内存里——
 ///   标记必须在内存里，用户取消「记住密码」时才知道该去删哪条；
 /// * 标记为真而内存里没有密码的（刚启动、或钥匙串曾不可用），从钥匙串取回；
@@ -543,30 +548,54 @@ pub(crate) fn sync_keychain(state: &mut AppState, store: &crate::secrets::Store)
     let mut keep = std::collections::HashSet::new();
     for m in &mut state.machines {
         let key = crate::secrets::machine_key(&m.id);
+        let keyfile = crate::secrets::keyfile_key(&m.id);
         if !m.remember_password {
+            // 取消记住：密码与私钥口令两类条目都删，标记归零
             if m.password_in_keychain {
                 store.delete(&key);
                 m.password_in_keychain = false;
             }
+            if m.passphrase_in_keychain {
+                store.delete(&keyfile);
+                m.passphrase_in_keychain = false;
+            }
             continue;
         }
-        if let AuthMethod::Password { password } = &mut m.auth {
-            if !password.is_empty() {
-                // 写失败时标记落回 false：新密码以明文落盘，绝不清掉一份没存进去的密码
-                m.password_in_keychain = store.set(&key, password);
-            } else if m.password_in_keychain {
-                match store.get(&key) {
-                    Some(pw) => *password = pw,
-                    None => {
-                        m.password_in_keychain = false;
-                        tracing::warn!("机器「{}」的密码在系统钥匙串里找不到，需要重新输入", m.name);
+        match &mut m.auth {
+            AuthMethod::Password { password } => {
+                if !password.is_empty() {
+                    // 写失败时标记落回 false：新密码以明文落盘，绝不清掉一份没存进去的密码
+                    m.password_in_keychain = store.set(&key, password);
+                } else if m.password_in_keychain {
+                    match store.get(&key) {
+                        Some(pw) => *password = pw,
+                        None => {
+                            m.password_in_keychain = false;
+                            tracing::warn!("机器「{}」的密码在系统钥匙串里找不到，需要重新输入", m.name);
+                        }
                     }
                 }
             }
-        } else {
-            m.password_in_keychain = false;
+            AuthMethod::KeyFile { passphrase, .. } => {
+                // 切到私钥后，密码条目不再是这台机器的现役密钥：标记归零，旧条目由 prune 收拾
+                m.password_in_keychain = false;
+                match passphrase {
+                    Some(pw) if !pw.is_empty() => {
+                        m.passphrase_in_keychain = store.set(&keyfile, pw.as_str());
+                    }
+                    _ if m.passphrase_in_keychain => match store.get(&keyfile) {
+                        Some(pw) => *passphrase = Some(pw),
+                        None => {
+                            m.passphrase_in_keychain = false;
+                            tracing::warn!("机器「{}」的私钥口令在系统钥匙串里找不到，需要重新输入", m.name);
+                        }
+                    },
+                    _ => {}
+                }
+            }
         }
         keep.insert(key);
+        keep.insert(keyfile);
     }
     for c in &mut state.vm_created_creds {
         let key = crate::secrets::vm_key(&c.host_machine_id, &c.vm_name);
@@ -617,6 +646,34 @@ fn strip_secrets(state: &mut AppState, store: &crate::secrets::Store) {
         if keychain && m.password_in_keychain {
             if let AuthMethod::Password { password } = &mut m.auth {
                 password.clear();
+            }
+        }
+        if keychain && m.passphrase_in_keychain {
+            if let AuthMethod::KeyFile { passphrase, .. } = &mut m.auth {
+                *passphrase = None;
+            }
+        }
+    }
+    // 参数框里的密钥参数（is_stdin_secret，目前是 kvm-create 的登录密码）没有钥匙串回读通道，
+    // 一律不落盘：直接从副本里剔除，重启后参数框为空 = 走「留空自动生成」的设计路径。
+    // 创建成功的凭据已由 capture_vm_pass 自动记入 vm_created_creds（钥匙串），「记录凭据」取用不受影响。
+    // 注意要在下面 `!keychain` 早退之前：这不是"加密存放"，是"参数不落盘"，与钥匙串可用性无关。
+    let reg = crate::steps::registry(&state.settings);
+    let secret_params: Vec<(&str, &str)> = reg
+        .iter()
+        .flat_map(|s| {
+            s.params
+                .iter()
+                .filter(|p| p.is_stdin_secret())
+                .map(move |p| (s.id.as_str(), p.key.as_str()))
+        })
+        .collect();
+    if !secret_params.is_empty() {
+        for m in &mut state.machines {
+            for (step_id, key) in &secret_params {
+                if let Some(p) = m.params.get_mut(*step_id) {
+                    p.remove(*key);
+                }
             }
         }
     }
@@ -764,6 +821,88 @@ mod tests {
             Some(StepStatus::Ok),
             "host-level badge still persists"
         );
+    }
+
+    // 第四类：参数框里的密钥参数（is_stdin_secret，如 kvm-create 的登录密码）不落盘。
+    // 它没有钥匙串回读通道，直接从落盘副本剔除——重启后参数框为空 = 留空自动生成；
+    // 创建成功的凭据走 vm_created_creds（钥匙串），「记录凭据」取用不受影响。
+    #[test]
+    fn stdin_secret_params_do_not_persist() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        {
+            let m = &mut st.machines[0];
+            let mut p = BTreeMap::new();
+            p.insert("vmpass".to_string(), "S3cret!pass".to_string());
+            p.insert("name".to_string(), "vm-a".to_string());
+            m.params.insert("kvm-create".to_string(), p);
+        }
+
+        // 落盘副本里没有 vmpass；同卡片非密钥参数（name）原样保留
+        let json = save_json(&mut st, &store);
+        assert!(
+            !json.contains("S3cret!pass"),
+            "stdin-secret param value must not reach state.json: {json}"
+        );
+        assert!(json.contains("\"name\":\"vm-a\""), "plain params persist untouched");
+
+        // 落盘只动副本：内存里本会话仍保留刚填的值
+        assert_eq!(
+            st.machines[0].params["kvm-create"].get("vmpass").map(String::as_str),
+            Some("S3cret!pass"),
+            "in-memory value is kept; only the disk copy is stripped"
+        );
+
+        // 重新加载（≈重启）：vmpass 消失（留空 = 自动生成），普通参数还在
+        let reloaded = load_json(&json, &store);
+        let p = &reloaded.machines[0].params["kvm-create"];
+        assert!(!p.contains_key("vmpass"), "restart leaves the secret param empty");
+        assert_eq!(p.get("name").map(String::as_str), Some("vm-a"));
+    }
+
+    // 私钥口令与机器密码同口径：勾「记住」的进钥匙串（state.json 只留路径与标记，重启取回），
+    // 没记住的一律不落盘；切换认证方式后旧密码标记归零，路径本身不是秘密、照常持久化。
+    #[test]
+    fn keyfile_passphrase_moves_to_keychain_and_come_back() {
+        let store = crate::secrets::Store::open_memory();
+        let mut st = sample_state();
+        st.machines[0].password_in_keychain = true; // 之前用密码认证时存过
+        st.machines[0].auth = AuthMethod::KeyFile {
+            path: "C:/keys/id_ed25519".into(),
+            passphrase: Some("key-pw".into()),
+        };
+        st.machines[1].auth =
+            AuthMethod::KeyFile { path: "/keys/id_rsa".into(), passphrase: Some("kp-two".into()) };
+
+        let json = save_json(&mut st, &store);
+        assert!(
+            !json.contains("key-pw"),
+            "remembered passphrase must not reach state.json: {json}"
+        );
+        assert!(
+            !json.contains("kp-two"),
+            "un-remembered passphrase must not reach state.json"
+        );
+        assert!(json.contains("C:/keys/id_ed25519"), "key path is not a secret and persists");
+        assert!(st.machines[0].passphrase_in_keychain, "marker stays in memory");
+        assert!(
+            !st.machines[0].password_in_keychain,
+            "stale password marker resets when switching to keyfile"
+        );
+
+        // 重启回读：记住的口令从钥匙串回来；没记住的口令消失，路径都在
+        let reloaded = load_json(&json, &store);
+        match (&reloaded.machines[0].auth, &reloaded.machines[1].auth) {
+            (
+                AuthMethod::KeyFile { path: p0, passphrase: pp0 },
+                AuthMethod::KeyFile { passphrase: pp1, .. },
+            ) => {
+                assert_eq!(p0.as_str(), "C:/keys/id_ed25519");
+                assert_eq!(pp0.as_deref(), Some("key-pw"));
+                assert_eq!(pp1.as_ref(), None, "un-remembered passphrase stays empty after restart");
+            }
+            _ => panic!("auth kind must stay KeyFile"),
+        }
     }
 
     // 三类密钥（机器密码 / VM 凭据 / 代理密码）落盘后都不以明文出现，重新加载后回到内存

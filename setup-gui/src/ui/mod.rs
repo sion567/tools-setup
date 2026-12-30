@@ -866,6 +866,14 @@ fn machine_edit_dialog(app: &mut App, ctx: &egui::Context) {
                                     .password(true)
                                     .hint_text("私钥口令（可选）"),
                             );
+                            ui.checkbox(
+                                &mut e.remember_password,
+                                if crate::secrets::store().available() {
+                                    "记住口令（存入系统钥匙串，不写 state.json）"
+                                } else {
+                                    "记住口令（钥匙串不可用，明文存本地 state.json）"
+                                },
+                            );
                         }
                     });
                     ui.end_row();

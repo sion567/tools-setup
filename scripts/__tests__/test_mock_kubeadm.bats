@@ -180,6 +180,57 @@ _init_overrides() {
     foreach_family _chk_init
 }
 
+@test "t_kube_init_diag_oom_section" {
+    # 真实 dump_kube_init_diag（不走 _init_overrides 的桩）：kubeadm init 失败时要能回答
+    # 「静态 Pod 是不是被 OOM Killer 杀的」——dmesg 为主、journalctl -k 兜底、两边干净要明说。
+    # dmesg/journalctl 的输出由 $TMP_DIR 下的文件控制，三个场景共用一套桩。
+    _chk_diag() {
+        stub crictl <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    pods) echo "PODID   STATE   NAME" ;;
+    ps) echo "cid123  Exited  kube-apiserver" ;;
+    logs) echo "etcd: no entry" ;;
+    images) echo "registry.local/google_containers/pause:3.10" ;;
+esac
+exit 0
+EOF
+        stub dmesg <<'EOF'
+#!/usr/bin/env bash
+[ -f "$TMP_DIR/dmesg-out" ] && cat "$TMP_DIR/dmesg-out"
+exit 0
+EOF
+        stub journalctl <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-k" ]; then
+    [ -f "$TMP_DIR/journal-k" ] && cat "$TMP_DIR/journal-k"
+else
+    echo "kubelet: starting"
+fi
+exit 0
+EOF
+        # 场景1: dmesg 有 OOM 记录 → 直接展示
+        printf '[Sun Dec 29 23:59:59 2026] Out of memory: Killed process 999 (kube-apiserver) total-vm:2100000kB\n' > "$TMP_DIR/dmesg-out"
+        rm -f "$TMP_DIR/journal-k"
+        run_fn dump_kube_init_diag
+        assert_contains "--- kernel OOM check ---" "$ERR" "$1: OOM section header"
+        assert_contains "Killed process 999 (kube-apiserver)" "$ERR" "$1: dmesg OOM line shown"
+
+        # 场景2: dmesg 沉默但 journalctl -k 有（dmesg 受限/被裁剪的机器）→ 兜底生效
+        : > "$TMP_DIR/dmesg-out"
+        printf 'Dec 30 08:00:00 node kernel: Out of memory: Killed process 1234 (etcd) total-vm:1500000kB\n' > "$TMP_DIR/journal-k"
+        run_fn dump_kube_init_diag
+        assert_contains "Killed process 1234 (etcd)" "$ERR" "$1: journalctl -k fallback"
+
+        # 场景3: 两边都没有 OOM → 明说"不是内存压力"，别让排查的人再绕一遍
+        printf 'Dec 30 08:00:00 node kernel: usb 1-1: new high-speed USB device number 4\n' > "$TMP_DIR/journal-k"
+        run_fn dump_kube_init_diag
+        assert_contains "(no OOM records" "$ERR" "$1: explicit no-OOM verdict"
+        assert_not_contains "Killed process" "$ERR" "$1: clean case has no OOM lines"
+    }
+    foreach_family _chk_diag
+}
+
 @test "t_kubeadm_init_preflight_before_kubeadm" {
     # 「半好半坏」那次的回归：内核参数、CNI 二进制必须在 kubeadm init 之前就位
     # （rhel 的 CNI 二进制在 k8s 安装步骤里做，do_init 里没有这一步）

@@ -635,6 +635,20 @@ dump_kube_init_diag() {
     grep -nE 'sandbox|pinned_images|config_path|registry\.mirrors' /etc/containerd/config.toml 2>/dev/null | head -n 20 >&2 || true
     echo "--- journalctl -u kubelet (tail) ---" >&2
     journalctl -u kubelet -n 30 --no-pager 2>/dev/null >&2 || true
+    # 控制面容器集体消失且容器日志为空时，优先怀疑低内存机器被 OOM Killer 清场；
+    # dmesg 受限（kernel.dmesg_restrict/无输出）时用 journalctl -k 兜底，
+    # 两边都干净就明说"不是内存压力"，排查时少一条弯路。
+    echo "--- kernel OOM check ---" >&2
+    local oom_out=""
+    oom_out=$(dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 5) || true
+    if [ -z "$oom_out" ]; then
+        oom_out=$(journalctl -k --no-pager -n 200 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 5) || true
+    fi
+    if [ -n "$oom_out" ]; then
+        printf '%s\n' "$oom_out" >&2
+    else
+        echo "(no OOM records - static pods did not die from memory pressure)" >&2
+    fi
 }
 
 # ---------- precheck: init 前的只读环境预检 ----------
