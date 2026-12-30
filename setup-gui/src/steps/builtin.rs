@@ -110,6 +110,7 @@ pub fn is_session_only_step(id: &str) -> bool {
             | "kvm-start"
             | "kvm-reboot"
             | "kvm-stop"
+            | "kvm-resize"
             | "kvm-autostart"
             | "kvm-clone"
             | "kvm-destroy"
@@ -2215,6 +2216,25 @@ netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 
     destroy.description = "删除 VM 定义 + 磁盘，不可恢复；勾选快照则删除前先打内部快照\
         （虚拟机清单行的「销毁」始终直接删，不走快照）".into();
 
+    let mut resize = kvm_base("kvm-resize", "调整 VM 规格", 65);
+    resize.template = "bash {script} resize {name} {mem} {vcpu} {disk}".into();
+    // 三个规格参数全可选（留空的维度不动），脚本侧校验数值与"至少给一项"
+    resize.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("mem", "内存 MB(可选)", "", Some("-m"), false)
+            .with_help("新内存（MB），仅关机状态可改（create 不预留热扩上限）；留空不动"),
+        ParamDef::text("vcpu", "vCPU(可选)", "", Some("-c"), false)
+            .with_help("新 vCPU 数，仅关机状态可改；留空不动"),
+        ParamDef::text("disk", "磁盘扩容(可选)", "", Some("--disk"), false)
+            .with_help("只扩大：+20G（现值上加）或 40G（目标值），小于现值被脚本拒绝；\
+                运行中在线扩（virsh blockresize），关机走 qemu-img resize；\
+                扩完需在 VM 内 growpart + resize2fs/xfs_growfs 扩文件系统"),
+    ];
+    resize.danger = Danger::Warn;
+    resize.description = "调整已存在 VM 的内存/CPU/磁盘。内存与 CPU 仅关机状态可改，\
+运行中执行会被脚本拒绝并提示先「优雅关机 VM」；磁盘只扩大不缩小（qcow2 收缩丢数据，\
+正路是新建大盘迁移）。请求值与现值相同则记 skipped；磁盘扩完后需在 VM 内扩文件系统".into();
+
     let mut autostart = kvm_base("kvm-autostart", "开机自启开关", 66);
     autostart.template = "bash {script} autostart {name} {state}".into();
     autostart.params = vec![
@@ -2298,7 +2318,7 @@ netplan 与 NetworkManager 两条路径都有".into();
         (OFFICIAL, proxy may be needed) 标签与文件大小；URL 不可达（404/断网）当场报错\
         ——创建前就知道会不会 404".into();
 
-    v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, reboot, stop, destroy, autostart, unbridge, uninstall,
+    v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, reboot, stop, destroy, resize, autostart, unbridge, uninstall,
         snapshot, snap_list, snap_restore, snap_delete, clone]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----
@@ -3401,6 +3421,31 @@ mod tests {
         }
         assert!(!is_kvm_basic_step("kvm-bridge"), "桥接仍归属 KVM 管理页");
         assert!(!is_kvm_basic_step("kvm-create"), "创建 VM 仍归属 KVM 管理页");
+    }
+
+    // kvm-resize：KVM 管理页「单台 VM 操作」组，order 65 落在 destroy(64)/autostart(66) 之间；
+    // 针对单台 VM 的操作 → 会话级徽章；快速 virsh 调用不走长作业
+    #[test]
+    fn kvm_resize_step_membership_and_shape() {
+        let step = builtin_steps().into_iter().find(|s| s.id == "kvm-resize").expect("kvm-resize registered");
+        // 与其他 kvm 生命周期步骤同口径：group 保持 GROUP_CUSTOM（默认），
+        // KVM 管理页可见性由 id 前缀 + KVM_STEP_GROUPS 决定，向导按 is_kvm_basic_step 过滤
+        assert_eq!(step.group, GROUP_CUSTOM);
+        assert_eq!(step.order, 65, "lifecycle slot: destroy(64) < resize(65) < autostart(66)");
+        assert!(!is_kvm_basic_step("kvm-resize"), "not a wizard step");
+        assert!(is_session_only_step("kvm-resize"), "per-VM op: badge stays in-session");
+        assert!(!step.caps.long_job);
+        assert_eq!(step.danger, Danger::Warn, "changes VM config: confirm dialog first");
+        // 参数形状：name 必填 + 三个可选规格（前缀交给模板拼装）
+        let keys: Vec<&str> = step.params.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["name", "mem", "vcpu", "disk"]);
+        let name_def = step.params.iter().find(|p| p.key == "name").unwrap();
+        match &name_def.ptype {
+            ParamType::Text { required, .. } => assert!(*required, "name is required"),
+            _ => panic!("name should be a text param"),
+        }
+        // 模板与脚本子命令对齐
+        assert!(step.template.contains("resize {name} {mem} {vcpu} {disk}"));
     }
 
     #[test]

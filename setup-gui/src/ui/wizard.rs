@@ -624,7 +624,11 @@ pub(crate) fn step_card_batched(
         let indent_id = egui::Id::new(("indent", machine_id.to_string(), step.id.clone()));
         ui.indent(indent_id, |ui| {
             if !step.description.is_empty() {
-                ui.label(egui::RichText::new(step.description.as_str()).weak());
+                // 长说明按句读自动分行（一段一事一行），细节见 schema::fmt_description
+                ui.label(
+                    egui::RichText::new(crate::steps::schema::fmt_description(&step.description))
+                        .weak(),
+                );
             }
             ui.add_space(2.0);
 
@@ -964,7 +968,12 @@ pub(crate) fn request_run(app: &mut App, machine_id: &str, step_id: &str) {
         Danger::Warn => {
             app.confirm = Some(crate::app::ConfirmDialog {
                 title: format!("执行：{}", step.title),
-                body: format!("{}可能修改机器配置（脚本会自动备份原配置）。继续？", step.description),
+                // 说明走与步骤卡相同的排版（按句读分行/剥 ** 字面星号），
+                // 与警示语之间留空行——此前拼一行，长说明在弹窗里更没法读
+                body: format!(
+                    "{}\n\n可能修改机器配置（脚本会自动备份原配置）。继续？",
+                    crate::steps::schema::fmt_description(&step.description)
+                ),
                 yes_label: "执行".into(),
                 action: crate::app::ConfirmAction::RunStep {
                     machine_id: machine_id.to_string(),

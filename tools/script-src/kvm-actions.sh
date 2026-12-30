@@ -1027,6 +1027,139 @@ do_autostart() {
     esac
 }
 
+# ---------- resize：调整已存在 VM 的内存/CPU/磁盘 ----------
+# 内存/CPU 只在关机状态改（create 不预留 maxvcpu/maxmemory，在线热调不可靠）；
+# 磁盘只放行扩大——qcow2 收缩有丢数据风险，正确路径是新建大盘迁移，工具不提供一键缩小。
+# 幂等：请求值与现值相同 → [skip]；全部无变化 → [STATUS] skipped，有任一变更 → changed。
+
+# 从 qemu-img info 抓虚拟盘当前字节数（"virtual size: 20 GiB (21474836480 bytes)"）
+# 管道整体 || true：qemu-img 失败时输出空串，由调用方的 [ -n ] 检查给出 die 信息
+# （pipefail 下不兜底会让赋值失败直接中止，绕过那段人话报错）
+_resize_cur_bytes() { # $1=镜像文件
+    qemu-img info "$1" 2>/dev/null \
+        | awk '/^virtual size/ { for (i = 1; i <= NF; i++) if ($i ~ /^\(/) { gsub(/[()]/, "", $i); print $i } }' \
+        | head -n1 || true
+}
+
+do_resize() {
+    need_root "$@"
+    local name="${1:-}" mem="" vcpu="" disk=""
+    [ -n "$name" ] || die "usage: resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]"
+    shift || true
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -m) mem="$2"; shift 2 ;;
+            -c) vcpu="$2"; shift 2 ;;
+            -s|--disk) disk="$2"; shift 2 ;;
+            *) die "usage: resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]" ;;
+        esac
+    done
+    [ -n "$name" ] || die "usage: resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]"
+    [ -n "$mem" ] || [ -n "$vcpu" ] || [ -n "$disk" ] \
+        || die "nothing to resize: give -m MB / -c N / --disk +20G|-s 40G"
+    virsh dominfo "$name" >/dev/null 2>&1 || die "VM not found: $name"
+
+    case "$mem" in "") ;; *) [[ "$mem" =~ ^[0-9]+$ ]] || die "mem must be MB number: -m $mem" ;; esac
+    case "$vcpu" in "") ;; *) [[ "$vcpu" =~ ^[0-9]+$ ]] || die "vcpu must be a number: -c $vcpu" ;; esac
+
+    local state diskimg="" target="" cur_bytes disk_bytes changed=0 skipped=0
+    state=$(virsh domstate "$name" 2>/dev/null || echo unknown)
+
+    # 内存/CPU：关机才动（运行中拒绝并指路，绝不悄悄热调）
+    if [ -n "$mem" ] || [ -n "$vcpu" ]; then
+        case "$state" in
+            *"shut off"*) ;;
+            *) die "resize mem/vcpu needs the VM shut off (current state: $state). Run 'stop $name' first" ;;
+        esac
+    fi
+
+    # 磁盘：定位镜像文件 + 目标字节（缩盘在这里直接拒绝，不做任何部分变更）。
+    # 规格解析内联在本函数里（不进 $() 子 shell）：die 必须落在函数层级，
+    # 测试环境（run_fn 关 errexit）与真实运行的行为才一致
+    if [ -n "$disk" ]; then
+        diskimg=$(virsh dumpxml "$name" 2>/dev/null \
+            | awk -F"'" '/<source file=/{print $2; exit}')
+        [ -n "$diskimg" ] || die "cannot locate the disk image of $name (raw/managed storage not supported by resize)"
+        [ -f "$diskimg" ] || die "disk image not found: $diskimg"
+        cur_bytes=$(_resize_cur_bytes "$diskimg")
+        [ -n "$cur_bytes" ] || die "cannot read current size of $diskimg (qemu-img info failed)"
+        case "$disk" in
+            +*) local rel=1 v="${disk#+}" ;;
+            *)  local rel=0 v="$disk" ;;
+        esac
+        local num="${v%[Gg]}"
+        [ "$num" != "$v" ] || die "disk size needs a G suffix: $disk (e.g. --disk +20G or -s 40G)"
+        [[ "$num" =~ ^[0-9]+$ ]] || die "invalid disk size: $disk (e.g. --disk +20G or -s 40G)"
+        disk_bytes=$(( num * 1024 * 1024 * 1024 ))
+        [ "$rel" -eq 0 ] || disk_bytes=$(( cur_bytes + num * 1024 * 1024 * 1024 ))
+        if [ "$disk_bytes" -lt "$cur_bytes" ]; then
+            die "shrinking is refused: $diskimg stays at $(awk -v b="$cur_bytes" 'BEGIN{printf "%.0fG", b/1073741824}') (shrink = rebuild with a bigger disk and migrate)"
+        fi
+    fi
+
+    # ---- 内存 ----
+    if [ -n "$mem" ]; then
+        local cur_mem_mb
+        cur_mem_mb=$(virsh dumpxml "$name" 2>/dev/null \
+            | awk -F'[<>]' '/<memory unit=/{print $3; exit}')
+        cur_mem_mb=$(( ${cur_mem_mb:-0} / 1024 ))
+        if [ "$cur_mem_mb" -eq "$mem" ]; then
+            echo "[skip] mem already ${mem}M"
+            skipped=$(( skipped + 1 ))
+        else
+            virsh setmem "$name" "${mem}M" --config || die "setmem failed for $name"
+            echo "[ok] mem ${cur_mem_mb}M -> ${mem}M (applies on next start)"
+            changed=$(( changed + 1 ))
+        fi
+    fi
+
+    # ---- CPU ----
+    if [ -n "$vcpu" ]; then
+        local cur_vcpu
+        cur_vcpu=$(virsh dumpxml "$name" 2>/dev/null \
+            | awk -F'[<>]' '/<vcpu /{print $3; exit}')
+        if [ "${cur_vcpu:-0}" -eq "$vcpu" ]; then
+            echo "[skip] vcpu already $vcpu"
+            skipped=$(( skipped + 1 ))
+        else
+            virsh setvcpu "$name" "$vcpu" --config || die "setvcpu failed for $name"
+            echo "[ok] vcpu ${cur_vcpu:-?} -> $vcpu (applies on next start)"
+            changed=$(( changed + 1 ))
+        fi
+    fi
+
+    # ---- 磁盘 ----
+    if [ -n "$disk" ]; then
+        if [ "$disk_bytes" -eq "$cur_bytes" ]; then
+            echo "[skip] disk already $(awk -v b="$cur_bytes" 'BEGIN{printf "%.0fG", b/1073741824}')"
+            skipped=$(( skipped + 1 ))
+        else
+            local new_spec
+            new_spec=$(awk -v b="$disk_bytes" 'BEGIN{printf "%.0fG", b/1073741824}')
+            case "$state" in
+                *"shut off"*)
+                    qemu-img resize "$diskimg" "$new_spec" || die "qemu-img resize failed for $diskimg"
+                    ;;
+                *)
+                    target=$(virsh domblklist "$name" --details 2>/dev/null | awk '$2 == "disk" {print $3; exit}')
+                    [ -n "$target" ] || die "cannot find the disk target device of $name"
+                    virsh blockresize "$name" "$target" --size "$new_spec" \
+                        || die "blockresize failed for $name ($target) - try shutting the VM off first"
+                    ;;
+            esac
+            echo "[ok] disk -> $new_spec ($diskimg)"
+            changed=$(( changed + 1 ))
+        fi
+    fi
+
+    echo "[info] grow filesystem inside the VM after disk resize: growpart + resize2fs/xfs_growfs"
+    if [ "$changed" -gt 0 ]; then
+        echo "[STATUS] changed"
+    else
+        echo "[STATUS] skipped"
+    fi
+}
+
 # destroy：永久删除 VM 定义 + 磁盘镜像（不可恢复，需手敲 VM 名确认）
 do_destroy() {
     need_root "$@"
@@ -1373,6 +1506,7 @@ main() {
         reboot)   do_reboot "$@" ;;
         stop)     do_stop "$@" ;;
         autostart) do_autostart "$@" ;;
+        resize)   do_resize "$@" ;;
         destroy)  do_destroy "$@" ;;
         snapshot) do_snapshot "$@" ;;
         snapshot-list) do_snapshot_list "$@" ;;

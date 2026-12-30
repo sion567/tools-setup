@@ -110,7 +110,7 @@ assert_rc0() { # $1=说明 其余=命令
     assert_eq 85 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 85 functions"
     assert_eq 88 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 88 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
-        assert_eq 124 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 124 functions"
+        assert_eq 126 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 126 functions"
     fi
 }
 

@@ -128,6 +128,10 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-delete <name> <tag>         delete a snapshot
   clone <src> -n <new> [-y]    full disk clone of a shut-off VM (virt-clone)
   autostart <name> on|off   control auto-start at host boot
+  resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]
+                       adjust memory/vcpu (shut-off VMs only) and grow disks
+                       (grows only - shrinking is refused; a running VM grows
+                       its disk online via virsh blockresize)
   cache-list               machine-readable cloud image cache list (---VM-CACHE--- block)
   cache-delete <filename>  delete one .cache-* file from $VM_DIR (GUI cache maintenance)
   uninstall [-y] [--purge-disks]   remove the KVM stack itself

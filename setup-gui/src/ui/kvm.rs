@@ -711,8 +711,8 @@ const KVM_STEP_GROUPS: [(&str, &str, &[&str]); 6] = [
     ),
     (
         "单台 VM 操作",
-        "启动/重启/关机/自启/克隆/删除（参数里的 VM 名称从上方清单行操作或在此单步执行）",
-        &["kvm-start", "kvm-reboot", "kvm-stop", "kvm-autostart", "kvm-clone", "kvm-destroy"],
+        "启动/重启/关机/自启/调规格/克隆/删除（参数里的 VM 名称从上方清单行操作或在此单步执行）",
+        &["kvm-start", "kvm-reboot", "kvm-stop", "kvm-resize", "kvm-autostart", "kvm-clone", "kvm-destroy"],
     ),
     (
         "快照管理",

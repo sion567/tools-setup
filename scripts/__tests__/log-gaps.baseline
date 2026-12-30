@@ -50,9 +50,9 @@ k8s-ops logcalls 15
 k8s-ops init 1
 k8s-ops die 1
 k8s-ops err 1
-kvm-setup swallow 156
-kvm-setup full 59
-kvm-setup ortrue 92
+kvm-setup swallow 163
+kvm-setup full 60
+kvm-setup ortrue 94
 kvm-setup unlogged 5
 kvm-setup outbound 22
 kvm-setup unwrapped 21

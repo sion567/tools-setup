@@ -143,6 +143,37 @@ pub fn short_hint(help: &str) -> String {
     s
 }
 
+/// 步骤卡说明的排版：把整段「句流」按句读拆成独立行，一段一事一行。
+/// 此前 200+ 字的长说明（containerd-config 336 字、口令基线 231 字等 32 条）wrap 成
+/// 一行到头的密段落，找不到要点边界。
+/// * 作者写了显式 \n → 原样尊重（仅剥 **），不再自动拆
+/// * 按 。；拆句、去行尾句读符；单句原样返回
+/// * 顺带剥掉 **…** 字面星号：egui label 不渲染 markdown，星号只会碍眼
+pub fn fmt_description(s: &str) -> String {
+    let cleaned = s.replace("**", "");
+    if cleaned.contains('\n') {
+        return cleaned;
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    let mut rest = cleaned.as_str();
+    while let Some(pos) = rest.find(['。', '；']) {
+        let (head, tail) = rest.split_at(pos);
+        let line = head.trim();
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        rest = &tail[3..]; // 句读符「。」「；」都是 3 字节 UTF-8
+    }
+    let last = rest.trim();
+    if !last.is_empty() {
+        lines.push(last);
+    }
+    if lines.len() <= 1 {
+        return cleaned;
+    }
+    lines.join("\n")
+}
+
 /// 特殊能力标签（由执行器/向导识别）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapFlags {
@@ -563,5 +594,38 @@ mod tests {
         assert!(long.chars().count() <= 16 && long.ends_with('…'), "got: {long}");
         // 无句读符的短 help 原样保留
         assert_eq!(short_hint("必填"), "必填");
+    }
+
+    // 步骤说明按句读分行：32 条 100+ 字的长说明（口令基线/containerd-config 等）
+    // 此前 wrap 成一行到头的密段落，拆行后一段一事一行
+    #[test]
+    fn fmt_description_splits_sentence_flow_into_lines() {
+        // 真实文案（sec-password）：3 句 → 3 行，行尾句读符去掉、事实原样保留
+        let out = fmt_description(
+            "口令基线：pwquality 复杂度 + login.defs 90/7/14 有效期 + faillock 连续 5 次\
+             失败锁 10 分钟 + pam_pwhistory 口令历史（opasswd 预建 600）。PAM 走各家族正门：\
+             deb 投递 pam-configs 片段后 pam-auth-update，RHEL 用 authselect \
+             enable-feature with-faillock。存量用户的有效期要单独 chage，本步只改全局默认",
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "three sentences -> three lines: {out:?}");
+        assert!(lines[0].starts_with("口令基线"));
+        assert!(lines[1].starts_with("PAM 走各家族正门"));
+        assert!(lines[2].starts_with("存量用户的有效期"));
+        assert!(!out.contains('。') && !out.contains('；'), "trailing punctuation stripped: {out:?}");
+
+        // 作者显式 \n 原样尊重（不叠加自动拆分）
+        assert_eq!(fmt_description("第一行\n第二句；还是这行"), "第一行\n第二句；还是这行");
+
+        // 单句原样；空串原样
+        assert_eq!(fmt_description("只有一句话"), "只有一句话");
+        assert_eq!(fmt_description(""), "");
+
+        // ** 字面星号剥掉（egui label 不渲染 markdown）；分号边界同样成行
+        let out2 = fmt_description("只改 daemon.json；**不碰 containerd**。地址累加合并");
+        let lines2: Vec<&str> = out2.lines().collect();
+        assert_eq!(lines2.len(), 3, "semicolon splits too: {out2:?}");
+        assert!(!out2.contains("**"), "literal markdown stars stripped: {out2:?}");
+        assert!(lines2[1] == "不碰 containerd");
     }
 }

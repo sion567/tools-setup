@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(ScriptName::version_of(SETUP_IP), "1.2");
         assert_eq!(ScriptName::version_of(SETUP_TIME), "1.0");
         assert_eq!(ScriptName::version_of(SETUP_SECURITY), "1.1");
-        assert_eq!(ScriptName::version_of(KVM_SETUP), "1.19");
+        assert_eq!(ScriptName::version_of(KVM_SETUP), "1.20");
         // 备份家族的版本值历史风格带 v 前缀；version_of 统一剥掉（显示层只加一次 v）。
         // gen-images/check-images 此前只有 "# 版本: v2.1.1" 注释、没有 VERSION= 赋值，
         // 脚本中心显示成 "v?"——补上赋值行后回归此处

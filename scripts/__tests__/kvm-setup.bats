@@ -1097,6 +1097,158 @@ EOF
     assert_contains "[ok] reboot requested for vm1" "$OUT" "输出成功提示"
 }
 
+# ---------- resize：调整内存/CPU（仅关机）与磁盘（只扩不缩） ----------
+
+# resize 共用桩：vm1 运行中、vm2 已关机（内存 2G / vcpu 2 / 盘 20G，文件在 $TMP_DIR 下）。
+# 桩有状态：setmem/setvcpu/qemu-img resize 写标记文件，dumpxml/qemu-img info 随之反映新值——
+# 幂等重跑的断言才成立。virsh 与 qemu-img 的调用全记进 $TMP_DIR/virsh.log / qemu-img.log
+_resize_stubs() {
+    : > "$TMP_DIR/vm1.qcow2"
+    : > "$TMP_DIR/vm2.qcow2"
+    stub virsh <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "\$TMP_DIR/virsh.log"
+mem=2097152; vcpu=2
+[ -f "\$TMP_DIR/resized-mem" ] && mem=4194304
+[ -f "\$TMP_DIR/resized-vcpu" ] && vcpu=4
+case "\$1 \$2" in
+  "dominfo vm1"|"dominfo vm2") exit 0 ;;
+  "domstate vm1") echo running ;;
+  "domstate vm2") echo "shut off" ;;
+  "dumpxml vm1"|"dumpxml vm2")
+    cat <<XML
+<domain type='kvm'>
+  <memory unit='KiB'>\$mem</memory>
+  <vcpu placement='static'>\$vcpu</vcpu>
+  <devices>
+    <disk type='file' device='disk'>
+      <source file='\$TMP_DIR/vm2.qcow2'/>
+    </disk>
+  </devices>
+</domain>
+XML
+    ;;
+  "domblklist vm1")
+    printf ' Type    Device   Target   Source\n ---------------------------------------------\n file    disk     vda      %s/vm1.qcow2\n' "\$TMP_DIR" ;;
+  setmem\\ *)
+    [ -n "\${VIRSH_SET_FAIL:-}" ] && exit 1
+    touch "\$TMP_DIR/resized-mem"
+    exit 0 ;;
+  setvcpu\\ *)
+    [ -n "\${VIRSH_SET_FAIL:-}" ] && exit 1
+    touch "\$TMP_DIR/resized-vcpu"
+    exit 0 ;;
+  blockresize\\ *)
+    [ -n "\${VIRSH_SET_FAIL:-}" ] && exit 1
+    touch "\$TMP_DIR/resized-disk"
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+    stub qemu-img <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "\$TMP_DIR/qemu-img.log"
+disk_g=20
+[ -f "\$TMP_DIR/resized-disk" ] && disk_g=40
+case "\$1 \$2" in
+  "info "*) printf 'image: vm.qcow2\nfile format: qcow2\nvirtual size: %d GiB (%d bytes)\ndisk size: 2.1G\n' "\$disk_g" "\$(( disk_g * 1024 * 1024 * 1024 ))" ;;
+  resize*)
+    [ -n "\${QEMU_RESIZE_FAIL:-}" ] && exit 1
+    touch "\$TMP_DIR/resized-disk"
+    exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+}
+
+@test "t_resize_usage_and_nothing_todo" {
+    _resize_stubs
+    run_fn do_resize
+    assert_eq 1 "$RC" "缺 VM 名报错"
+    assert_contains "usage: resize <name>" "$ERR" "给出用法"
+
+    run_fn do_resize vm2
+    assert_eq 1 "$RC" "一项规格都不给报错"
+    assert_contains "nothing to resize" "$ERR" "说明要给 -m/-c/--disk"
+
+    run_fn do_resize vm9 -m 4096
+    assert_eq 1 "$RC" "不存在的 VM 报错"
+    assert_contains "VM not found: vm9" "$ERR" "说明 VM 不存在"
+}
+
+@test "t_resize_mem_vcpu_refused_when_running" {
+    _resize_stubs
+    run_fn do_resize vm1 -m 4096
+    assert_eq 1 "$RC" "运行中拒改内存"
+    assert_contains "needs the VM shut off" "$ERR" "说明要先关机"
+    assert_contains "stop vm1" "$ERR" "指路优雅关机"
+    assert_eq 0 "$(grep -c '^setmem' "$TMP_DIR/virsh.log")" "未调用 setmem"
+
+    run_fn do_resize vm1 -c 4
+    assert_eq 1 "$RC" "运行中拒改 vcpu"
+    assert_contains "needs the VM shut off" "$ERR" "vcpu 同一立场"
+    assert_eq 0 "$(grep -c '^setvcpu' "$TMP_DIR/virsh.log")" "未调用 setvcpu"
+}
+
+@test "t_resize_mem_vcpu_on_shutoff_with_idempotent_rerun" {
+    _resize_stubs
+    run_fn do_resize vm2 -m 4096 -c 4
+    assert_eq 0 "$RC" "关机 VM 改内存/CPU 成功"
+    assert_contains "[ok] mem 2048M -> 4096M" "$OUT" "内存变更行"
+    assert_contains "[ok] vcpu 2 -> 4" "$OUT" "vcpu 变更行"
+    assert_contains "[STATUS] changed" "$OUT" "状态打标 changed"
+    assert_eq 1 "$(grep -c '^setmem vm2 4096M --config$' "$TMP_DIR/virsh.log")" "setmem 带单位与 --config"
+    assert_eq 1 "$(grep -c '^setvcpu vm2 4 --config$' "$TMP_DIR/virsh.log")" "setvcpu --config"
+
+    # 幂等：同值重跑 → 两项都 [skip]，状态 skipped，不再调 setmem/setvcpu
+    # （桩有状态：setmem 后 dumpxml 已反映 4096M/vcpu 4）
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_resize vm2 -m 4096 -c 4
+    assert_eq 0 "$RC" "同值重跑 rc 0"
+    assert_contains "[skip] mem already 4096M" "$OUT" "内存已是目标值"
+    assert_contains "[skip] vcpu already 4" "$OUT" "vcpu 已是目标值"
+    assert_contains "[STATUS] skipped" "$OUT" "状态打标 skipped"
+    assert_eq 0 "$(grep -c '^setmem' "$TMP_DIR/virsh.log")" "重跑不再调 setmem"
+}
+
+@test "t_resize_disk_offline_grow_and_shrink_refused" {
+    _resize_stubs
+    run_fn do_resize vm2 -s 40G
+    assert_eq 0 "$RC" "关机扩盘成功"
+    assert_contains "[ok] disk -> 40G" "$OUT" "扩盘行"
+    assert_contains "resize $TMP_DIR/vm2.qcow2 40G" "$(cat "$TMP_DIR/qemu-img.log")" "qemu-img resize 到目标值"
+    assert_contains "[STATUS] changed" "$OUT" "状态打标 changed"
+
+    # 幂等：同值重跑 → [skip]（桩有状态：resize 后 info 已是 40G）
+    run_fn do_resize vm2 -s 40G
+    assert_contains "[skip] disk already 40G" "$OUT" "已是目标值"
+    assert_contains "[STATUS] skipped" "$OUT" "skipped"
+    assert_eq 1 "$(grep -c "resize $TMP_DIR/vm2.qcow2 40G" "$TMP_DIR/qemu-img.log")" "重跑不再 resize"
+
+    # 缩盘拒绝；相对增量换算正确；非法输入给示例
+    run_fn do_resize vm2 -s 10G
+    assert_eq 1 "$RC" "缩盘拒绝"
+    assert_contains "shrinking is refused" "$ERR" "说明只扩不缩"
+
+    run_fn do_resize vm2 --disk +5G
+    assert_eq 0 "$RC" "相对增量成功"
+    assert_contains "resize $TMP_DIR/vm2.qcow2 45G" "$(cat "$TMP_DIR/qemu-img.log")" "40G+5G=45G"
+
+    run_fn do_resize vm2 --disk 15
+    assert_eq 1 "$RC" "无单位拒绝"
+    assert_contains "G suffix" "$ERR" "给单位示例"
+}
+
+@test "t_resize_disk_online_when_running" {
+    _resize_stubs
+    run_fn do_resize vm1 --disk 40G
+    assert_eq 0 "$RC" "运行中在线扩盘（不动内存/CPU）"
+    assert_contains "[ok] disk -> 40G" "$OUT" "扩盘行"
+    assert_contains "blockresize vm1 vda --size 40G" "$(cat "$TMP_DIR/virsh.log")" "走 virsh blockresize"
+    assert_contains "[STATUS] changed" "$OUT" "changed"
+    assert_contains "growpart" "$OUT" "提示 VM 内扩文件系统"
+}
+
 # ---------- destroy：永久删除（--snapshot 删除前先打内部快照） ----------
 
 @test "t_destroy_usage_and_plain_delete_skips_snapshot" {
