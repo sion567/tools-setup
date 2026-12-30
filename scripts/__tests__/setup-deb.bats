@@ -110,6 +110,52 @@ STUBEOF
     assert_contains "[warn] apt index refresh failed" "$ERR" "warns on stderr"
 }
 
+# 内核更新的固件策略：虚拟/云变体（virtual/kvm/aws/gcp/azure）不装 linux-firmware
+# （virtio 驱动在内核里，强装会白拉几百 MB 全厂商 blob——实测 noble 664MB）；
+# 物理变体（generic/hwe 等）照装。Debian 的 linux-image-* 无变体信号，按物理机处理。
+_do_kernel_update_fixture() {
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+echo "apt-get:$*" >> "$TMP_DIR/k.log"
+exit 0
+STUBEOF
+    run_fn bash -c 'unset DEBUG; set -Eeuo pipefail; source "$1";
+        need_root() { :; }
+        detect_distro() { :; }
+        use_apt_proxy() { :; }
+        apt_update() { :; }
+        dpkg() { cat "$TMP_DIR/dpkg-l"; }
+        log_net() { local l="$1"; shift; echo "log_net:$l" >> "$TMP_DIR/k.log"; "$@"; }
+        log_try() { local l="$1"; shift; echo "log_try:$l" >> "$TMP_DIR/k.log"; "$@"; }
+        apt_install() { echo "apt_install:$*" >> "$TMP_DIR/k.log"; }
+        do_kernel_update' _ "$SCRIPTS_DIR/setup-deb.sh"
+}
+
+@test "t_kernel_update_skips_firmware_for_virtual_variants" {
+    printf 'ii  linux-virtual\t6.8.0-163.163\tamd64\n' > "$TMP_DIR/dpkg-l"
+    _do_kernel_update_fixture
+    assert_eq 0 "$RC" "rc"
+    assert_contains "[skip] firmware not needed for virtual/cloud kernel variants" "$OUT" "虚拟变体跳过固件"
+    assert_contains "apt_install:linux-virtual" "$(cat "$TMP_DIR/k.log")" "元包照常安装"
+    assert_eq 0 "$(grep -c 'linux-firmware' "$TMP_DIR/k.log")" "全程不碰 linux-firmware"
+}
+
+@test "t_kernel_update_installs_firmware_for_generic_variants" {
+    printf 'ii  linux-generic\t6.8.0-163.163\tamd64\n' > "$TMP_DIR/dpkg-l"
+    _do_kernel_update_fixture
+    assert_eq 0 "$RC" "rc"
+    assert_not_contains "[skip] firmware" "$OUT" "物理变体不跳过"
+    assert_contains "log_try:apt install linux-firmware" "$(cat "$TMP_DIR/k.log")" "物理机照装固件"
+    assert_contains "apt_install:linux-firmware" "$(cat "$TMP_DIR/k.log")" "固件走 apt_install"
+}
+
+@test "t_kernel_update_installs_firmware_for_debian_image_meta" {
+    printf 'ii  linux-image-amd64\t6.1.0-28\tamd64\n' > "$TMP_DIR/dpkg-l"
+    _do_kernel_update_fixture
+    assert_eq 0 "$RC" "rc"
+    assert_contains "apt_install:linux-firmware" "$(cat "$TMP_DIR/k.log")" "Debian 元包无变体信号：照装固件"
+}
+
 @test "t_apt_proxy_url_prefers_http_and_avoids_sigpipe" {
     # 大量 apt-config 输出 + pipefail：awk 不能用 exit 提前关管道（会 141 SIGPIPE）
     stub apt-config <<'EOF'

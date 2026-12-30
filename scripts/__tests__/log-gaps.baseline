@@ -72,7 +72,7 @@ push-images die 1
 push-images err 0
 setup-deb swallow 94
 setup-deb full 46
-setup-deb ortrue 58
+setup-deb ortrue 60
 setup-deb unlogged 0
 setup-deb outbound 24
 setup-deb unwrapped 10
@@ -126,7 +126,7 @@ setup-rhel ortrue 59
 setup-rhel unlogged 0
 setup-rhel outbound 11
 setup-rhel unwrapped 6
-setup-rhel logcalls 19
+setup-rhel logcalls 21
 setup-rhel init 1
 setup-rhel die 1
 setup-rhel err 1

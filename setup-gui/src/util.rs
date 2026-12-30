@@ -278,6 +278,42 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unix 毫秒（作业标记 LSG_JOB 的唯一后缀用）
+pub fn now_unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// 作业标记前缀：远端命令的环境里带 LSG_JOB=<tag>（env 置于 sudo 之前，
+/// sudo -E 保留环境穿透整条进程链）。超时/看门狗/取消收场时，按标记在
+/// /proc/<pid>/environ 里找残留进程定向击杀——channel.close 只关 SSH 通道，
+/// 远端进程的 SIGHUP 是尽力而为，实测 apt-get 能存活 86 分钟持 dpkg 锁
+pub fn with_job_marker(cmd: &str, tag: &str) -> String {
+    format!("env LSG_JOB={tag} {cmd}")
+}
+
+/// 定向清理命令体（不含 sudo；由调用方按机器凭据包装）：扫 /proc/*/environ
+/// 找带标记的进程 TERM，2 秒后仍带标记的 KILL。自己这轮扫描不算目标
+/// （清理进程的环境里没有标记）。
+pub fn kill_leftovers_inner(tag: &str) -> String {
+    let t = format!("LSG_JOB={tag}");
+    format!(
+        "tag='{t}'; pids=''; \
+         for f in /proc/[0-9]*/environ; do grep -qa \"$tag\" \"$f\" 2>/dev/null && pids=\"$pids ${{f#/proc/}}\"; done; \
+         pids=$(printf '%s\\n' \"$pids\" | sed 's|/proc/||; s|/environ||g' | tr '\\n' ' ' | sed 's/^ //; s/ $//'); \
+         if [ -n \"$pids\" ]; then \
+             echo \"[ok] killing leftover(s): $pids\"; \
+             kill -TERM $pids 2>/dev/null; sleep 2; \
+             alive=''; for p in $pids; do grep -qa \"$tag\" \"/proc/$p/environ\" 2>/dev/null && alive=\"$alive $p\"; done; \
+             [ -n \"${{alive# }}\" ] && {{ kill -KILL $alive 2>/dev/null; echo \"[ok] force killed:${{alive# }}\"; }}; \
+         else \
+             echo \"[info] no leftover process for {t}\"; \
+         fi"
+    )
+}
+
 /// Unix 毫秒（批次 id 生成用，保证递增且不与作业 id 混淆）
 pub fn now_unix_msecs() -> i64 {
     std::time::SystemTime::now()
@@ -476,6 +512,24 @@ impl SecretFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 作业标记与定向清理：标记 env 前缀置于 sudo 之前（-E 保留环境穿透进程链）；
+    // 清理体扫 /proc/*/environ 找带标记的进程 TERM→KILL，格式化占位符不外漏
+    #[test]
+    fn job_marker_prefix_and_kill_leftovers_body() {
+        let cmd = "sudo -S -p '' -E bash /root/.config/linux-setup-gui/setup-deb.sh kernel-update";
+        assert_eq!(
+            with_job_marker(cmd, "lsgjob-kernel-update-1700"),
+            format!("env LSG_JOB=lsgjob-kernel-update-1700 {cmd}")
+        );
+        let inner = kill_leftovers_inner("lsgjob-kernel-update-1700");
+        assert!(inner.contains("tag='LSG_JOB=lsgjob-kernel-update-1700'"), "marker literal embedded");
+        assert!(inner.contains("grep -qa"), "scans /proc/*/environ");
+        assert!(inner.contains("kill -TERM"), "TERM pass first");
+        assert!(inner.contains("kill -KILL"), "KILL pass after grace");
+        assert!(inner.contains("${alive# }"), "parameter expansion survives formatting");
+        assert!(!inner.contains("{{") && !inner.contains("}}"), "no format braces leak");
+    }
 
     #[test]
     fn secret_filter_masks_login_pass_even_across_chunks() {

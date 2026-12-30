@@ -351,6 +351,8 @@ pub(crate) struct App {
     pub job_filters: HashMap<u64, crate::util::SecretFilter>,
     /// job_id -> 批次 id（记录进历史；0 = 不属于任何批次）
     job_batch: HashMap<u64, i64>,
+    /// job_id -> 作业标记 LSG_JOB（超时/看门狗/取消收场时按标记定向清理远端残留）
+    job_tags: HashMap<u64, String>,
     /// machine_id -> 运行中作业数
     pub running: BTreeMap<String, usize>,
 
@@ -596,6 +598,7 @@ impl App {
             job_out: Default::default(),
             job_filters: Default::default(),
             job_batch: Default::default(),
+            job_tags: Default::default(),
             running: Default::default(),
             selected: None,
             tab: Tab::Wizard,
@@ -922,6 +925,12 @@ impl App {
             self.toast("注意：非 root 登录但没有可用的 sudo 密码（sudo -S 需要密码）");
         }
         let final_cmd = crate::steps::schema::wrap_final(&inner, use_sudo, false);
+        // 作业标记：env 置于 sudo 之前，sudo -E 保留环境穿透整条进程链
+        // （bash 脚本 → apt-get/dpkg/方法子进程全都带着 LSG_JOB）。
+        // 超时/看门狗/取消收场时按标记定向清理远端残留——channel.close 只关
+        // SSH 通道，SIGHUP 是尽力而为，实测 apt-get 能存活 86 分钟持 dpkg 锁
+        let job_tag = format!("lsgjob-{}-{}", step.id, crate::util::now_unix_ms());
+        let final_cmd = crate::util::with_job_marker(&final_cmd, &job_tag);
 
         let mut stdin_data = String::new();
         if use_sudo {
@@ -989,7 +998,8 @@ impl App {
         // 日志视图自动跟随：切到目标机器页签，输出落哪里就看到哪里
         self.log_view_machine = Some(machine_id.to_string());
         let title = step.title.clone();
-        self.spawn_raw(m, title, step_id.to_string(), req, uploads);
+        let job_id = self.spawn_raw(m, title, step_id.to_string(), req, uploads);
+        self.job_tags.insert(job_id, job_tag);
     }
 
     /// 清理 netplan 残留（可附带"完成后执行"链）
@@ -1269,6 +1279,47 @@ impl App {
         }
         if self.netplan.as_ref().map(|d| d.job_id) == Some(job_id) {
             self.netplan = None;
+        }
+        // 超时/看门狗/取消/连接异常收场：远端进程可能没死透（收场动作只是 channel.close，
+        // SIGHUP 是尽力而为——实测 apt-get 存活 86 分钟持 dpkg 锁）。带作业标记的命令
+        // 另发一条独立连接的定向清理（扫 /proc/*/environ，TERM→KILL），残留必然释放
+        let job_tag = self.job_tags.remove(&job_id);
+        let suspect = match &result {
+            Ok(o) => o.timed_out || o.watchdog_fired || o.exit_code == Some(130),
+            Err(_) => !canceled,
+        };
+        if suspect && let Some(tag) = job_tag {
+            if let Some(m) = self.state.machine(&machine_id).cloned() {
+                let use_sudo = !m.root_login();
+                let cmd = crate::steps::schema::wrap_final(
+                    &crate::util::kill_leftovers_inner(&tag),
+                    use_sudo,
+                    false,
+                );
+                let mut stdin_data = String::new();
+                if use_sudo {
+                    if let Some(pw) = m.login_password() {
+                        if !pw.is_empty() {
+                            stdin_data.push_str(pw);
+                            stdin_data.push('\n');
+                        }
+                    }
+                }
+                let req = ExecRequest {
+                    command: cmd,
+                    stdin_data,
+                    pty: false,
+                    timeout: Duration::from_secs(120),
+                    no_output_watchdog: None,
+                    cancel: None,
+                };
+                self.spawn_side_raw(
+                    m,
+                    "清理残留进程（按作业标记）".into(),
+                    format!("lsg-kill:{tag}"),
+                    req,
+                );
+            }
         }
         let step_tag = self.job_steps.remove(&job_id).map(|(_, t)| t);
         let batch_id = self.job_batch.remove(&job_id).unwrap_or(0);

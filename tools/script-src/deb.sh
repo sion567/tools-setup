@@ -478,21 +478,33 @@ do_kernel_update() {
 
     apt_update
 
-    # 找已安装的内核元包：Ubuntu generic/virtual/云变体（含 hwe-XX.XX）；Debian 用 linux-image-<arch> 元包
+    # 找已安装的内核元包：Ubuntu generic/virtual/云变体（含 hwe-XX.XX）；Debian 用 linux-image-<arch> 元包。
+    # 两条管道都要兜无匹配：pipefail 下 grep 无匹配（rc=1）会中止脚本，
+    # Debian 的回退分支此前就因此不可达（实测暴露）
     local metas
     metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
         | grep -E '^linux-(generic|virtual|lowlatency|kvm|aws|gcp|azure|oem)(-hwe-[0-9]{2}\.[0-9]{2})?$' \
-        | LC_ALL=C sort -u)
+        | LC_ALL=C sort -u) || true
     if [ -z "$metas" ]; then
         metas=$(dpkg -l 2>/dev/null | awk '/^ii/{print $2}' \
-            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | LC_ALL=C sort -u)
+            | grep -E '^linux-image-(amd64|arm64|armhf|i386)$' | LC_ALL=C sort -u) || true
     fi
     [ -n "$metas" ] || die "no kernel meta package found (unknown kernel variant)"
 
     echo "Upgrading kernel meta package(s): $metas"
     log_net "apt install kernel meta packages" apt_install $metas
-    # 固件随内核一起更新（个别系统没有该包，失败忽略）
-    log_try "apt install linux-firmware" apt_install linux-firmware
+    # 固件随内核一起更新——仅物理变体（generic/hwe/lowlatency/oem）。
+    # virtual/kvm/aws/gcp/azure 等虚拟/云变体不需要厂商固件（virtio 驱动在内核里），
+    # 强装 linux-firmware 会白拉几百 MB 全厂商 blob（实测 noble 上 664MB，VM 纯浪费）。
+    # Debian 的 linux-image-* 元包无变体信号，按物理机处理照装（个别系统没有该包，失败忽略）
+    case "$metas" in
+        *virtual*|*kvm*|*aws*|*gcp*|*azure*)
+            echo "[skip] firmware not needed for virtual/cloud kernel variants ($metas)"
+            ;;
+        *)
+            log_try "apt install linux-firmware" apt_install linux-firmware
+            ;;
+    esac
 
     echo ""
     echo "[ok] kernel updated. REBOOT REQUIRED to boot into it."
