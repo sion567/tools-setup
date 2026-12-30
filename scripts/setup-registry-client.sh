@@ -131,7 +131,8 @@ fi
 #   LOG_SLOW_SECS=30     log_cmd 耗时达到它就在终端打 [warn] slow
 #   LOG_KEEP=30          每个脚本保留最近多少次运行
 #   LOG_MAX_CAPTURE=4000 被吞命令 / 现场的单条输出写进文件的最大字符数
-#   HEARTBEAT_INTERVAL   log_cmd 包装的命令多少秒没有新输出就打一行 still running（默认 60；0 = 关）
+#   HEARTBEAT_INTERVAL   log_cmd 包装的命令静默多久打一行 still running（默认 60；0 = 关）；
+#                        行内秒数是「距上次输出的累计静默时长」（10s/20s/30s 递增）
 #   LOG_HB_POLL=5        心跳检查的间隔秒
 #   TRACE=0              1 = set -x 追踪只写事件文件，终端不变
 LOG_DIR="${LOG_DIR-/var/log/linux-setup}"
@@ -242,17 +243,29 @@ _log_hb_start() { # $1=标签：后台盯着抄送文件，HEARTBEAT_INTERVAL �
     [ -n "$LOG_FILE" ] && [ "${HEARTBEAT_INTERVAL:-60}" -gt 0 ] 2>/dev/null || return 0
     local label="$1" parent=$BASHPID poll="${LOG_HB_POLL:-5}" every="${HEARTBEAT_INTERVAL:-60}"
     (
-        local last idle=0 now
+        local last idle=0 printed=0 now line=""
         last=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)
         while :; do
             sleep "$poll" >/dev/null 2>&1 || break
             kill -0 "$parent" 2>/dev/null || exit 0     # 父进程没了（被 kill）就退出，不留孤儿
             now=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)
-            if [ "$now" != "$last" ]; then last=$now; idle=0; continue; fi
+            if [ "$now" != "$last" ]; then
+                # 只落了上一行心跳自己的量 → 不算输出（tee 会把心跳写进 LOG_FILE，
+                # 不排除的话自己的心跳会把 idle 归零，累计秒数永远涨不上去）
+                if [ -n "$line" ] && [ "$now" -eq "$((last + ${#line} + 1))" ]; then
+                    last=$now
+                    continue
+                fi
+                last=$now; idle=0; printed=0; continue
+            fi
             idle=$((idle + poll))
-            if [ "$idle" -ge "$every" ]; then
-                printf '[info] still running: %s (%ss without output)\n' "$label" "$idle"
-                idle=0
+            # 心跳显示累计静默秒数（10s/20s/30s…一行比一行涨，肉眼可读进度）；
+            # 打印节奏仍是每 every 秒一行（idle 与上次打印点的差值判断）
+            if [ $((idle - printed)) -ge "$every" ]; then
+                line="$(printf '[info] still running: %s (%ss without output)' "$label" "$idle")"
+                printf '%s\n' "$line"
+                last=$(( last + ${#line} + 1 ))   # 自己这行会经 tee 落盘，预记进基线
+                printed=$idle
             fi
         done
     ) &

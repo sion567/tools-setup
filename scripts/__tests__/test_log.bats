@@ -132,7 +132,9 @@ _demo_live() {                     # 先出一行，等测试放行后再出一�
 }
 _demo_heartbeat() {
     log_init demo
-    log_cmd "silent apt" sleep 3
+    # 阻塞等测试放行（$TMP_DIR/go）：LOG_HB_POLL=0.05 下心跳密集，断言「≥2 行且递增」
+    # 与并行负载解耦（负载只影响行数增速，不影响递增语义）
+    log_cmd "silent apt" bash -c 'while [ ! -e "$TMP_DIR/go" ]; do /bin/sleep 0.05; done'
 }
 _demo_trace() {
     TRACE=1
@@ -298,9 +300,24 @@ pipe ok" "$(term)" "no stray output from subshells inheriting the EXIT trap"
 exec /bin/sleep "$@"
 EOF
     export HEARTBEAT_INTERVAL=2 LOG_HB_POLL=1
-    run_demo _demo_heartbeat
-    assert_eq 0 "$RC" "rc"
-    assert_contains "[info] still running: silent apt (" "$OUT" "a silent command gets heartbeat lines"
+    # 后台跑阻塞型 demo，8 秒后放行（LOG_HB_POLL 只收整数，1s 一醒）：
+    # idle 会到 6~8，产出 ≥3 行心跳且递增——并行负载 2 倍慢也不至于少于 2 行
+    ( bash "$TMP_DIR/demo.sh" _demo_heartbeat ) >"$TMP_DIR/hb-out" 2>&1 &
+    local pid=$!
+    real_sleep 8
+    : > "$TMP_DIR/go"
+    wait "$pid"
+    # 心跳显示「距上次输出的累计静默秒数」：多行心跳秒数严格递增（此前每行都重置成
+    # 间隔值，看不出静默了多久）
+    local hb n1 n2
+    hb="$(grep -oE 'still running: silent apt \([0-9]+s without output\)' "$TMP_DIR/hb-out" || true)"
+    assert_contains "still running: silent apt (" "$hb" "a silent command gets heartbeat lines"
+    local lines
+    lines="$(printf '%s\n' "$hb" | grep -c .)"
+    [ "$lines" -ge 2 ] || { echo "  FAIL [need >=2 heartbeats] got $lines: $hb" >&2; return 1; }
+    n1="$(printf '%s\n' "$hb" | sed -n '1s/.*(\([0-9]*\)s.*/\1/p')"
+    n2="$(printf '%s\n' "$hb" | sed -n '2s/.*(\([0-9]*\)s.*/\1/p')"
+    [ -n "$n1" ] && [ -n "$n2" ] && [ "$n2" -gt "$n1" ] || { echo "  FAIL [heartbeats must grow] got: $hb" >&2; return 1; }
 }
 
 @test "t_log_trace_goes_to_event_file_only" {
