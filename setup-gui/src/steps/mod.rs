@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn builtin_group_snapshot() {
         let reg = builtin::builtin_steps();
-        assert_eq!(reg.len(), 94, "内置步骤数变化，请同步更新分组快照"); // 82 + 安全基线 11 张（setup-security.sh）+ kvm-resize
+        assert_eq!(reg.len(), 94, "内置步骤数变化，请同步更新分组快照"); // 82 + 安全基线 11 张（setup-security.sh）+ kvm-resize - 1（汇总机私服+缓存合卡）+ 1（现网私服探测预填卡）
         let expected = |id: &str| -> &'static str {
             match id {
                 "detect" | "static-ip" | "proxy" => builtin::GROUP_BASICS,

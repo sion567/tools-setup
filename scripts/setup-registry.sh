@@ -5,7 +5,22 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 # ============================================================
 # 内网镜像私服部署工具 —— 在汇总机/服务器上运行
-# 版本: v1.1.0
+# 版本: v1.2.0
+# 修复说明(v1.2.0):
+#   - 部署幂等化（防覆盖）：host/cache 部署前先探测同名容器——
+#     ① /v2/ 健康（running 且接口 200）→ 跳过部署，沿用现网端口/数据目录并打印
+#        现网镜像/端口/目录（cache 含上游）；本次传入参数与现网不一致也以现网为准，
+#        绝不重建（重建会让已接入客户端指向旧地址、镜像清单劈成两半）。
+#        镜像版本不一致只 [warn] 不自动升级
+#     ② 存在但不健康 → 报错退出，要求显式 remove（数据目录保留）后重跑
+#     docker label org.linux-setup.role 只标注来源（本工具部署 / 旧版本部署或手工
+#     自建），不作为跳过的门槛——v1.1.0 部署的容器没有标签，重跑必须能安全跳过。
+#     docker run 从不删除宿主机数据目录，整条部署链路无删数据动作
+#   - docker run 打 --label org.linux-setup.managed/role：重启不丢，
+#     docker inspect 可读，是"本工具部署"的持久标记
+#   - 全新部署时端口被占自动顺延（+1 起找空闲，最多试 20 个，[chg] 提示）
+#   - 新增 pair 子命令：一键部署 host+cache 两个容器（汇总机标准布局）；
+#     CACHE_ENABLED=0/空 只装私服
 # 修复说明(v1.1.0):
 #   - 默认镜像 registry:2 → registry:3.1.4：2.8 已 EOL 不再收安全修复；
 #     3.1.2+ 含缓存模式的 CVE-2026-85747 修复。v3 对本工具的最小化用法
@@ -19,6 +34,7 @@ fi
 #     manifest 返回 405，GUI 私服面板的"删 tag"不可用（registry 默认禁删）
 # 用途: 解决"每台机器重复从公网拉同一批镜像"—— 一台机器拉一次，全内网共享
 #
+#   ./setup-registry.sh pair [私服端口] [缓存端口]  # 一键部署 host+cache（推荐）
 #   ./setup-registry.sh host [端口]        # registry 托管实例（存镜像，可 push）
 #   ./setup-registry.sh cache [端口]       # registry 代理缓存实例（透明缓存 docker.io）
 #   ./setup-registry.sh harbor [安装包]    # Harbor（UI/权限/回收，2C4G+，需自备离线安装包）
@@ -26,7 +42,8 @@ fi
 #   ./setup-registry.sh test [地址]        # 私服连通性自检（默认 127.0.0.1:5000）
 #   ./setup-registry.sh remove host|cache|harbor  # 停止并删除实例（数据目录保留）
 #
-# 三个实例互不冲突，可并存：
+# host 和 cache 必须是两个容器（REGISTRY_PROXY_REMOTEURL 一设实例即只读，
+# 不能与可 push 的私服合一），各用各的端口与数据目录，互不冲突可并存：
 #   host  : 私有镜像仓库。import-images.sh registry / push-images.sh 把镜像推进来，
 #           各组机器 docker pull <私服>/<镜像> 拉走
 #   cache : pull-through 缓存。客户端 registry-mirrors 指它后，docker.io 镜像
@@ -41,11 +58,12 @@ fi
 #   REGISTRY_DATA_DIR(/data/registry) CACHE_DATA_DIR(/data/registry-cache)
 #   REG_CACHE_UPSTREAM(docker.1ms.run) REG_CACHE_PROXY(缺省继承当前 shell 的
 #   http(s)_proxy——cache 进程拉上游镜像站要走代理，内网无直连出网时必需)
+#   CACHE_ENABLED(pair 子命令是否部署 cache，默认 1)
 #   HARBOR_DATA_DIR(/data/harbor) HARBOR_HOST(registry.internal)
 #   HARBOR_HTTP_PORT(80) HARBOR_ADMIN_PASSWORD(不设则自动生成并打印)
 # ============================================================
 set -uo pipefail
-VERSION="v1.1.0"
+VERSION="v1.2.0"
 
 # >>> RETRY-MODULE-BEGIN (copied from tools/script-src/retry.sh; keep in sync) >>>
 # 标准重试模块（规范源：tools/script-src/retry.sh；独立脚本内嵌同一份并逐字校验）
@@ -105,9 +123,14 @@ CACHE_PORT="${CACHE_PORT:-5001}"
 REGISTRY_DATA_DIR="${REGISTRY_DATA_DIR:-/data/registry}"
 CACHE_DATA_DIR="${CACHE_DATA_DIR:-/data/registry-cache}"
 REG_CACHE_UPSTREAM="${REG_CACHE_UPSTREAM:-https://docker.1ms.run}"
+CACHE_ENABLED="${CACHE_ENABLED:-1}"
 HARBOR_DATA_DIR="${HARBOR_DATA_DIR:-/data/harbor}"
 HARBOR_HOST="${HARBOR_HOST:-registry.internal}"
 HARBOR_HTTP_PORT="${HARBOR_HTTP_PORT:-80}"
+# "本工具部署"的持久标记：docker run 写入，重启不丢、docker inspect 可读。
+# 探测同名容器时靠它区分「我们的（可幂等跳过/要求显式重建）」和「用户自建的（绝不碰）」
+REG_LABEL_MANAGED="org.linux-setup.managed"
+REG_LABEL_ROLE="org.linux-setup.role"
 
 if [ -t 1 ]; then
   GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[0;33m'; NC=$'\033[0m'
@@ -493,13 +516,94 @@ ensure_image() {
   fi
 }
 
-# 容器名冲突检查：同名容器（含已停止的）会让 docker run 直接失败
-ensure_no_container() {
-  local name="$1"
-  if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
-    err "已存在同名容器 $name。若要重建：./setup-registry.sh remove host 先删，再重跑。"
-    exit 1
+# ============================================================
+# 部署前探测（幂等 / 防覆盖的核心）
+#   absent    : 没有同名容器 → 走全新部署
+#   healthy   : 同名容器且 /v2/ 健康 → 跳过部署、沿用现网端口/数据目录。
+#               标签只用来标注来源（本工具部署 / 旧版本部署或手工自建），
+#               不作为跳过的门槛——v1.1.0 部署的容器没有标签，重跑必须能安全跳过
+#   unhealthy : 同名容器不健康 → 报错退出，要求显式 remove 后重跑
+# 保证：deploy 全程不删除任何宿主机数据目录；唯一删容器的是显式 remove（数据保留）。
+# ============================================================
+reg_inspect() { # $1=format $2=容器名 → 打印查询结果（空=查不到）。探测对象可能不存在
+  #               （比如还没部署），失败静默由调用方兜底；本函数被多次调用，集中一处封装
+  local out rc=0
+  out="$(docker inspect -f "$1" "$2")" || rc=$?
+  printf '%s' "$out"
+  return 0
+}
+
+registry_instance_state() { # $1=容器名 $2=期望role(host|cache) → 打印 "<state>|<标签role>"
+  #                           state ∈ absent|healthy|unhealthy；absent 时标签为空
+  # 探存在用 log_probe：容器不在是常态（首次部署），docker 的报错进事件文件不当终端噪音
+  local name="$1" want="$2" role running port
+  log_probe "probe registry container $name" docker inspect -f '{{.Id}}' "$name" \
+    || { printf 'absent|'; return 0; }
+  role="$(reg_inspect "{{index .Config.Labels \"$REG_LABEL_ROLE\"}}" "$name")"
+  running="$(reg_inspect '{{.State.Running}}' "$name")"
+  port="$(reg_inspect '{{(index (index .HostConfig.PortBindings "5000/tcp") 0).HostPort}}' "$name")"
+  if [ "$running" = "true" ] && wait_registry "http://127.0.0.1:${port:-0}/v2/"; then
+    printf 'healthy|%s' "$role"; return 0
   fi
+  printf 'unhealthy|%s' "$role"
+}
+
+adopt_or_fail() { # $1=role $2=容器名 $3=本次期望端口 $4=state $5=标签role
+                  # 已装实例的处理：healthy→打印现网参数并跳过；unhealthy→报错退出不自动重建
+  local role="$1" name="$2" want_port="$3" state="$4" label="$5"
+  local port dir upstream="" img origin
+  port="$(reg_inspect '{{(index (index .HostConfig.PortBindings "5000/tcp") 0).HostPort}}' "$name")"
+  dir="$(reg_inspect '{{range .Mounts}}{{if eq .Destination "/var/lib/registry"}}{{.Source}}{{end}}{{end}}' "$name")"
+  img="$(reg_inspect '{{.Config.Image}}' "$name")"
+  if [ "$role" = "cache" ]; then
+    # sed 而非 grep -m1：读完全部输入再出结果，避免管道提前退出
+    upstream="$(reg_inspect '{{json .Config.Env}}' "$name" \
+      | tr ',' '\n' | sed -n 's/.*REGISTRY_PROXY_REMOTEURL=\([^"]*\).*/\1/p' | cut -d= -f2-)"
+  fi
+  if [ "$label" = "$role" ]; then
+    origin="本工具部署"
+  else
+    origin="无本工具标签，旧版本部署或手工/其他工具部署"
+  fi
+  # 机器可读行：GUI 部署卡收尾解析它，把现网参数覆盖保存回输入框（回填），
+  # 与 facts 子命令 / 探测卡同款格式
+  echo "REGFACT role=$role state=$state label=$label image=$img port=$port dir=$dir${upstream:+ upstream=$upstream}"
+  if [ "$state" = "healthy" ]; then
+    ok "${name} 已安装，沿用现网（来源：${origin}；镜像 ${img:-?}，现网端口 ${port:-?}，数据目录 ${dir:-?}${upstream:+，上游 ${upstream}}）"
+    log_chg "skip" "$name" "already-healthy by=${origin} image=${img:-?} port=${port:-?} dir=${dir:-?}${upstream:+ upstream=$upstream}"
+    if [ -n "$img" ] && [ "$img" != "$REGISTRY_IMAGE" ]; then
+      warn "现网镜像 ${img} 与本次指定 ${REGISTRY_IMAGE} 不一致：未自动升级（数据目录兼容，要升级请显式 remove 后重跑）"
+    fi
+    if [ -n "$port" ] && [ "$port" != "$want_port" ]; then
+      warn "本次传入端口 ${want_port} 与现网 ${port} 不一致：忽略本次参数、沿用现网实例"
+      warn "（要换端口/目录必须显式重建：./setup-registry.sh remove ${role} —— 数据目录保留；客户端地址要跟着改）"
+    fi
+    return 0
+  fi
+  err "检测到 ${name} 已存在（${origin}）但 /v2/ 不健康：端口=${port:-未知}。"
+  err "为防误伤已有数据，不自动重建。确认后执行: ./setup-registry.sh remove ${role} （数据目录保留），再重跑部署。"
+  log_diag
+  exit 1
+}
+
+pick_free_port() { # $1=期望端口 $2=容器名 → 打印可用端口（仅全新部署会走到这里）
+  # 诊断必须走 stderr：本函数在 port="$(...)" 里跑，stdout 只能是端口号本身
+  local want="$1" name="$2" n="$1" i listeners
+  log_probe "pick_free_port check ss" command -v ss || { printf '%s' "$want"; return 0; }
+  # 监听清单只采一次；ss 万一失败按空串处理（退化为不做顺延检查）
+  listeners="$(ss -ltnH | awk '{print $4}')"
+  for i in $(seq 0 19); do
+    n=$((want + i))
+    if ! printf '%s\n' "$listeners" | grep -q ":${n}\$"; then
+      if [ "$i" -gt 0 ]; then
+        warn "端口 ${want} 已被占用，自动顺延到 ${n}（请按新端口放行防火墙/配置客户端）" >&2
+        log_chg "shift" "port $name" "$want -> $n" >&2
+      fi
+      printf '%s' "$n"; return 0
+    fi
+  done
+  warn "端口 ${want} 起连续 20 个都被占用，仍尝试 ${want}（docker run 会报错，请手工换端口）" >&2
+  printf '%s' "$want"
 }
 
 wait_registry() {
@@ -539,19 +643,31 @@ detect_ip() {
 deploy_host() {
   local port="${1:-$REGISTRY_PORT}"
   check_docker
-  ensure_no_container "registry"
+  local ret state label
+  ret="$(registry_instance_state registry host)"
+  state="${ret%%|*}"; label="${ret#*|}"
+  if [ "$state" != "absent" ]; then
+    adopt_or_fail host registry "$port" "$state" "$label"; return 0
+  fi
   ensure_image
   mkdir -p "$REGISTRY_DATA_DIR"
-  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_STORAGE_DELETE_ENABLED=true -v ${REGISTRY_DATA_DIR}:/var/lib/registry --name registry $REGISTRY_IMAGE"
+  if [ -n "$(ls -A "$REGISTRY_DATA_DIR")" ]; then
+    ok "数据目录 ${REGISTRY_DATA_DIR} 已存在且非空：沿用其中数据（可能是 remove 后的重部署）"
+  fi
+  port="$(pick_free_port "$port" registry)"
+  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_STORAGE_DELETE_ENABLED=true --label ${REG_LABEL_MANAGED}=true --label ${REG_LABEL_ROLE}=host -v ${REGISTRY_DATA_DIR}:/var/lib/registry --name registry $REGISTRY_IMAGE"
   if ! log_cmd "start registry container" docker run -d --restart=always -p "${port}:5000" \
       -e "REGISTRY_STORAGE_DELETE_ENABLED=true" \
+      --label "${REG_LABEL_MANAGED}=true" \
+      --label "${REG_LABEL_ROLE}=host" \
       -v "$REGISTRY_DATA_DIR:/var/lib/registry" \
       --name registry "$REGISTRY_IMAGE"; then
     err "registry 容器启动失败，看 docker logs registry"; exit 1
   fi
   log_chg "start" "registry container" "port=$port"
   if wait_registry "http://127.0.0.1:${port}/v2/"; then
-    ok "私服已就绪: http://127.0.0.1:${port} （数据目录 ${REGISTRY_DATA_DIR}）"
+    ok "部署成功，私服已就绪: http://127.0.0.1:${port} （数据目录 ${REGISTRY_DATA_DIR}）"
+    echo "REGFACT role=host state=healthy label=host image=$REGISTRY_IMAGE port=$port dir=$REGISTRY_DATA_DIR"
   else
     warn "容器已启动但 /v2/ 暂未响应（10s 内），稍后用 test 子命令复查"
   fi
@@ -572,9 +688,18 @@ deploy_host() {
 deploy_cache() {
   local port="${1:-$CACHE_PORT}"
   check_docker
-  ensure_no_container "registry-cache"
+  local ret state label
+  ret="$(registry_instance_state registry-cache cache)"
+  state="${ret%%|*}"; label="${ret#*|}"
+  if [ "$state" != "absent" ]; then
+    adopt_or_fail cache registry-cache "$port" "$state" "$label"; return 0
+  fi
   ensure_image
   mkdir -p "$CACHE_DATA_DIR"
+  if [ -n "$(ls -A "$CACHE_DATA_DIR")" ]; then
+    ok "数据目录 ${CACHE_DATA_DIR} 已存在且非空：沿用其中缓存（可能是 remove 后的重部署）"
+  fi
+  port="$(pick_free_port "$port" registry-cache)"
   # cache 进程拉上游镜像站需要出网：优先显式 REG_CACHE_PROXY，
   # 否则继承当前 shell 的代理变量（setup-proxy apply 后登录 shell/ sudo -E 都有）
   local p="${REG_CACHE_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
@@ -586,16 +711,19 @@ deploy_cache() {
     warn "没有检测到代理变量；若本机不能直连上游 $REG_CACHE_UPSTREAM，缓存将拉不到镜像"
     warn "（用 REG_CACHE_PROXY=代理URL ./setup-registry.sh cache 显式指定）"
   fi
-  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM} ${proxy_args[*]:-} -v ${CACHE_DATA_DIR}:/var/lib/registry --name registry-cache $REGISTRY_IMAGE"
+  info_run "docker run -d --restart=always -p ${port}:5000 -e REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM} --label ${REG_LABEL_MANAGED}=true --label ${REG_LABEL_ROLE}=cache ${proxy_args[*]:-} -v ${CACHE_DATA_DIR}:/var/lib/registry --name registry-cache $REGISTRY_IMAGE"
   if ! log_cmd "start registry-cache container" docker run -d --restart=always -p "${port}:5000" \
       -e "REGISTRY_PROXY_REMOTEURL=${REG_CACHE_UPSTREAM}" \
+      --label "${REG_LABEL_MANAGED}=true" \
+      --label "${REG_LABEL_ROLE}=cache" \
       ${proxy_args[@]+"${proxy_args[@]}"} \
       -v "$CACHE_DATA_DIR:/var/lib/registry" \
       --name registry-cache "$REGISTRY_IMAGE"; then
     err "registry-cache 容器启动失败，看 docker logs registry-cache"; exit 1
   fi
   if wait_registry "http://127.0.0.1:${port}/v2/"; then
-    ok "缓存实例已就绪: http://127.0.0.1:${port} （上游 ${REG_CACHE_UPSTREAM}，数据目录 ${CACHE_DATA_DIR}）"
+    ok "部署成功，缓存实例已就绪: http://127.0.0.1:${port} （上游 ${REG_CACHE_UPSTREAM}，数据目录 ${CACHE_DATA_DIR}）"
+    echo "REGFACT role=cache state=healthy label=cache image=$REGISTRY_IMAGE port=$port dir=$CACHE_DATA_DIR upstream=$REG_CACHE_UPSTREAM"
   else
     warn "容器已启动但 /v2/ 暂未响应（10s 内），稍后用 test 子命令复查"
   fi
@@ -607,6 +735,24 @@ deploy_cache() {
   echo "     （registry-mirrors 只对 docker.io 生效；gcr.io/quay.io 等不缓存）"
   echo "  2. 缓存实例只能拉不能推，私有镜像请推 host 实例"
   echo "  3. 别忘了防火墙放行 ${port}/tcp"
+}
+
+# ============================================================
+# pair: 汇总机一键部署 —— 私服(host) + docker.io 缓存(cache)
+# 两个容器、两个端口、两个数据目录（REGISTRY_PROXY_REMOTEURL 一设实例即只读，
+# 缓存不能与可 push 的私服合一）；各自独立走探测，已装健康的自动跳过，
+# 缺哪个补哪个，重复执行安全。CACHE_ENABLED=0/空 只装私服
+# ============================================================
+deploy_pair() {
+  local host_port="${1:-$REGISTRY_PORT}" cache_port="${2:-$CACHE_PORT}"
+  deploy_host "$host_port"
+  echo ""
+  if [ "$CACHE_ENABLED" = "1" ]; then
+    deploy_cache "$cache_port"
+  else
+    ok "CACHE_ENABLED 未启用，跳过缓存实例（只部署私服）"
+    log_chg "skip" "registry-cache" "CACHE_ENABLED not enabled"
+  fi
 }
 
 # ============================================================
@@ -757,6 +903,32 @@ remove_container() {
   fi
 }
 
+# ============================================================
+# facts: 机器可读的现网实例清单 —— GUI「探测现网私服参数」卡的数据源（同款语义），
+#        也给 CLI 排查用。一行一实例；absent 时不带 image/port/dir 字段
+# ============================================================
+do_facts() {
+  local spec role name ret state label port dir img upstream
+  for spec in host:registry cache:registry-cache; do
+    role="${spec%%:*}"; name="${spec#*:}"
+    ret="$(registry_instance_state "$name" "$role")"
+    state="${ret%%|*}"; label="${ret#*|}"
+    if [ "$state" = "absent" ]; then
+      echo "REGFACT role=$role state=absent"
+      continue
+    fi
+    port="$(reg_inspect '{{(index (index .HostConfig.PortBindings "5000/tcp") 0).HostPort}}' "$name")"
+    dir="$(reg_inspect '{{range .Mounts}}{{if eq .Destination "/var/lib/registry"}}{{.Source}}{{end}}{{end}}' "$name")"
+    img="$(reg_inspect '{{.Config.Image}}' "$name")"
+    upstream=""
+    if [ "$role" = "cache" ]; then
+      upstream="$(reg_inspect '{{json .Config.Env}}' "$name" \
+        | tr ',' '\n' | sed -n 's/.*REGISTRY_PROXY_REMOTEURL=\([^"]*\).*/\1/p' | cut -d= -f2-)"
+    fi
+    echo "REGFACT role=$role state=$state label=$label image=$img port=$port dir=$dir${upstream:+ upstream=$upstream}"
+  done
+}
+
 info_run() { echo "${YELLOW}\$ ${1}${NC}" >&2; }
 
 usage() {
@@ -764,15 +936,21 @@ usage() {
   cat <<'EOF'
 用法: ./setup-registry.sh <子命令> [参数]
 
+  pair [私服端口] [缓存端口]  一键部署私服(5000)+缓存(5001)，已装健康的自动跳过（推荐）
   host [端口]        部署 registry 托管实例（默认端口 5000，可 push）
   cache [端口]       部署 registry 代理缓存实例（默认端口 5001，只读缓存 docker.io）
   harbor [安装包]    用离线安装包部署 Harbor（需 harbor-offline-installer-*.tgz）
   show               查看实例状态、镜像目录、磁盘占用
   test [地址]        私服连通性自检（默认 127.0.0.1:5000）
+  facts              现网实例机器可读清单（REGFACT 行，GUI 探测预填用）
   remove <实例>      停止并删除实例（host|cache|harbor，数据目录保留）
+
+部署幂等：同名容器 /v2/ 健康就跳过沿用（旧版部署或自建的也沿用，label 只标注来源），
+参数与现网不一致以现网为准；不健康才拒绝重建（需显式 remove），绝不覆盖已有数据。
 
 环境变量可覆盖默认值: REGISTRY_IMAGE(默认 registry:3.1.4) REGISTRY_PORT
   CACHE_PORT REGISTRY_DATA_DIR CACHE_DATA_DIR REG_CACHE_UPSTREAM
+  CACHE_ENABLED(pair 是否部署缓存，默认 1)
   HARBOR_DATA_DIR HARBOR_HOST HARBOR_HTTP_PORT HARBOR_ADMIN_PASSWORD
 EOF
 }
@@ -782,11 +960,13 @@ main() {
   log_diag_register registry
   local action="${1:-help}"
   case "$action" in
+    pair)   shift; deploy_pair "$@" ;;
     host)   shift; deploy_host "$@" ;;
     cache)  shift; deploy_cache "$@" ;;
     harbor) shift; deploy_harbor "$@" ;;
     show)   do_show ;;
     test)   shift; do_test "$@" ;;
+    facts)  do_facts ;;
     remove) shift; do_remove "$@" ;;
     --version|-v) echo "setup-registry.sh $VERSION" ;;
     --help|-h|help|"") usage ;;

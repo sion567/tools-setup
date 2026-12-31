@@ -929,6 +929,9 @@ fn preview_command(app: &App, machine_id: &str, step: &StepDef) -> String {
                 builtin::health_cmd(&app.state.settings.health_url, &app.state.settings.proxy)
             );
         }
+        if step.id == builtin::NATIVE_REGISTRY_FACTS {
+            return builtin::REGISTRY_FACTS_CMD.to_string();
+        }
         if step.id == builtin::NATIVE_JOIN_WORKER {
             // 预览实际执行的命令：含心跳包装（kubeadm kubelet-check 静默期喂狗），不只裸 join 命令
             return match m

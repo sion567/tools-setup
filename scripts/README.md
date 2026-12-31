@@ -223,15 +223,18 @@ tar -xf 测试组-full-export-*.tar -C submissions/测试组
 #### 7.5.1 服务端部署（汇总机/服务器，三选一或并存）
 
 ```bash
-./setup-registry.sh host              # registry 托管实例（5000端口，可 push）—— 最轻量，推荐起步
+./setup-registry.sh pair              # 一键部署 host(5000) + cache(5001)——推荐起步
+./setup-registry.sh host              # registry 托管实例（5000端口，可 push）
 ./setup-registry.sh cache             # registry 代理缓存（5001端口，透明缓存 docker.io）
 ./setup-registry.sh harbor            # Harbor（UI/权限/垃圾回收，2C4G+，需自备离线安装包）
 ```
 
 - 默认镜像 **registry:3.1.4**（`REGISTRY_IMAGE` 环境变量可改）。不要再用 registry:2：2.8 已 EOL 不再收安全修复；3.1.2 之前的缓存模式还有 CVE-2026-85747。v3 对本工具的最小化用法完全兼容（默认端口 5000、存储根 `/var/lib/registry`、`REGISTRY_PROXY_REMOTEURL` 都没变），v2 存储数据可直接复用。
+- `pair`：`host` + `cache` 一键装俩（`CACHE_ENABLED=0` 只装私服）。两者虽用同一个 registry 镜像，但 `REGISTRY_PROXY_REMOTEURL` 一设实例即只读，私服与缓存**必须分容器**（各自端口/数据目录），这是 registry 的硬限制不是本工具的设计。
 - `host`：私有镜像仓库，`import-images.sh` / `push-images.sh` 把镜像推进去。默认数据目录 `/data/registry`（环境变量 `REGISTRY_DATA_DIR` 可改）。
 - `cache`：pull-through 缓存，客户端把 `registry-mirrors` 指它后，docker.io 镜像**不用改名**即透明缓存（上游默认 `docker.1ms.run`，`REG_CACHE_UPSTREAM` 可改）。注意：①`registry-mirrors` 只对 docker.io 生效，gcr.io/quay.io 等不走缓存；②只能拉不能推，私有镜像必须用 `host` 或 Harbor。
 - `harbor`：要 UI、多组权限、垃圾回收才值得上。脚本用官方离线安装包部署（`harbor-offline-installer-*.tgz` 放当前目录或作为参数传入），自动生成最小 `harbor.yml`（http 直连，admin 密码自动生成并打印）。想换 https：自行签发证书后改 `harbor.yml` 的 https 段重跑 `./install.sh`。
+- **部署幂等（v1.2.0，防覆盖）**：部署前先探测同名容器——`/v2/` 健康就跳过并**沿用现网镜像/端口/数据目录**，传入参数与现网不一致也以现网为准；现网镜像版本旧于本次指定时只 `[warn]` 不自动升级。不健康则报错要求显式 `remove` 后重跑（数据目录保留）。docker label `org.linux-setup.role=host|cache` 只标注来源（本工具部署 / 旧版本部署或手工自建），不作为跳过的门槛——v1.1.0 部署的容器没有标签，重跑同样安全跳过。全新部署时端口被占自动顺延（+1 起找空闲）。重复执行、连跑队列重放都安全，不会覆盖已有镜像。沿用现网和新装成功时脚本都会输出机器可读的 `REGFACT` 行（同 `facts` 子命令格式），GUI 部署卡跑完解析它**自动把现网参数覆盖保存回输入框**（回填），不先跑「探测现网私服参数」卡也是现网值。
 - 三个实例互不冲突可并存；`show` / `test` / `remove host|cache|harbor` 管理它们；端口、目录、上游等均可用环境变量覆盖（见脚本头注释）。
 - 部署完别忘防火墙放行端口（firewalld/ufw/云安全组）。
 
@@ -346,7 +349,7 @@ docker pull 192.168.40.9:5000/redis:7-alpine
 ./import-images.sh load-only [目录]       # 校验 + load
 ./import-images.sh registry [目录] [URL]  # load + push 到 registry 私服
 ./import-images.sh harbor [目录] [URL]    # load + push 到 Harbor
-./setup-registry.sh host|cache|harbor  # 部署私服（show/test/remove 管理）
+./setup-registry.sh pair|host|cache|harbor  # 部署私服+缓存（幂等探测；show/test/remove 管理）
 ./setup-registry-client.sh [<私服地址...>] [--mirror <地址...>] [--target docker|containerd|both] [--https|--self-signed] [--restart]
 ./push-images.sh <私服地址> [镜像...]  # 本机镜像直推私服（缺省按 images.txt）
 ./sync-images.sh push <私服地址> [镜像...|--all] [--pull-missing] [--namespace <ns>]  # skopeo 一步直推

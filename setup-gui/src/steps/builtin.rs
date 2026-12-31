@@ -52,6 +52,9 @@ pub fn step_groups() -> Vec<StepGroupDef> {
 
 // ---------- 原生步骤 id ----------
 pub const NATIVE_DETECT: &str = "detect";
+/// 汇总机现网 registry 探测：只读 docker inspect + 本机 curl，REGFACT 行输出，
+/// 完成后覆盖保存到「部署 registry 私服(+docker.io 缓存)」卡的参数（apply_registry_facts）
+pub const NATIVE_REGISTRY_FACTS: &str = "bk-registry-facts";
 
 /// K8s series 下拉：内置兜底窗口（BUILTIN_SERIES，升序）+ 标签规则。
 /// 设置页探测过最新窗口后，向导渲染经 param_dynamic_select_options 动态覆盖选项；
@@ -85,6 +88,33 @@ fn param_kops_series(help: &str) -> ParamDef {
     }
 }
 pub const NATIVE_JOIN_WORKER: &str = "join-worker";
+
+/// 大流量长作业名单：总超时下限 24h（LONG_JOB_TIMEOUT_SECS），不被全局 1h 掐断。
+/// 凡是经网络下载几百 MB~GB 级包/镜像的步骤都在列；轻量步骤（配置改写、本地扫描、
+/// 秒级 virsh）保持全局上限，作为失控保险丝。无输出看门狗与手动取消不受影响。
+/// （builtin_steps 末尾统一打标；此处是唯一事实来源，改动需同步回归测试）
+pub const LONG_JOB_STEPS: [&str; 20] = [
+    "kvm-create",           // 云镜像下载 580MB+
+    "sys-update",           // 全量升级可达 GB
+    "kernel-update",        // 内核+固件几百 MB
+    "docker-update",        // docker-ce 全家桶
+    "k8s-update",           // kubelet/kubeadm/kubectl
+    "docker",               // 安装 Docker CE（docker-ce/containerd 下载）
+    "containerd-install",   // containerd 下载/升级
+    "k8s",                  // 安装 Kubernetes 组件
+    "k8s-node-prep",        // CNI 二进制下载
+    "init",                 // kubeadm init 拉控制面镜像
+    "cni",                  // flannel manifest + 镜像拉取
+    "join-cp",              // join 拉镜像
+    "join-worker",
+    "kops-upgrade-control", // kubeadm upgrade 下载
+    "kops-upgrade-node",
+    "bk-export",            // 镜像包 GB 级
+    "bk-import-load",
+    "bk-import-registry",
+    "bk-import-harbor",
+    "bk-push-images",
+];
 
 /// KVM 基础四步：归属装机向导（宿主机从"没有 KVM"到"能用"的全部前置动作，
 /// osdb-update 是 oslist 的数据源维护，与 oslist 相邻成对）。
@@ -193,6 +223,71 @@ pub const DETECT_CMD: &str = concat!(
     "echo ---TIME---; timedatectl show -p Timezone -p NTPSynchronized -value 2>/dev/null; ",
     "chronyc tracking 2>/dev/null | awk -F': *' '/^(Stratum|Leap)/{printf \"%s=%s \", $1, $2}' 2>/dev/null; echo"
 );
+
+/// 汇总机现网 registry 探测命令（自包含 shell，无需上传 setup-registry.sh）：
+/// host/cache 两个容器各出一行 REGFACT k=v…（role/state/label/image/port/dir[/upstream]）。
+/// 与 scripts/setup-registry.sh 的 `facts` 子命令同款语义；curl 显式 --noproxy '*'，
+/// 机器配了 http_proxy 时 localhost 也会被劫持成 502（同脚本侧踩坑记录）
+pub const REGISTRY_FACTS_CMD: &str = concat!(
+    "for spec in host:registry cache:registry-cache; do ",
+    "role=${spec%%:*}; name=${spec#*:}; ",
+    "img=$(docker inspect -f '{{.Config.Image}}' \"$name\" 2>/dev/null) || { echo \"REGFACT role=$role state=absent\"; continue; }; ",
+    "label=$(docker inspect -f '{{index .Config.Labels \"org.linux-setup.role\"}}' \"$name\" 2>/dev/null); ",
+    "port=$(docker inspect -f '{{(index (index .HostConfig.PortBindings \"5000/tcp\") 0).HostPort}}' \"$name\" 2>/dev/null); ",
+    "dir=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/var/lib/registry\"}}{{.Source}}{{end}}{{end}}' \"$name\" 2>/dev/null); ",
+    "run=$(docker inspect -f '{{.State.Running}}' \"$name\" 2>/dev/null); ",
+    "code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 3 \"http://127.0.0.1:${port:-0}/v2/\" 2>/dev/null); ",
+    "if [ \"$run\" = \"true\" ] && [ \"$code\" = \"200\" ]; then st=healthy; else st=unhealthy; fi; ",
+    "up=\"\"; [ \"$role\" = \"cache\" ] && up=$(docker inspect -f '{{json .Config.Env}}' \"$name\" 2>/dev/null | tr ',' '\\n' | sed -n 's/.*REGISTRY_PROXY_REMOTEURL=\\([^\"]*\\).*/\\1/p' | cut -d= -f2-); ",
+    "echo \"REGFACT role=$role state=$st label=$label image=$img port=$port dir=$dir${up:+ upstream=$up}\"; ",
+    "done"
+);
+
+/// REGFACT 行（REGISTRY_FACTS_CMD / setup-registry.sh facts 的输出）解析结果
+#[derive(Debug, PartialEq, Clone)]
+pub struct RegFact {
+    pub role: String,
+    pub state: String,
+    pub label: String,
+    pub image: String,
+    pub port: String,
+    pub dir: String,
+    pub upstream: String,
+}
+
+/// 解析探测输出里的 REGFACT 行；非 REGFACT 行忽略，字段缺失留空
+pub fn parse_registry_facts(out: &str) -> Vec<RegFact> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("REGFACT ") else { continue };
+        let mut f = RegFact {
+            role: String::new(),
+            state: String::new(),
+            label: String::new(),
+            image: String::new(),
+            port: String::new(),
+            dir: String::new(),
+            upstream: String::new(),
+        };
+        for kv in rest.split_whitespace() {
+            let Some((k, val)) = kv.split_once('=') else { continue };
+            match k {
+                "role" => f.role = val.to_string(),
+                "state" => f.state = val.to_string(),
+                "label" => f.label = val.to_string(),
+                "image" => f.image = val.to_string(),
+                "port" => f.port = val.to_string(),
+                "dir" => f.dir = val.to_string(),
+                "upstream" => f.upstream = val.to_string(),
+                _ => {}
+            }
+        }
+        if !f.role.is_empty() {
+            v.push(f);
+        }
+    }
+    v
+}
 
 /// 连通性体检：真直连（强制绕过机器自身的代理环境变量）+ 代理 TCP/HTTP + 机器代理配置探测。
 /// 注意 DIRECT 必须带 --noproxy '*'：否则 curl 会继承机器的 http_proxy 环境变量，
@@ -1784,7 +1879,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags { long_job: true, ..CapFlags::default() },
+        caps: CapFlags::default(),
         suggest_skip_if_direct: false,
         description: "刷新索引并升级全部软件包（deb: apt upgrade 非交互、配置冲突保留原值；\
             rhel: dnf upgrade）。**不含内核**——内核更新请用专门的「更新系统内核」步骤（需重启）。\
@@ -1805,7 +1900,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags { long_job: true, ..CapFlags::default() },
+        caps: CapFlags::default(),
         suggest_skip_if_direct: false,
         description: "单独升级内核（deb: 探测元包 generic/virtual/hwe 等后显式升级 + 固件；\
             rhel: dnf update kernel*）。**需重启才生效**——建议在可接受的重启窗口执行，\
@@ -1826,7 +1921,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags { long_job: true, ..CapFlags::default() },
+        caps: CapFlags::default(),
         suggest_skip_if_direct: false,
         description: "把 docker-ce/containerd/buildx/compose 插件升到仓库最新版\
             （不动仓库与 daemon.json 配置）。升级会自动重启 docker daemon，容器按 restart 策略恢复".into(),
@@ -1869,7 +1964,7 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
         pty: false,
         confirm_token: None,
         danger: Danger::Warn,
-        caps: CapFlags { long_job: true, ..CapFlags::default() },
+        caps: CapFlags::default(),
         suggest_skip_if_direct: false,
         description: "系列内补丁升级 kubelet/kubeadm/kubectl（deb: 解锁→升级→再锁版本；\
             rhel: --disableexcludes 绕过 repo 排除）。本机已装 kubeadm 的系列与所选不同时\
@@ -2176,7 +2271,7 @@ netplan 与 NetworkManager 两条路径都有；nmcli 路径的确认提问 GUI 
         ParamDef::text("iso", "ISO 路径(可选)", "", None, false)
             .with_help("与云镜像二选一；ISO 方式需进 console 手动安装"),
     ];
-    create.caps = CapFlags { capture_vm_pass: true, long_job: true, ..CapFlags::default() };
+    create.caps = CapFlags { capture_vm_pass: true, ..CapFlags::default() };
     create.danger = Danger::Warn;
     create.description = "cloud-init 注入账号+密码（免密 sudo）；登录密码填了就用填的，\
         留空才随机生成——创建完成后账号密码自动记入「记录凭据」，密码不再出现在日志里".into();
@@ -2364,7 +2459,6 @@ netplan 与 NetworkManager 两条路径都有".into();
     checkimg.description = "containerd 存储的已知坑（moby#49473）；退出码 2=有嫌疑镜像".into();
 
     let mut export = bk_base("bk-export", "导出镜像包", 30, ScriptSource::Embedded(ScriptName::BkExport));
-    export.caps.long_job = true; // 镜像包 GB 级：总超时下限 24h，不被全局 1h 掐断
     export.template = "mkdir -p {workdir} && cd {workdir} && ALLOW_PULL={allow_pull} WITH_MERGED={with_merged} bash {script} {group}".into();
     export.needs_root = true;
     export.params = vec![
@@ -2392,7 +2486,6 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_load = bk_base("bk-import-load", "汇总机: 校验并 docker load", 52, ScriptSource::Embedded(ScriptName::BkImport));
-    imp_load.caps.long_job = true; // docker load 多 GB 包
     imp_load.template = "mkdir -p {workdir} && cd {workdir} && bash {script} load-only {dir}".into();
     imp_load.needs_root = true;
     imp_load.params = vec![
@@ -2401,7 +2494,6 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_registry = bk_base("bk-import-registry", "汇总机: load + push 到 registry", 54, ScriptSource::Embedded(ScriptName::BkImport));
-    imp_registry.caps.long_job = true; // load + push 多 GB 包
     imp_registry.template = "mkdir -p {workdir} && cd {workdir} && bash {script} registry {dir} {url}".into();
     imp_registry.needs_root = true;
     imp_registry.danger = Danger::Warn;
@@ -2412,7 +2504,6 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     let mut imp_harbor = bk_base("bk-import-harbor", "汇总机: load + push 到 Harbor", 56, ScriptSource::Embedded(ScriptName::BkImport));
-    imp_harbor.caps.long_job = true; // load + push 多 GB 包
     imp_harbor.template = "mkdir -p {workdir} && cd {workdir} && bash {script} harbor {dir} {url}".into();
     imp_harbor.needs_root = true;
     imp_harbor.danger = Danger::Warn;
@@ -2424,26 +2515,44 @@ netplan 与 NetworkManager 两条路径都有".into();
     ];
 
     // ---- 内网私服系列：解决"每台机器重复拉同一批镜像"（详见 scripts/README.md 的镜像备份/私服章节）----
-    let mut reg_host = bk_base("bk-registry-host", "汇总机: 部署 registry 私服", 44, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
-    reg_host.template = "REGISTRY_DATA_DIR={data_dir} bash {script} host {port}".into();
+    // 私服 + 缓存合成一张卡（setup-registry.sh v1.2.0 的 pair 动作，一键装俩容器）：
+    // 两者都是 registry 镜像，但 REGISTRY_PROXY_REMOTEURL 一设实例即只读，
+    // 私服(可 push)与 docker.io 缓存不能合一，脚本里是两个容器/端口/数据目录。
+    // 部署幂等（防覆盖）：同名容器 /v2/ 健康就跳过沿用现网镜像/端口/目录（旧版部署或
+    // 自建的也沿用，label 只标注来源），参数不一致以现网为准；不健康才拒绝重建；
+    // 镜像版本不一致只 [warn] 不自动升级；端口被占自动顺延
+    // ---- 原生：探测汇总机现网 registry 参数 → 覆盖保存到部署卡输入框 ----
+    // 「卡片预填 ≠ 执行取值」：这里直接写 machine.params["bk-registry-host"]——卡片渲染、
+    // ensure_params 执行取值、连跑队列读的是同一份数据，覆盖即三处同步；部署脚本侧
+    // 仍有「同名容器健康即沿用现网」的兜底，两边语义一致（setup-registry.sh facts 同款）
+    let mut reg_facts = bk_base(NATIVE_REGISTRY_FACTS, "汇总机: 探测现网私服参数(预填部署卡)", 42, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
+    reg_facts.script = None;
+    reg_facts.native = true;
+    reg_facts.needs_root = true;
+    reg_facts.template = String::new();
+    reg_facts.description = "只读探测这台机器上已有的 registry / registry-cache 容器（镜像/端口/数据目录/上游/健康），\
+        把结果覆盖保存到「部署 registry 私服(+docker.io 缓存)」卡的输入框。已安装的机器先跑它再部署，\
+        参数就和现网一致，不会再出现「传入端口与现网不一致」的沿用警告；没装的机器输出 state=absent，\
+        输入框保持默认值".into();
+
+    let mut reg_host = bk_base("bk-registry-host", "汇总机: 部署 registry 私服(+docker.io 缓存)", 44, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
+    reg_host.template = "REGISTRY_IMAGE={image} REGISTRY_DATA_DIR={data_dir} CACHE_ENABLED={cache_enabled} CACHE_DATA_DIR={cache_data_dir} REG_CACHE_UPSTREAM={upstream} bash {script} pair {port} {cache_port}".into();
     reg_host.needs_root = true;
     reg_host.params = vec![
-        ParamDef::text("port", "端口", "5000", None, false),
-        ParamDef::text("data_dir", "数据目录", "/data/registry", None, false),
+        ParamDef::text("image", "registry 镜像", "registry:3.1.4", None, false),
+        ParamDef::text("port", "私服端口", "5000", None, false),
+        ParamDef::text("data_dir", "私服数据目录", "/data/registry", None, false),
+        ParamDef::checkbox("cache_enabled", "同时部署 docker.io 缓存代理(5001)", true, "1"),
+        ParamDef::text("cache_port", "缓存端口", "5001", None, false),
+        ParamDef::text("cache_data_dir", "缓存数据目录", "/data/registry-cache", None, false),
+        ParamDef::text("upstream", "缓存上游镜像站", "https://docker.1ms.run", None, false),
     ];
-    reg_host.description = "私有镜像仓库（可 push），默认镜像 registry:3.1.4（REGISTRY_IMAGE 可改，\
-        registry:2 已 EOL）；装完按日志提示给客户端跑 setup-registry-client.sh，并放行防火墙端口".into();
-
-    let mut reg_cache = bk_base("bk-registry-cache", "汇总机: 部署 docker.io 缓存代理", 45, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
-    reg_cache.template = "CACHE_DATA_DIR={data_dir} REG_CACHE_UPSTREAM={upstream} bash {script} cache {port}".into();
-    reg_cache.needs_root = true;
-    reg_cache.params = vec![
-        ParamDef::text("port", "端口", "5001", None, false),
-        ParamDef::text("upstream", "上游镜像站", "https://docker.1ms.run", None, false),
-        ParamDef::text("data_dir", "数据目录", "/data/registry-cache", None, false),
-    ];
-    reg_cache.description = "pull-through 缓存：客户端 registry-mirrors 指它后 docker.io 镜像不用改名即透明缓存；\
-        只对 docker.io 生效，且只能拉不能推（私有镜像用 host/Harbor）".into();
+    reg_host.description = "一键装俩容器：registry(5000，可 push 的私有仓库，import/push-images 把镜像推进来) \
+        + registry-cache(5001，docker.io pull-through 缓存，只能拉不能推、只对 docker.io 生效——\
+        REGISTRY_PROXY_REMOTEURL 一设即只读，与私服必须分容器)。镜像版本可随上游升级换新（输入框）。\
+        已装健康则自动跳过沿用现网（重复执行安全；不健康才拒绝重建，提示 remove，数据目录保留），\
+        建议先跑「探测现网私服参数」卡把输入框刷成现网值，避免传入参数与现网不一致的沿用警告。\
+        装完按日志提示给客户端跑 setup-registry-client.sh（私服地址 + --mirror 缓存地址）并放行防火墙端口".into();
 
     let mut reg_harbor = bk_base("bk-registry-harbor", "汇总机: 部署 Harbor", 46, ScriptSource::Embedded(ScriptName::BkSetupRegistry));
     reg_harbor.template = "HARBOR_HOST={host} bash {script} harbor {pkg}".into();
@@ -2520,7 +2629,6 @@ netplan 与 NetworkManager 两条路径都有".into();
         默认只提示重启，勾选才真重启".into();
 
     let mut pushimg = bk_base("bk-push-images", "本机镜像直推私服", 58, ScriptSource::Embedded(ScriptName::BkPushImages));
-    pushimg.caps.long_job = true; // 全量镜像直推，GB 级
     pushimg.template = "mkdir -p {workdir} && cd {workdir} && bash {script} {addr} {all} {images}".into();
     pushimg.needs_root = true;
     pushimg.danger = Danger::Warn;
@@ -2571,9 +2679,19 @@ netplan 与 NetworkManager 两条路径都有".into();
         再 skopeo 推入私服；传输进度实时回显".into();
 
     v.extend([bk_gen, checkimg, export, export_check,
-        reg_host, reg_cache, reg_harbor, reg_probe, reg_client,
+        reg_facts, reg_host, reg_harbor, reg_probe, reg_client,
         imp_check, imp_load, imp_registry, imp_harbor, pushimg,
         syncpush, syncpull]);
+
+    // 大流量长作业统一打标：凡是经网络下载几百 MB~GB 级包/镜像的步骤，总超时下限 24h
+    // （LONG_JOB_TIMEOUT_SECS），不被全局 1h 掐断——慢链路（实测代理 28kB/s）下 1h 连
+    // 正常下载都不够；无输出看门狗（心跳喂着）与手动取消不受影响。轻量步骤
+    // （配置改写 / 本地扫描 / 秒级 virsh）保持全局上限，作为失控保险丝
+    for s in &mut v {
+        if LONG_JOB_STEPS.contains(&s.id.as_str()) {
+            s.caps.long_job = true;
+        }
+    }
 
     v.sort_by_key(|s| s.order);
     v
@@ -2846,16 +2964,53 @@ mod tests {
     }
 
     #[test]
+    fn registry_facts_parse() {
+        // 噪声行 / 缺字段行 / 完整行 / absent 行，混合解析
+        let out = concat!(
+            "CONTAINER ID   IMAGE\n",
+            "REGFACT role=host state=healthy label=host image=registry:3.1.4 port=5000 dir=/opt/registry/data\n",
+            "REGFACT role=cache state=absent\n",
+            "REGFACT role=cache state=unhealthy label= image=registry:2 port=5001 dir=/data/registry-cache upstream=https://docker.1ms.run\n",
+            "registry-cache   registry:2\n",
+        );
+        let fs = parse_registry_facts(out);
+        assert_eq!(fs.len(), 3, "{fs:?}");
+        assert_eq!(fs[0].role, "host");
+        assert_eq!(fs[0].state, "healthy");
+        assert_eq!(fs[0].port, "5000");
+        assert_eq!(fs[0].dir, "/opt/registry/data");
+        assert_eq!(fs[1].state, "absent");
+        assert_eq!(fs[2].image, "registry:2");
+        assert_eq!(fs[2].label, "");
+        assert_eq!(fs[2].upstream, "https://docker.1ms.run");
+        assert!(parse_registry_facts("").is_empty());
+        assert!(parse_registry_facts("no regfact here\n").is_empty());
+    }
+
+    #[test]
     fn registry_host_push_templates() {
         let steps = builtin_steps();
         let host = steps.iter().find(|s| s.id == "bk-registry-host").unwrap();
-        // command_for 不填默认值（默认由 UI 参数卡片预填），这里按默认值显式给
+        // command_for 不填默认值（默认由 UI 参数卡片预填），这里按默认值显式给。
+        // v1.2.0 合卡：一张卡跑 pair（私服 5000 + docker.io 缓存 5001，两个容器）
         let mut p: BTreeMap<String, String> = BTreeMap::new();
+        p.insert("image".into(), "registry:3.1.4".into());
         p.insert("port".into(), "5000".into());
         p.insert("data_dir".into(), "/data/registry".into());
+        p.insert("cache_enabled".into(), "true".into());
+        p.insert("cache_port".into(), "5001".into());
+        p.insert("cache_data_dir".into(), "/data/registry-cache".into());
+        p.insert("upstream".into(), "https://docker.1ms.run".into());
         let cmd = command_for(host, &p, None).unwrap();
-        assert!(cmd.contains(" host 5000"), "{cmd}");
-        assert!(cmd.starts_with("REGISTRY_DATA_DIR=/data/registry "), "{cmd}");
+        assert!(cmd.contains(" pair 5000 5001"), "{cmd}");
+        assert!(cmd.starts_with("REGISTRY_IMAGE=registry:3.1.4 REGISTRY_DATA_DIR=/data/registry "), "{cmd}");
+        assert!(cmd.contains("CACHE_ENABLED=1"), "{cmd}");
+        assert!(cmd.contains("CACHE_DATA_DIR=/data/registry-cache"), "{cmd}");
+        // 取消勾选缓存 → Checkbox 渲染成空串，CACHE_ENABLED= 空，脚本只装私服
+        let mut p2 = p.clone();
+        p2.insert("cache_enabled".into(), "false".into());
+        let cmd2 = command_for(host, &p2, None).unwrap();
+        assert!(cmd2.contains("CACHE_ENABLED= CACHE_DATA_DIR"), "{cmd2}");
 
         let push = steps.iter().find(|s| s.id == "bk-push-images").unwrap();
         let mut p: BTreeMap<String, String> = BTreeMap::new();
@@ -3228,31 +3383,27 @@ mod tests {
         assert_eq!(other.exec_timeout(5).as_secs(), 30, "minimum 30s kept");
     }
 
-    // 包升级家族与镜像备份家族都是大流量长作业（内核/固件几百 MB、全量升级可达 GB、
-    // 镜像包 GB 级）：总超时下限 24h，不被全局 1h 掐断——kernel-update 实测被总超时杀过
+    // 大流量长作业名单（LONG_JOB_STEPS 唯一事实来源）：清单里的每一步都要真实存在、
+    // 打上 long_job、吃到 24h 下限——慢链路（实测代理 28kB/s）下 1h 全局上限连正常
+    // 下载都不够，安装 Docker CE 实测被总超时杀过；轻量步骤保持全局上限
     #[test]
-    fn package_update_and_image_transfer_steps_are_long_jobs() {
+    fn long_job_steps_all_marked_with_timeout_floor() {
         let reg = builtin_steps();
-        for id in [
-            "sys-update",
-            "kernel-update",
-            "docker-update",
-            "k8s-update",
-            "bk-export",
-            "bk-import-load",
-            "bk-import-registry",
-            "bk-import-harbor",
-            "bk-push-images",
-        ] {
+        for id in LONG_JOB_STEPS {
             let s = reg
                 .iter()
-                .find(|x| x.id == id)
+                .find(|x| x.id == *id)
                 .unwrap_or_else(|| panic!("{id} registered"));
             assert!(s.caps.long_job, "{id} must be long_job (multi-GB transfers)");
             assert_eq!(s.exec_timeout(3600).as_secs(), 24 * 3600, "{id} timeout floor");
         }
+        assert_eq!(
+            LONG_JOB_STEPS.len(),
+            std::collections::BTreeSet::from(LONG_JOB_STEPS).len(),
+            "no duplicates in the list"
+        );
         // 对照组：轻量步骤不吃 24h（换源只写配置、清单生成是本地扫描、resize 是秒级 virsh）
-        for id in ["mirror", "bk-gen", "bk-check", "kvm-resize"] {
+        for id in ["mirror", "bk-gen", "bk-check", "kvm-resize", "kvm-list"] {
             let s = reg.iter().find(|x| x.id == id).unwrap_or_else(|| panic!("{id} registered"));
             assert!(!s.caps.long_job, "{id} stays at global timeout");
         }

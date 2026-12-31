@@ -886,6 +886,8 @@ impl App {
                 builtin::DETECT_CMD,
                 builtin::health_cmd(&self.state.settings.health_url, &self.state.settings.proxy)
             )
+        } else if step.id == builtin::NATIVE_REGISTRY_FACTS {
+            builtin::REGISTRY_FACTS_CMD.to_string()
         } else if step.id == builtin::NATIVE_JOIN_WORKER {
             match m.cluster_id.as_ref().and_then(|c| self.state.join_commands.get(c).cloned()) {
                 Some(jc) => {
@@ -1753,6 +1755,10 @@ impl App {
                     }
                     self.apply_detect_result_quiet(&mid, &out_text, quiet);
                 }
+                builtin::NATIVE_REGISTRY_FACTS => self.apply_registry_facts(&mid, &out_text),
+                // 部署卡跑完同样回填：脚本在「沿用现网」和「新装成功」时都输出 REGFACT 行
+                // （现网镜像/端口/目录/上游），解析后覆盖保存——不用先跑探测卡输入框也是现网值
+                "bk-registry-host" => self.apply_registry_facts(&mid, &out_text),
                 "static-ip" => self.apply_host_update(&mid),
                 "join-cp" => self.apply_join_capture(&mid, &out_text),
                 "kvm-create" => self.apply_vm_pass(&mid, &out_text, &results),
@@ -2364,6 +2370,53 @@ impl App {
             self.jobs_rt_spawn(async move { pool.drop_machine(&mid).await });
             self.toast(format!("静态 IP 已生效：机器地址更新为 {ip}，连接池已重置"));
         }
+    }
+
+    /// 现网 registry 探测成功收尾：REGFACT 行 → 覆盖保存到「部署 registry 私服」卡参数。
+    /// machine.params 是卡片渲染与 ensure_params 执行取值的同一份数据（wizard 双向绑定），
+    /// 这里覆盖即渲染/执行/连跑队列三处同步；absent 的实例不碰对应输入框（保持默认值）
+    fn apply_registry_facts(&mut self, machine_id: &str, out: &str) {
+        let facts = builtin::parse_registry_facts(out);
+        if facts.is_empty() {
+            self.toast("未解析到 REGFACT 输出（远端 docker 不可用？）");
+            return;
+        }
+        let mut params = self
+            .state
+            .machine(machine_id)
+            .and_then(|m| m.params.get("bk-registry-host").cloned())
+            .unwrap_or_default();
+        let mut summary: Vec<String> = Vec::new();
+        for f in &facts {
+            match f.role.as_str() {
+                "host" if f.state != "absent" => {
+                    params.insert("image".into(), f.image.clone());
+                    params.insert("port".into(), f.port.clone());
+                    params.insert("data_dir".into(), f.dir.clone());
+                    summary.push(format!("私服 {} 端口{} 目录{}", f.image, f.port, f.dir));
+                }
+                "cache" if f.state != "absent" => {
+                    params.insert("cache_port".into(), f.port.clone());
+                    params.insert("cache_data_dir".into(), f.dir.clone());
+                    if !f.upstream.is_empty() {
+                        params.insert("upstream".into(), f.upstream.clone());
+                    }
+                    params.insert("cache_enabled".into(), "true".into());
+                    summary.push(format!("缓存 端口{} 目录{}", f.port, f.dir));
+                }
+                _ => {}
+            }
+        }
+        if summary.is_empty() {
+            self.toast("本机没有已部署的 registry 实例：部署卡输入框保持默认值，直接部署即可");
+            return;
+        }
+        if let Some(m) = self.state.machine_mut(machine_id) {
+            m.params.insert("bk-registry-host".into(), params);
+        }
+        self.mark_dirty();
+        self.toast(format!("已按现网覆盖保存部署参数：{}", summary.join("；")));
+        self.push_log(machine_id, &format!("[ok] registry facts: {}\n", summary.join("；")));
     }
 
     fn apply_join_capture(&mut self, machine_id: &str, out: &str) {
