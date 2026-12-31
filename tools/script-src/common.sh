@@ -16,6 +16,26 @@ CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentati
 # shellcheck disable=SC2034
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
+# ---------- 包索引刷新 stamp（deb/rhel 公共） ----------
+# GUI 远端执行是「每个操作一次独立脚本运行」：进程内的新鲜标记活不过单次运行，
+# 每个操作都会重付一次全量刷新。stamp 文件记录上次成功刷新的 epoch（秒），
+# TTL 内的后续操作（连跑队列、管理页连续动作、升级链）直接跳过刷新；
+# 显式刷新（换源/加仓库后）成功会重写 stamp 自然续期。
+# 写入失败按「未记录」处理（fail-open：下个操作重新刷新，只多刷不漏刷）。
+stamp_write() { # $1=stamp 文件
+    [ -n "$1" ] || return 0
+    date +%s > "$1" || return 0
+}
+stamp_fresh() { # $1=stamp 文件 $2=TTL 秒 -> 0=新鲜（可跳过刷新）
+    [ -n "$1" ] && [ -f "$1" ] || return 1
+    local now ts age
+    now=$(date +%s) || return 1
+    read -r ts < "$1" || return 1
+    case "$ts" in ''|*[!0-9]*) return 1 ;; esac   # 空/损坏内容按不新鲜处理
+    age=$((now - ts))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$2" ]       # 未来时间戳（时钟回拨）按不新鲜处理
+}
+
 # 调试模式: sudo DEBUG=1 bash <本脚本> <action> ...
 if [ "${DEBUG:-0}" = "1" ]; then
     set -x

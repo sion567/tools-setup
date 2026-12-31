@@ -458,6 +458,26 @@ CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentati
 # shellcheck disable=SC2034
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
 
+# ---------- 包索引刷新 stamp（deb/rhel 公共） ----------
+# GUI 远端执行是「每个操作一次独立脚本运行」：进程内的新鲜标记活不过单次运行，
+# 每个操作都会重付一次全量刷新。stamp 文件记录上次成功刷新的 epoch（秒），
+# TTL 内的后续操作（连跑队列、管理页连续动作、升级链）直接跳过刷新；
+# 显式刷新（换源/加仓库后）成功会重写 stamp 自然续期。
+# 写入失败按「未记录」处理（fail-open：下个操作重新刷新，只多刷不漏刷）。
+stamp_write() { # $1=stamp 文件
+    [ -n "$1" ] || return 0
+    date +%s > "$1" || return 0
+}
+stamp_fresh() { # $1=stamp 文件 $2=TTL 秒 -> 0=新鲜（可跳过刷新）
+    [ -n "$1" ] && [ -f "$1" ] || return 1
+    local now ts age
+    now=$(date +%s) || return 1
+    read -r ts < "$1" || return 1
+    case "$ts" in ''|*[!0-9]*) return 1 ;; esac   # 空/损坏内容按不新鲜处理
+    age=$((now - ts))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$2" ]       # 未来时间戳（时钟回拨）按不新鲜处理
+}
+
 # 调试模式: sudo DEBUG=1 bash <本脚本> <action> ...
 if [ "${DEBUG:-0}" = "1" ]; then
     set -x
@@ -1465,16 +1485,22 @@ PKG() {
     if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi
 }
 
-# 元数据新鲜度（单次脚本运行内）：pkg_refresh 成功后置 1；pkg_install 前没刷过就自动补刷。
-# dnf/yum 有懒刷新（元数据缺失/过期时事务前自动拉取），固定补刷覆盖「mirror 刚换/仓库刚加
-# 而未过期」的窗口，并与 deb 家族 apt_install 的装包自带刷新同一套心智模型。
-# 刷新失败不阻断安装（靠已有元数据装包），标记不置位、下一条 pkg_install 重试。
-DNF_META_FRESH=0
+# 元数据新鲜度（跨操作持久）：pkg_refresh 成功后写 stamp；pkg_install 前 stamp 缺失/
+# 过 TTL 就自动补刷。dnf/yum 有懒刷新（元数据缺失/过期时事务前自动拉取），固定补刷
+# 覆盖「mirror 刚换/仓库刚加而未过期」的窗口，并与 deb 家族 apt_install 同一套心智模型。
+# GUI 每个操作是一次独立脚本运行，进程内标记活不过单次运行——stamp 让 TTL 内的后续
+# 操作（连跑队列、升级链）不再重付全量刷新；路径与 TTL 可环境变量覆盖，TTL=0 退化为
+# 每次都刷。刷新失败不阻断安装（靠已有元数据装包），stamp 不写入、下一条 pkg_install 重试。
+PKG_INDEX_STAMP="${PKG_INDEX_STAMP:-/var/tmp/.tools-pkg-index.stamp}"
+PKG_INDEX_TTL="${PKG_INDEX_TTL:-600}"
+pkg_index_fresh() {
+    stamp_fresh "$PKG_INDEX_STAMP" "$PKG_INDEX_TTL"
+}
 pkg_refresh() {
-    "$(PKG)" makecache && DNF_META_FRESH=1
+    "$(PKG)" makecache && stamp_write "$PKG_INDEX_STAMP"
 }
 pkg_install() {
-    if [ "$DNF_META_FRESH" != 1 ]; then
+    if ! pkg_index_fresh; then
         pkg_refresh || log_warn "package metadata refresh failed - continuing with existing metadata"
     fi
     "$(PKG)" install -y "$@"

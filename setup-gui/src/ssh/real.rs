@@ -37,12 +37,12 @@ impl RealSsh {
     /// 先直连 jumps[0]，逐跳经上一跳的 direct-tcpip 连下一跳并认证（各跳用各自凭据，
     /// 等价 `ssh -J hop1,hop2 目标`），最后经最内层跳板钻到目标机端口完成握手。
     pub async fn connect(machine: &Machine, jumps: &[Machine]) -> Result<Self> {
-        let config = Arc::new(russh::client::Config {
-            inactivity_timeout: Some(Duration::from_secs(1800)),
-            keepalive_interval: Some(Duration::from_secs(20)),
-            keepalive_max: 6,
-            ..Default::default()
-        });
+        // 0.67 起 Config 带 #[non_exhaustive]，只能 default() 后逐字段覆盖
+        let mut cfg = russh::client::Config::default();
+        cfg.inactivity_timeout = Some(Duration::from_secs(1800));
+        cfg.keepalive_interval = Some(Duration::from_secs(20));
+        cfg.keepalive_max = 6;
+        let config = Arc::new(cfg);
 
         let mut hops_alive: Vec<russh::client::Handle<AcceptAll>> = Vec::new();
         let mut handle = match jumps.last() {

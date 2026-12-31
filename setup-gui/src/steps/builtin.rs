@@ -1768,8 +1768,8 @@ cron 目录与 systemd timer、sudoers NOPASSWD、近期登录记录".into(),
     ];
 
     // ---- 更新/维护（运维日常动作；order 190+ 排在流水线尾部，按需勾选）----
-    // 「刷新软件源索引」卡片已移除（2026-12-27）：deb 的 apt_install 装包前固定刷新索引
-    // （每轮运行一次，失败不阻断），rhel 靠 dnf 懒刷新——独立刷新步骤成了冗余；
+    // 「刷新软件源索引」卡片已移除（2026-12-27）：deb/rhel 的装包自带刷新（2026-12-31 起
+    // stamp+TTL 跨操作持久，TTL 内后续操作跳过刷新，失败不阻断）——独立刷新步骤成了冗余；
     // 脚本侧 index-update 动作保留给 CLI。只想刷不升：跑「更新系统软件包」前看它说明。
     let sys_update = StepDef {
         id: "sys-update".into(),

@@ -104,13 +104,12 @@ async fn main() -> Result<()> {
     let pw = std::env::var("SSH_PROBE_PW").unwrap_or_default();
     let t0 = Instant::now();
 
-    // 与 GUI real.rs 完全一致的超时配置
-    let config = std::sync::Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_secs(1800)),
-        keepalive_interval: Some(Duration::from_secs(20)),
-        keepalive_max: 6,
-        ..Default::default()
-    });
+    // 与 GUI real.rs 完全一致的超时配置（0.67 起 Config 带 #[non_exhaustive]）
+    let mut cfg = russh::client::Config::default();
+    cfg.inactivity_timeout = Some(Duration::from_secs(1800));
+    cfg.keepalive_interval = Some(Duration::from_secs(20));
+    cfg.keepalive_max = 6;
+    let config = std::sync::Arc::new(cfg);
     log(&t0, format!("连接 {host}:{port}（模式 {mode}）…"));
     let mut h = russh::client::connect(config, (host.as_str(), port), AcceptAll)
         .await

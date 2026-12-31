@@ -69,9 +69,16 @@ precheck_load_proxy() {
 # 可能耗时的命令（apt 下载/安装）：起止、耗时、静默过久的心跳、失败复述都由日志模块的
 # log_cmd 接管（GUI 看门狗在长时间无输出时会误判卡死并杀任务）。函数名保留给既有调用点和用例。
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-6}"
-# 索引新鲜度（单次脚本运行内）：apt_update 成功后置 1；apt_install 前没刷过就自动补刷。
+# 索引新鲜度（跨操作持久）：apt_update 成功后写 stamp；apt_install 前 stamp 缺失/
+# 过 TTL 就自动补刷。GUI 每个操作是一次独立脚本运行，进程内标记活不过单次运行——
+# TTL 内的后续操作（连跑队列、管理页连续动作、升级链）不再重付全量刷新。
+# 路径与 TTL 可环境变量覆盖；TTL=0 退化为每次都刷。
 # 「刷新软件源索引」独立步骤已移除，装包自带刷新（见 apt_install）。
-APT_INDEX_FRESH=0
+APT_INDEX_STAMP="${APT_INDEX_STAMP:-/var/tmp/.tools-apt-index.stamp}"
+APT_INDEX_TTL="${APT_INDEX_TTL:-600}"
+apt_index_fresh() {
+    stamp_fresh "$APT_INDEX_STAMP" "$APT_INDEX_TTL"
+}
 run_with_heartbeat() { # $1=标签; 其余=命令
     local label="$1"; shift
     log_cmd "$label" "$@"
@@ -79,12 +86,12 @@ run_with_heartbeat() { # $1=标签; 其余=命令
 
 # apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
 # 等 dpkg 锁最多 120s，网络卡死时按超时重试而不是无限静默挂起。
-# 装包前固定刷新索引：新装机/清过 lists 的机器不刷就装会 no installation candidate
-# （chrony/k8s prereq 都踩过）。每轮运行只刷一次（显式 apt_update 之后跳过）；
+# 装包前自动刷新索引：新装机/清过 lists 的机器不刷就装会 no installation candidate
+# （chrony/k8s prereq 都踩过）。不新鲜才刷（stamp TTL 内的后续操作跳过）；
 # 刷新失败不阻断安装——离线机器可能靠本地已有索引装包，装不上时 apt 自报缺包，
-# 且新鲜标记不置位，下一条 apt_install 会重试刷新。
+# 且 stamp 不写入，下一条 apt_install 会重试刷新。
 apt_install() {
-    if [ "$APT_INDEX_FRESH" != 1 ]; then
+    if ! apt_index_fresh; then
         apt_update || log_warn "apt index refresh failed - continuing with existing index"
     fi
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
@@ -98,14 +105,15 @@ apt_install() {
 }
 
 # apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
-# 网络卡死时按超时重试；与 apt_install 同口径。成功置新鲜标记。
+# 网络卡死时按超时重试；与 apt_install 同口径。成功写 stamp（含显式调用：
+# 换镜像/加仓库后刷一次，后续装包在 TTL 内直接复用）。
 # shellcheck disable=SC2120
 apt_update() {
     apt-get -o DPkg::Lock::Timeout=120 \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=60 \
             -o Acquire::https::Timeout=60 \
-            update "$@" && APT_INDEX_FRESH=1
+            update "$@" && stamp_write "$APT_INDEX_STAMP"
 }
 
 # ---------- mirror: apt 源换国内镜像 ----------

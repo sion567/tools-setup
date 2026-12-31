@@ -110,6 +110,79 @@ STUBEOF
     assert_contains "[warn] apt index refresh failed" "$ERR" "warns on stderr"
 }
 
+# stamp 跨运行生效（本次改造的核心）：两个 run_fn = 两次独立脚本运行（GUI 每个操作
+# 一次运行），stamp 在共享的 $TMP_DIR（lib.sh 把 APT_INDEX_STAMP 指到用例临时目录），
+# 模拟同一台机器先后两个操作——第二次运行不再付全量刷新
+@test "t_apt_index_stamp_skips_refresh_across_runs" {
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  echo update >> "$TMP_DIR/apt.log"; exit 0 ;;
+  *" install "*) echo install >> "$TMP_DIR/apt.log"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    run_fn apt_install ca-certificates
+    assert_eq 0 "$RC" "first run rc"
+    [ -s "$APT_INDEX_STAMP" ] || { echo "  FAIL [${BATS_TEST_DESCRIPTION:-}] apt_update must write the stamp" >&2; return 1; }
+    run_fn apt_install gnupg
+    assert_eq 0 "$RC" "second run rc"
+    assert_eq "update install install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" \
+        "second run skips refresh: stamp survives across script runs"
+}
+
+# TTL 过期恢复刷新：把 stamp 回拨 1 小时（默认 TTL 600s），下一次运行重新 update
+@test "t_apt_index_stamp_ttl_expiry_triggers_refresh" {
+    stub apt-get <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" update "*)  echo update >> "$TMP_DIR/apt.log"; exit 0 ;;
+  *" install "*) echo install >> "$TMP_DIR/apt.log"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    run_fn apt_install ca-certificates
+    assert_eq "update install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" "first run refreshes"
+    echo $(( $(cat "$APT_INDEX_STAMP") - 3600 )) > "$APT_INDEX_STAMP"
+    run_fn apt_install gnupg
+    assert_eq 0 "$RC" "second run rc"
+    assert_eq "update install update install " "$(tr '\n' ' ' < "$TMP_DIR/apt.log")" \
+        "expired stamp triggers a fresh refresh"
+}
+
+# stamp_fresh/stamp_write 单元语义：无文件/空文件/损坏内容/未来时间戳（时钟回拨）/
+# TTL=0/恰好到 TTL 都按不新鲜处理；只有 0 <= age < TTL 算新鲜；
+# 写入失败被吞掉（fail-open：下个操作重新刷新，不影响正确性）
+@test "t_stamp_fresh_semantics" {
+    local f="$TMP_DIR/s.stamp" desc="${BATS_TEST_DESCRIPTION:-}"
+    run_fn stamp_fresh "$f" 600
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] missing stamp must not be fresh" >&2; return 1; fi
+    run_fn stamp_write "$f"
+    assert_eq 0 "$RC" "stamp_write rc"
+    grep -qE '^[0-9]+$' "$f" || { echo "  FAIL [$desc] stamp must contain an epoch" >&2; return 1; }
+    run_fn stamp_fresh "$f" 600
+    assert_eq 0 "$RC" "fresh stamp within TTL"
+    printf '' > "$f"
+    run_fn stamp_fresh "$f" 600
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] empty stamp must not be fresh" >&2; return 1; fi
+    printf 'garbage' > "$f"
+    run_fn stamp_fresh "$f" 600
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] corrupt stamp must not be fresh" >&2; return 1; fi
+    echo $(( $(date +%s) + 3600 )) > "$f"
+    run_fn stamp_fresh "$f" 600
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] future stamp (clock rollback) must not be fresh" >&2; return 1; fi
+    echo $(( $(date +%s) - 600 )) > "$f"
+    run_fn stamp_fresh "$f" 600
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] age == TTL must count as expired" >&2; return 1; fi
+    run_fn stamp_fresh "$f" 0
+    if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] TTL=0 must disable the cache" >&2; return 1; fi
+    echo $(( $(date +%s) - 599 )) > "$f"
+    run_fn stamp_fresh "$f" 600
+    assert_eq 0 "$RC" "age < TTL is fresh"
+    run_fn stamp_write "$TMP_DIR/no-such-dir/s.stamp"
+    assert_eq 0 "$RC" "stamp_write failure is swallowed (fail-open)"
+}
+
 # 内核更新的固件策略：虚拟/云变体（virtual/kvm/aws/gcp/azure）不装 linux-firmware
 # （virtio 驱动在内核里，强装会白拉几百 MB 全厂商 blob——实测 noble 664MB）；
 # 物理变体（generic/hwe 等）照装。Debian 的 linux-image-* 无变体信号，按物理机处理。

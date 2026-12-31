@@ -56,6 +56,52 @@ stub_dnf_version
     assert_eq "--setopt=disable_excludes=kubernetes" "$OUT" "dnf5 uses setopt"
 }
 
+# ---------- 元数据刷新 stamp（与 deb 家族 apt_index_fresh 同一模型） ----------
+
+stub_dnf_refresh_log() {
+    stub dnf <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" makecache "*) echo makecache >> "$TMP_DIR/dnf.log"; exit 0 ;;
+  *" install "*)   echo install >> "$TMP_DIR/dnf.log"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+}
+
+# stamp 跨运行生效：两个 run_fn = 两次独立脚本运行（GUI 每个操作一次运行），
+# stamp 在共享的 $TMP_DIR（lib.sh 把 PKG_INDEX_STAMP 指到用例临时目录），
+# 模拟同一台机器先后两个操作——第二次运行不再付全量 makecache
+@test "t_pkg_index_stamp_skips_refresh_across_runs" {
+    stub_dnf_refresh_log
+    run_fn pkg_install curl
+    assert_eq 0 "$RC" "first run rc"
+    [ -s "$PKG_INDEX_STAMP" ] || { echo "  FAIL [${BATS_TEST_DESCRIPTION:-}] pkg_refresh must write the stamp" >&2; return 1; }
+    run_fn pkg_install wget
+    assert_eq 0 "$RC" "second run rc"
+    assert_eq "makecache install install " "$(tr '\n' ' ' < "$TMP_DIR/dnf.log")" \
+        "second run skips refresh: stamp survives across script runs"
+}
+
+# makecache 失败：不阻断安装，stamp 不写入，下一条 pkg_install 重试刷新
+@test "t_pkg_install_survives_refresh_failure" {
+    stub dnf <<'STUBEOF'
+#!/usr/bin/env bash
+case " $* " in
+  *" makecache "*) echo makecache >> "$TMP_DIR/dnf.log"; exit 1 ;;
+  *" install "*)   echo install >> "$TMP_DIR/dnf.log"; exit 0 ;;
+esac
+exit 0
+STUBEOF
+    run_fn pkg_install curl
+    assert_eq 0 "$RC" "refresh failure does not block install"
+    assert_contains "[warn] package metadata refresh failed" "$ERR" "warns on stderr"
+    run_fn pkg_install wget
+    assert_eq 0 "$RC" "second run rc"
+    assert_eq "makecache install makecache install " "$(tr '\n' ' ' < "$TMP_DIR/dnf.log")" \
+        "no stamp on failure: next install retries refresh"
+}
+
 # ---------- docker-ce repo URL ----------
 
 @test "t_docker_repo_url_layout" {

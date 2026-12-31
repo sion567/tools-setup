@@ -26,6 +26,12 @@ STUB_DIR="$TMP_DIR/stubs"
 mkdir -p "$STUB_DIR"
 export PATH="$STUB_DIR:$PATH"
 
+# 包索引刷新 stamp 指到本用例的临时目录：套件跑在真机上，不隔离的话真 /var/tmp 里
+# 残留的新鲜 stamp 会让「期待刷新先行」的断言变 flaky，还会污染开发机
+# （deb: APT_INDEX_STAMP / rhel: PKG_INDEX_STAMP；产品脚本顶层默认 /var/tmp）
+export APT_INDEX_STAMP="$TMP_DIR/apt-index.stamp"
+export PKG_INDEX_STAMP="$TMP_DIR/pkg-index.stamp"
+
 # 全局 no-op sleep：被测脚本里的 sleep（verify_containerd_cri 失败重试 ×10、
 # restart_services 的 sleep 2 等）在测试里没有等待价值——真 sleep 会让失败路径
 # 的用例每条白烧 10~20 秒，是全量套件在 Git Bash 上要跑几分钟的大头之一。

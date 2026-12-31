@@ -14,16 +14,22 @@ PKG() {
     if command -v dnf >/dev/null 2>&1; then echo dnf; else echo yum; fi
 }
 
-# 元数据新鲜度（单次脚本运行内）：pkg_refresh 成功后置 1；pkg_install 前没刷过就自动补刷。
-# dnf/yum 有懒刷新（元数据缺失/过期时事务前自动拉取），固定补刷覆盖「mirror 刚换/仓库刚加
-# 而未过期」的窗口，并与 deb 家族 apt_install 的装包自带刷新同一套心智模型。
-# 刷新失败不阻断安装（靠已有元数据装包），标记不置位、下一条 pkg_install 重试。
-DNF_META_FRESH=0
+# 元数据新鲜度（跨操作持久）：pkg_refresh 成功后写 stamp；pkg_install 前 stamp 缺失/
+# 过 TTL 就自动补刷。dnf/yum 有懒刷新（元数据缺失/过期时事务前自动拉取），固定补刷
+# 覆盖「mirror 刚换/仓库刚加而未过期」的窗口，并与 deb 家族 apt_install 同一套心智模型。
+# GUI 每个操作是一次独立脚本运行，进程内标记活不过单次运行——stamp 让 TTL 内的后续
+# 操作（连跑队列、升级链）不再重付全量刷新；路径与 TTL 可环境变量覆盖，TTL=0 退化为
+# 每次都刷。刷新失败不阻断安装（靠已有元数据装包），stamp 不写入、下一条 pkg_install 重试。
+PKG_INDEX_STAMP="${PKG_INDEX_STAMP:-/var/tmp/.tools-pkg-index.stamp}"
+PKG_INDEX_TTL="${PKG_INDEX_TTL:-600}"
+pkg_index_fresh() {
+    stamp_fresh "$PKG_INDEX_STAMP" "$PKG_INDEX_TTL"
+}
 pkg_refresh() {
-    "$(PKG)" makecache && DNF_META_FRESH=1
+    "$(PKG)" makecache && stamp_write "$PKG_INDEX_STAMP"
 }
 pkg_install() {
-    if [ "$DNF_META_FRESH" != 1 ]; then
+    if ! pkg_index_fresh; then
         pkg_refresh || log_warn "package metadata refresh failed - continuing with existing metadata"
     fi
     "$(PKG)" install -y "$@"
