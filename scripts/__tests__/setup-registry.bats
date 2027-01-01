@@ -337,8 +337,10 @@ EOF
     run_fn main host 6000
     assert_eq 0 "$RC" "端口顺延部署退出码"
     assert_contains "-p 6001:5000" "$(cat "$DOCKER_LOG")" "顺延后的端口映射"
-    # 顺延告警走 stderr（pick_free_port 在 port="$(...)" 里跑，stdout 只能是端口号）
-    assert_contains "自动顺延到 6001" "$ERR" "顺延提示"
+    # pick_free_port 在 port="$(...)" 里跑，stdout 只能是端口号（告警若漏进 stdout，上面的 -p 就不对了）；
+    # 告警本身写 stderr，但 root 下 log_init 会 exec > >(tee) 2>&1 把两个流并在一起，
+    # 所以按合并后的流断言，不依赖「落盘降级」这个前提
+    assert_contains "自动顺延到 6001" "$OUT$ERR" "顺延提示"
 }
 
 

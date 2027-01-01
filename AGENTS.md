@@ -14,7 +14,7 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`、`scripts/setup-security.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：28 套 Bats 桩测试（`*.bats`，463 用例，其中 16 条 `skip`，不碰系统、不联网）。
+- `scripts/__tests__/`：28 套 Bats 桩测试（`*.bats`，536 用例，其中 16 条 `skip`，不碰系统、不联网）。
   入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
@@ -34,12 +34,29 @@
 - 新逻辑在对应 `scripts/__tests__/*.bats` 加 `@test "t_<name>"`（复用 `bats-helper.sh`），
   数据放 `$TMP_DIR`、外部命令用 `stub`，不碰真实系统/联网；断言失败必须返回非零
   （`if <cond>; then echo "  FAIL [...]" >&2; return 1; fi`），不累加 `PASS`/`FAIL`。
+- **修 bug 先写红测试（修复前必红）**：先用用例把问题复现出来、亲眼看到它在修复前是红的，再改脚本让它变绿；
+  桩按真机行为建模，不许为了迁就脚本去改桩的期望——桩说谎等于测试常年绿、真机常年坏
+  （0101 的 `resolve_series_version` 就是这么漏过去的）。新写的用例跑不出红，说明它没测到东西。
 - 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
   交付前跑 `bash tools/shellcheck.sh`（基线 0 error / 0 warning，新增告警为回归）、
   `bash tools/log-gaps.sh --check`（日志缺口棘轮，坏的指标不许升、好的不许降）与 WSL 全量：
   `wsl -d Debian -- bash -lc 'cd /mnt/e/workspace/tools-setup && bash scripts/__tests__/run.sh'`
   （ShellCheck/bats 需 WSL/Linux，路径按本机调整）。涉及 GUI 逻辑再跑 Rust 测试；
+  **动了 dnf/apt 查询、包管理器旗标或家族探测的，再到对应的真发行版上跑一遍**（本机 WSL：
+  `AlmaLinux-10`、`openEuler-25.09` = dnf4，`FedoraLinux-45` = dnf5；用
+  `wsl -d <发行版> -u root -- bash -s <<'EOF'` 的 heredoc 形式，行内 `bash -c '…'` 的引号和反斜杠会被吃掉）；
   改脚本记得脚本内嵌 exe，要重建 GUI 才算交付。
+- **测试不得依赖宿主机状态**（2027-01-01 在 Alma 上验出）：需要控制面/凭据的用例自己指夹具
+  （`K8S_ADMIN_CONF` + `K8S_MANIFESTS_DIR` + `KUBECONFIG`），别蹭开发机上碰巧有的 `/etc/kubernetes/admin.conf`；
+  日志目录由 `lib.sh` 默认指到用例临时目录（root 下 `log_init` 会 `exec > >(tee) 2>&1`，stderr 并进 stdout，
+  断言 stderr 的用例按两流合并写）。**包管理器查询类的桩要按真机行为建模**（repo 的 `exclude=`、
+  输出排序、列布局、选项位置），并在真发行版上至少验一次：`resolve_series_version` 的 dnf 分支曾在桩上常年绿、
+  真机上恒为 no package found（漏绕过 exclude + 升序取到最老补丁版），换成 dnf4 写法后又在 dnf5 上挂了一次
+  （`repoquery` 不认 `--showduplicates`）。dnf 调用优先写两代通吃的形态：不解析 `list` 的人读输出，查版本用
+  `repoquery --queryformat` + `sort -V`；代际差异只在 `dnf_major` / `excl_flags` / `dnf_excl` 里分派。
+  dnf5 事实（Fedora 45 实测）：`--disableexcludes` 没了（走 `--setopt=disable_excludes=`）；`repoquery` 没有
+  `--showduplicates`（默认列全部版本和所有架构）；`--showduplicates` 只能放在子命令后面；`--exclude` 是全局选项，
+  放在子命令前面。EL 8/9/10、Alma、Rocky、openEuler 25.09 都还是 dnf4。
 - 脚本末尾保留 `if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi` 守卫（测试用 `bats_load_script` 加载）。
 - 改脚本前先按下面「修改脚本的标准流程」判断改 `tools/script-src/` 还是直接改 `scripts/`。
 - 不要修改/提交仓库根的 `*-log.txt` 等用户现场日志。

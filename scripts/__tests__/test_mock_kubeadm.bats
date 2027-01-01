@@ -439,10 +439,38 @@ stub apt-cache <<'EOF'
 echo "   kubeadm | ${FAKE_APT_KUBEADM:-1.37.2-1.1} | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages"
 echo "   kubeadm | 1.37.1-1.1 | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages"
 EOF
+# dnf 桩按真机行为建模（Alma 9 dnf 4.14 / Alma 10 dnf 4.20 / openEuler 25.09 dnf 4.16 / Fedora 45 dnf5 5.4.6 实测）：
+#  - k8s_repo 写的 repo 文件带 exclude= 版本锁：不带绕过旗标（dnf_excl 给的两个之一）一行都不出。
+#    旧桩无条件出行，resolve_series_version 漏了旗标在真机上恒为 no package found，套件却是绿的；
+#  - repoquery 按版本升序输出，行尾带一个空格（dnf4 实测如此）；
+#  - FAKE_DNF_VERSION 是 dnf5 横幅（"dnf5 version 5.x"）时按 dnf5 建模：repoquery 没有 --showduplicates
+#    （默认就列全部版本），带了就 Unknown argument rc=2；
+#  - 每次调用的参数记到 $TMP_DIR/dnf-query.log 供断言
 stub dnf <<'EOF'
 #!/usr/bin/env bash
-echo "Available Packages"
-echo "kubeadm.x86_64            ${FAKE_DNF_KUBEADM:-1.37.2-150500.1.1}            kubernetes"
+echo "dnf $*" >> "$TMP_DIR/dnf-query.log"
+case " $* " in
+    *" --version "*) printf '%s\n' "${FAKE_DNF_VERSION:-4.20.0}"; exit 0 ;;
+esac
+case "${FAKE_DNF_VERSION:-}" in
+    *"version 5"*)
+        case " $* " in *" repoquery "*)
+            case " $* " in
+                *" --showduplicates "*|*" --showduplicates="*)
+                    echo 'Unknown argument "--showduplicates" for command "repoquery".' >&2; exit 2 ;;
+            esac ;;
+        esac ;;
+esac
+bypass=0
+for a in "$@"; do
+    case "$a" in
+        --disableexcludes=kubernetes|--setopt=disable_excludes=kubernetes) bypass=1 ;;
+    esac
+done
+[ "$bypass" = 1 ] || exit 0
+s="${FAKE_DNF_SERIES:-1.37}"
+printf '%s.0-150500.1.1 \n%s.1-150500.1.1 \n%s \n' "$s" "$s" "${FAKE_DNF_KUBEADM:-$s.2-150500.1.1}"
+exit 0
 EOF
 
 @test "t_kubeadm_series_version_parsing" {
@@ -453,6 +481,38 @@ EOF
     PKG=dnf
     run_fn resolve_series_version 1.37
     assert_eq "1.37.2 1.37.2-150500.1.1" "$OUT" "dnf: distro suffix stripped for kubeadm"
+}
+
+@test "t_kubeadm_series_version_dnf_bypasses_exclude_and_takes_newest" {
+    # 真机事实（Alma 9/10 实测）：查询不绕过 repo 的 exclude 就一行都查不到；列表按版本升序，
+    # 取第一行会拿到系列里最老的补丁版（apt 的 madison 才是新到旧）
+    # shellcheck disable=SC2034
+    PKG=dnf
+    rm -f "$TMP_DIR/dnf-query.log"
+    run_fn resolve_series_version 1.37
+    assert_eq 0 "$RC" "dnf: resolves with the repo exclude in place"
+    assert_eq "1.37.2 1.37.2-150500.1.1" "$OUT" "newest patch of the series, trailing space trimmed"
+    local args; args=$(cat "$TMP_DIR/dnf-query.log")
+    assert_contains "--disableexcludes=kubernetes" "$args" "query bypasses the repo exclude (same flag as install)"
+    assert_contains "repoquery" "$args" "goes through repoquery (native arch only, self-defined format)"
+    PKG=apt
+}
+
+@test "t_kubeadm_series_version_dnf5_repoquery_has_no_showduplicates" {
+    # 真机事实（Fedora 45 / dnf5 5.4.6 实测）：repoquery 没有 --showduplicates（默认就列全部版本），
+    # 带了就 Unknown argument rc=2；--disableexcludes 也不认，绕过 exclude 只能走 setopt
+    # shellcheck disable=SC2034
+    PKG=dnf
+    export FAKE_DNF_VERSION="dnf5 version 5.4.6.0"
+    rm -f "$TMP_DIR/dnf-query.log"
+    run_fn resolve_series_version 1.37
+    assert_eq 0 "$RC" "dnf5: resolves with the repo exclude in place"
+    assert_eq "1.37.2 1.37.2-150500.1.1" "$OUT" "dnf5: newest patch of the series"
+    local args; args=$(cat "$TMP_DIR/dnf-query.log")
+    assert_contains "--setopt=disable_excludes=kubernetes" "$args" "dnf5 bypasses the repo exclude via setopt"
+    assert_not_contains "--showduplicates" "$args" "repoquery is called without the dnf4-only flag"
+    unset FAKE_DNF_VERSION
+    PKG=apt
 }
 
 @test "t_kubeadm_series_version_strips_apt_epoch" {

@@ -17,7 +17,8 @@ SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 # Git Bash 下 mktemp 返回 C:\... 形式的路径，冒号会把 PATH 切开、桩命令找不到；
 # 转成 /c/... 的 POSIX 路径（真 Linux 上没有 cygpath，保持原样）。
-if command -v cygpath >/dev/null 2>&1; then
+# builtin：此时下文的假 command() 还没定义，显式走内置（shellcheck 0.11 的 SC2218 也因此闭嘴）
+if builtin command -v cygpath >/dev/null 2>&1; then
     TMP_DIR="$(cygpath -u "$TMP_DIR")"
 fi
 # 桩命令是独立进程，要通过环境变量才能拿到桩目录与日志位置
@@ -31,6 +32,11 @@ export PATH="$STUB_DIR:$PATH"
 # （deb: APT_INDEX_STAMP / rhel: PKG_INDEX_STAMP；产品脚本顶层默认 /var/tmp）
 export APT_INDEX_STAMP="$TMP_DIR/apt-index.stamp"
 export PKG_INDEX_STAMP="$TMP_DIR/pkg-index.stamp"
+# 日志根目录同理：16 个脚本的 log_init 默认落 /var/log/linux-setup，套件以 root 跑时
+# 会往开发机写测试日志（changes.log 台账里混进假记录）。注意目录一旦可写，log_init 就走
+# exec > >(tee) 2>&1——stderr 并入 stdout，断言 stderr 的用例要按这个前提写，
+# 别靠「跑测试的账号碰巧不是 root、建不出目录」才绿。test_log.bats 自己覆盖这个值。
+export LOG_DIR="$TMP_DIR/log"
 
 # 全局 no-op sleep：被测脚本里的 sleep（verify_containerd_cri 失败重试 ×10、
 # restart_services 的 sleep 2 等）在测试里没有等待价值——真 sleep 会让失败路径

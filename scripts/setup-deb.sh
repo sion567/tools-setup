@@ -139,7 +139,9 @@ _log_evt_block() { # $1=标题行 $2=多行文本（缩进后跟在标题后面�
 
 log_header() { # 事件文件头：出问题时最先要看的环境
     echo "# name: $LOG_NAME   version: ${VERSION:-?}   bash: $BASH_VERSION"
-    echo "# date: $(date '+%F %T %z')   host: $(hostname 2>/dev/null)"
+    # 主机名取 bash 自带的 HOSTNAME，不调 hostname 命令：最小镜像（Fedora 45 WSL）里没有这个命令，
+    # set -E 下命令替换里的 127 会触发 ERR trap，每次运行开头都多一行假的 "[ERROR] aborted"
+    echo "# date: $(date '+%F %T %z')   host: ${HOSTNAME:-unknown}"
     echo "# os: $(grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release 2>/dev/null | tr '\n' ' ')   kernel: $(uname -r 2>/dev/null)"
     echo "# user: uid=$EUID sudo_user=${SUDO_USER:-}   cmdline: $(tr '\0' ' ' </proc/$$/cmdline 2>/dev/null)"
     echo "# proxy(session): http_proxy=${http_proxy:+set} https_proxy=${https_proxy:+set} no_proxy=${no_proxy:-${NO_PROXY:-}}"

@@ -534,7 +534,11 @@ STUBEOF
     RECLOG="$TMP_DIR/backup.log"
     export RECLOG
     rm -f "$RECLOG"
-    run_fn do_etcd_backup
+    # 控制面判定（is_control_plane）看的是 admin.conf + etcd 清单是否存在，必须指向夹具：
+    # 否则只在「跑测试的机器自己就是控制面」时才绿（Alma 上实测 die requires a control-plane node）。
+    # mkdir 已被桩掉（不会真建目录），清单目录直接用 $TMP_DIR
+    touch "$TMP_DIR/admin.conf" "$TMP_DIR/etcd.yaml"
+    K8S_ADMIN_CONF="$TMP_DIR/admin.conf" K8S_MANIFESTS_DIR="$TMP_DIR" run_fn do_etcd_backup
     assert_eq 0 "$RC" "etcd-backup rc 0"
     assert_contains "etcdutl snapshot status" "$(cat "$RECLOG")" \
         "校验走探测出的 etcdutl（3.6+ 的 etcdctl 已无 snapshot status）"

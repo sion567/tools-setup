@@ -981,6 +981,9 @@ exit 0
 EOF
     FAKE_ONLY=1
     FAKE_CMDS="apt-get ss iptables kubectl virsh"
+    # NodePort 段的前置是「有凭据」：不设 KUBECONFIG 时脚本会去看 /etc/kubernetes/admin.conf，
+    # 用例不能依赖跑测试的机器上碰巧有真实集群（Alma 上实测整段被跳过）
+    export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
     run_fn do_ports
     assert_eq 0 "$RC" "exit code"
     assert_contains "---PORTS---" "$OUT" "block begin"

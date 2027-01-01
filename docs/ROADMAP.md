@@ -68,11 +68,16 @@
    （"可能重装系统 / IP 被复用 / 中间人"）。known_hosts 的标准模型，
    `ssh/real.rs` Handler 内约百行。附带价值：抓"VM 重建后 IP 复用连错机器"这类内网高频事故。
 7. **openEuler / 国产 RHEL 血统支持**（2026-12-26 评审遗留，已拍板：国产系统要支持）
-   `detect_distro` 已按 `ID_LIKE` 含 rhel/fedora/centos 放行 openEuler 等衍生版，但下游没跟上：
-   docker-ce 仓库路径（centos 目录 + `$releasever` 映射）、pkgs.k8s.io rpm 源在 openEuler 的
-   可用性、逗号风格的 `ID_LIKE="rhel, fedora"`、`/usr/share/dnf5/repos.d` 新布局；
-   openeuler.bats 的 §2.4 步骤 3/4 仍是 skip。按改进文档 §2.4 的接入步骤补齐下游适配并落测试；
-   短期兜底：装不了的动作（docker / k8s）提前 `die "not supported yet"`，别让用户走到 `dnf` 才失败。
+   **2027-01-01 真机核实（WSL openEuler 25.09），原假设有多处不成立**：24.03 LTS 的 os-release 带 `ID_LIKE`，
+   `detect_distro` 能放行；**25.09 起 os-release 没有 `ID_LIKE` 这一行，`detect_distro` 直接拒绝**
+   （`Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: openEuler 25.09`）——openeuler.bats 用的夹具是 24.03 的文件，
+   所以套件绿、真机一步都跑不了。25.09 仍是 dnf4（4.16.2）+ `/etc/yum.repos.d`，`/usr/share/dnf5/repos.d` 布局不存在；
+   dnf4 的三项（代际助手、exclude 绕过、版本解析出 1.37.4）在它上面实测通过。下游缺口（真查）：docker-ce 没有
+   openEuler 源，脚本拼的 `centos/$releasever` 在 25.09 上必 404；自家仓库（含 EPOL）只有 containerd 1.6.22 /
+   moby-engine 25.0.7 / docker-engine 18.09，低于 1.7 门槛，更达不到 1.36+ 要求的 2.x；pkgs.k8s.io 的 rpm 路径不带
+   `$releasever`，应可直接用。待定：容器运行时走静态二进制还是 moby。接入顺序：① 显式认 `ID=openEuler` +
+   装不了的动作提前 `die "not supported yet"`；② 换源映射到 openEuler 自己的镜像站（§2.4 第 3 步）；
+   ③ 仓库映射表（§2.4 第 4 步）与容器运行时路线；每步补 openeuler.bats（夹具改用 25.09 的 os-release）。
 
 ## 中期规划（规模驱动：机器过了 30 台再动）
 

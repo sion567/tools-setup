@@ -122,7 +122,9 @@ _log_evt_block() { # $1=标题行 $2=多行文本（缩进后跟在标题后面�
 
 log_header() { # 事件文件头：出问题时最先要看的环境
     echo "# name: $LOG_NAME   version: ${VERSION:-?}   bash: $BASH_VERSION"
-    echo "# date: $(date '+%F %T %z')   host: $(hostname 2>/dev/null)"
+    # 主机名取 bash 自带的 HOSTNAME，不调 hostname 命令：最小镜像（Fedora 45 WSL）里没有这个命令，
+    # set -E 下命令替换里的 127 会触发 ERR trap，每次运行开头都多一行假的 "[ERROR] aborted"
+    echo "# date: $(date '+%F %T %z')   host: ${HOSTNAME:-unknown}"
     echo "# os: $(grep -E '^(ID|VERSION_ID|PRETTY_NAME)=' /etc/os-release 2>/dev/null | tr '\n' ' ')   kernel: $(uname -r 2>/dev/null)"
     echo "# user: uid=$EUID sudo_user=${SUDO_USER:-}   cmdline: $(tr '\0' ' ' </proc/$$/cmdline 2>/dev/null)"
     echo "# proxy(session): http_proxy=${http_proxy:+set} https_proxy=${https_proxy:+set} no_proxy=${no_proxy:-${NO_PROXY:-}}"
@@ -571,8 +573,24 @@ resolve_series_version() {
                 '{ gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2 ~ "^[0-9]+:"s"\\." || $2 ~ "^"s"\\.") { print $2; exit } }')
             ;;
         dnf|yum)
-            full=$("$PKG" --showduplicates list available kubeadm 2>/dev/null | awk -v s="$series" \
-                '$1 ~ /^kubeadm/ && $2 ~ "^"s"\\." { print $2; exit }')
+            # 真机事实（Alma 9 dnf 4.14 / Alma 10 dnf 4.20 / openEuler 25.09 dnf 4.16 / Fedora 45 dnf5 5.4.6，
+            # 2027-01-01 实测）：
+            #  1) k8s_repo 写的 repo 文件带 exclude= 版本锁，查询不绕过就一行都查不到
+            #     （与装包同一口径，带 dnf_excl）；
+            #  2) 列表按版本升序，取第一行是系列里最老的补丁版（apt 的 madison 才是新到旧）；
+            #  3) dnf list 把仓库里所有架构都列出来，第一行未必是本机架构；dnf5 还把架构拆成单独一列。
+            # 用 repoquery + 自定格式，不解析 list 的列布局。不带 --showduplicates：dnf4 只返回最新版；
+            # dnf5 的 repoquery 根本没有这个选项（默认列全部版本和所有架构，版本串相同），sort -V 取最新。
+            # dnf 自己的报错（仓库不可达、元数据没刷新、选项不认）不吞：留在终端，和「系列已下线」区分得开
+            local qout="" qrc=0
+            qout=$(log_cmd "query kubeadm versions ($PKG)" "$PKG" --quiet repoquery \
+                    "$(dnf_excl)" --queryformat='%{evr}\n' kubeadm) || qrc=$?
+            if [ "$qrc" -ne 0 ]; then
+                log_warn "$PKG repoquery failed (exit=$qrc): repo unreachable or metadata not refreshed?"
+                return 1
+            fi
+            full=$(printf '%s\n' "$qout" | awk -v s="$series" \
+                '{ sub(/[[:space:]]+$/, "") } $0 ~ "^"s"[.]"' | LC_ALL=C sort -V | tail -n1)
             ;;
     esac
     [ -n "$full" ] || return 1
@@ -586,7 +604,7 @@ resolve_series_version() {
 
 # 装指定版本的 kubelet/kubeadm/kubectl（系列内补丁或换系列都走这里）
 # apt 用 pkg=full 钉版（装完重新 hold）；dnf/yum 用 pkg-full + 绕过 repo 的 exclude。
-# dnf5（Fedora 41+/RHEL 10+）删了 --disableexcludes 旗标，等价配置走 setopt
+# dnf5（Fedora 41+；Alma/RHEL 8-10 实测仍是 dnf4）删了 --disableexcludes 旗标，等价配置走 setopt
 dnf_excl() {
     # dnf4: "4.20.0"；dnf5: "dnf5 version 5.4.3.0"（本地化横幅也带 version 字样）。
     # 旧写法只认行首数字，dnf5 会误判成 dnf4 并发出不可用的 --disableexcludes。
