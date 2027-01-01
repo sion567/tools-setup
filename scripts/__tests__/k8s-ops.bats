@@ -216,6 +216,10 @@ EOF
 #!/usr/bin/env bash
 exit 0
 EOF
+    printf 'kind: KubeletConfiguration\nreadOnlyPort: 0\n' > "$TMP_DIR/kubelet.yaml"
+    export KUBELET_CONFIG="$TMP_DIR/kubelet.yaml"
+    FAKE_ONLY=1
+    FAKE_CMDS="kubectl systemctl dnf"
     export KUBECONFIG="$TMP_DIR/fake-kubeconfig"
     K8S_ADMIN_CONF="$TMP_DIR/no-admin.conf" run_fn do_status
     assert_eq 1 "$RC" "NotReady node makes status fail"
@@ -672,7 +676,7 @@ STUBEOF
     assert_eq 0 "$RC" "apt 安装 rc 0"
     assert_eq "$(printf 'apt-mark unhold kubeadm\napt-mark hold kubeadm')" \
         "$(grep '^apt-mark' "$RECLOG")" "解锁面=安装面：只 unhold/hold 本次要装的包"
-    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" \
+    assert_contains "install -y kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" \
         "不带 --allow-change-held-packages（unhold 没生效时让 apt 显式报 held 错）"
     assert_contains "kubeadm=1.37.2-1.1" "$(cat "$RECLOG")" "钉版串完整"
     PKG=dnf
@@ -798,8 +802,8 @@ STUBEOF
     assert_contains "kubeadm upgrade apply v1.37.2" "$log" "apply 目标版本正确"
     assert_contains "kubectl drain cp1" "$log" "apply 后 drain 本节点"
     assert_contains "kubectl uncordon cp1" "$log" "重启后 uncordon"
-    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版（无 held 绕过旗标）"
-    assert_contains "apt-get install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
+    assert_contains "install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版（无 held 绕过旗标）"
+    assert_contains "install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
     assert_contains "snapshot save" "$log" "升级前自动备份 etcd"
     assert_contains "etcd-snapshot-pre-upgrade-" "$log" "升级前快照带 pre-upgrade 标记（不参与轮转）"
     assert_contains "tar -C $TMP_DIR/k8s-etc -czf $TMP_DIR/pki-backup/pki-pre-upgrade-" "$log" "升级前备份 /etc/kubernetes/pki"
@@ -931,7 +935,7 @@ STUBEOF
         run_fn do_upgrade_node -k 1.37
     assert_eq 1 "$RC" "首控制面拒绝 upgrade-node"
     assert_contains "is the FIRST control plane" "$ERR" "报错指向 upgrade-control"
-    assert_not_contains "apt-get install" "$(cat "$RECLOG")" "拒绝发生在动任何包之前"
+    assert_not_contains "install -y kube" "$(cat "$RECLOG")" "拒绝发生在动任何包之前"
 }
 
 @test "t_upgrade_node_full_flow_default_drain_timeout_daemon_reload_acceptance" {
@@ -941,14 +945,14 @@ STUBEOF
     local log; log=$(cat "$RECLOG")
     assert_contains "kubectl drain w1 --ignore-daemonsets --delete-emptydir-data --timeout=5m" "$log" \
         "默认 drain 且带 --timeout=5m（§7.3-5）"
-    assert_contains "apt-get install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版"
-    assert_contains "apt-get install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
+    assert_contains "install -y kubeadm=1.37.2-1.1" "$log" "kubeadm 钉版"
+    assert_contains "install -y kubelet=1.37.2-1.1 kubectl=1.37.2-1.1" "$log" "kubelet/kubectl 钉版"
     assert_contains "systemctl daemon-reload" "$log" "kubeadm upgrade node 重写单元后 daemon-reload"
     assert_contains "kubectl uncordon w1" "$log" "默认 drain 后要 uncordon"
     assert_contains "acceptance: w1 Ready, kubelet v1.37.2" "$OUT" "升级后验收通过（stdout）"
     local drain_line install_line reload_line restart_line uncordon_line accept_line
     drain_line=$(grep -n "kubectl drain w1" "$RECLOG" | head -n1 | cut -d: -f1)
-    install_line=$(grep -n "apt-get install" "$RECLOG" | head -n1 | cut -d: -f1)
+    install_line=$(grep -n "install -y kubeadm" "$RECLOG" | head -n1 | cut -d: -f1)
     reload_line=$(grep -n "systemctl daemon-reload" "$RECLOG" | cut -d: -f1)
     restart_line=$(grep -n "systemctl restart kubelet" "$RECLOG" | cut -d: -f1)
     uncordon_line=$(grep -n "kubectl uncordon w1" "$RECLOG" | cut -d: -f1)

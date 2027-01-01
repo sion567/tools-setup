@@ -940,6 +940,12 @@ case "$*" in
     *-lntp*)
         printf 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=800,fd=3))\n'
         printf 'LISTEN 0 4096 127.0.0.53%%53:53 0.0.0.0:* users:(("systemd-resolve",pid=1000,fd=17))\n'
+        printf 'LISTEN 0 4096 0.0.0.0:6443 0.0.0.0:* users:(("kube-apiserver",pid=1100,fd=5))\n'
+        printf 'LISTEN 0 4096 127.0.0.1:2379 127.0.0.1:* users:(("etcd",pid=1200,fd=6))\n'
+        printf 'LISTEN 0 4096 192.168.1.10:2379 0.0.0.0:* users:(("etcd",pid=1200,fd=7))\n'
+        printf 'LISTEN 0 4096 0.0.0.0:10250 0.0.0.0:* users:(("kubelet",pid=1300,fd=8))\n'
+        printf 'LISTEN 0 4096 0.0.0.0:10255 0.0.0.0:* users:(("kubelet",pid=1300,fd=9))\n'
+        printf 'LISTEN 0 4096 0.0.0.0:2379 0.0.0.0:* users:(("etcd",pid=1400,fd=6))\n'
         ;;
     *-lnup*)
         printf 'UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi-daemon",pid=900,fd=14))\n'
@@ -992,6 +998,19 @@ EOF
     assert_contains "listen|tcp|0.0.0.0:22|sshd" "$OUT" "tcp listener"
     assert_contains "listen|tcp|127.0.0.53%53:53|systemd-resolve" "$OUT" "second listener"
     assert_contains "listen|udp|0.0.0.0:5353|avahi-daemon" "$OUT" "udp listener"
+    # 标记分两级（2027-01-01 复查 P3）：6443/10250 每台节点都监听 0.0.0.0，标 [RISK] 只会让人麻木；
+    # [RISK] 留给本来就不该对外监听的口（etcd 2379/2375、kubelet 只读口 10255）
+    assert_contains "listen|tcp|0.0.0.0:6443|kube-apiserver [LIMIT]" "$OUT" \
+        "apiserver on wildcard gets a [LIMIT] marker (restrict by firewall, not an incident)"
+    assert_contains "listen|tcp|0.0.0.0:10250|kubelet [LIMIT]" "$OUT" "kubelet API on wildcard gets [LIMIT]"
+    assert_contains "listen|tcp|0.0.0.0:2379|etcd [RISK]" "$OUT" "etcd on wildcard gets a [RISK] marker"
+    assert_contains "listen|tcp|0.0.0.0:10255|kubelet [RISK]" "$OUT" "anonymous kubelet read-only port on wildcard gets [RISK]"
+    assert_not_contains "0.0.0.0:6443|kube-apiserver [RISK]" "$OUT" "apiserver is not flagged as RISK"
+    assert_contains "listen|tcp|127.0.0.1:2379|etcd" "$OUT" "loopback-only etcd listener kept as-is"
+    assert_contains "listen|tcp|192.168.1.10:2379|etcd" "$OUT" "etcd on the advertise address (kubeadm peer traffic) listed"
+    assert_not_contains "127.0.0.1:2379|etcd [RISK]" "$OUT" "loopback management port is not flagged"
+    assert_not_contains "192.168.1.10:2379|etcd [RISK]" "$OUT" "etcd bound to a node address is kubeadm's normal layout"
+    assert_not_contains "0.0.0.0:22|sshd [RISK]" "$OUT" "non-management port is not flagged"
     assert_contains "dnat|-A PREROUTING -d 203.0.113.5/32" "$OUT" "dnat rule listed"
     assert_not_contains "MASQUERADE" "$OUT" "outbound SNAT not listed"
     assert_contains "nodeport|default/nginx|31234:80/TCP" "$OUT" "nodeport row"
@@ -1159,9 +1178,14 @@ EOF
 
 @test "t_status_reports_components" {
     mk_base_fixture
+    # shellcheck disable=SC2034
+    FAKE_ONLY=1
+    # shellcheck disable=SC2034
+    FAKE_CMDS="id"
     run_fn do_status
     assert_eq 0 "$RC" "exit code"
     assert_contains "missing" "$OUT" "unset components reported"
+    assert_contains "security updates : unknown" "$OUT" "no package manager -> unknown count"
     printf 'PASS_MAX_DAYS 90\n' > "$LOGIN_DEFS"
     run_fn do_status
     assert_contains "PASS_MAX_DAYS    : 90" "$OUT" "aging value read back"

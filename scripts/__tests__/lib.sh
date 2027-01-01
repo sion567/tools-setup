@@ -37,6 +37,17 @@ export PKG_INDEX_STAMP="$TMP_DIR/pkg-index.stamp"
 # exec > >(tee) 2>&1——stderr 并入 stdout，断言 stderr 的用例要按这个前提写，
 # 别靠「跑测试的账号碰巧不是 root、建不出目录」才绿。test_log.bats 自己覆盖这个值。
 export LOG_DIR="$TMP_DIR/log"
+# 等包管理器空闲默认关闭：测试不碰宿主机上碰巧在跑的 apt/dpkg 进程（行为用例自己覆盖）
+export APT_IDLE_WAIT=0
+# Kubernetes 的落盘路径同理指到用例临时目录：向导的 do_init 收尾会调 apply_k8s_hardening，
+# 装了集群的开发机上以 root 跑套件会改到真实的 kube-apiserver 清单、审计策略和 kubelet 配置
+# （2027-01-01 这几项刚加进向导，套件此前靠「碰巧没装集群」才没出事）。需要这些路径的用例自己覆盖
+export K8S_ETC_DIR="$TMP_DIR/k8s-etc"
+export KUBELET_CONFIG="$TMP_DIR/kubelet-config.yaml"
+export K8S_MANIFEST_BACKUP_DIR="$TMP_DIR/k8s-manifest-backup"
+# 清单变更后等 apiserver 回来的校验默认关闭（0 = 不等）：等的话要真 curl 127.0.0.1:6443，
+# 行为用例自己用 curl 桩 + 短超时覆盖回滚路径
+export K8S_HARDEN_WAIT=0
 
 # 全局 no-op sleep：被测脚本里的 sleep（verify_containerd_cri 失败重试 ×10、
 # restart_services 的 sleep 2 等）在测试里没有等待价值——真 sleep 会让失败路径

@@ -60,6 +60,11 @@ set -Eeuo pipefail
 VERSION="1.3"
 BACKUP_DIR_DEFAULT="/var/backups/k8s-etcd"
 KEEP_DEFAULT=5
+# status 的版本/EOL 标记用的阈值（数据来源：docs/脚本升级日程与版本兼容台账.md 第 3 节）。
+# pkgs.k8s.io 只保留最近 3 个 minor，发版后这里跟着台账改，别把数字散在函数里
+K8S_SUPPORTED_MINORS="36 37 38"
+DOCKER_MIN_MAJOR=29
+ETCD_MIN_MINOR=6   # 3.5 上游已停止维护（3.6 发布半年后）；K8s 1.34+ 自带 3.6
 SMOKE_IMAGE="nginx:1.31-alpine"
 SMOKE_DNS_IMAGE="busybox:1.36"
 SMOKE_WAIT_SECS="${SMOKE_WAIT_SECS:-180}"
@@ -91,6 +96,12 @@ LOG_DIR="${LOG_DIR-/var/log/linux-setup}"
 LOG_NAME="" LOG_FILE="" LOG_EVT="" LOG_START=0 LOG_PID="" LOG_HB_PID=""
 LOG_AT_EXIT=()
 LOG_DIAG_DOMAIN="${LOG_DIAG_DOMAIN:-}"
+# log_cmd 失败时记下真实命令与调用点：ERR trap 会落在模块内的 return "$rc" 上，
+# on_error 用 log_fail_resolve 换回它们（trap 看到的只是 "return \"$rc\"" 与模块行号）
+# shellcheck disable=SC2034  # 部分独立脚本没有 on_error，由调用方（on_error）读取
+LOG_CMD_FAIL_PENDING=0 LOG_CMD_FAIL_CMD="" LOG_CMD_FAIL_SITE="" LOG_CMD_FAIL_TRAPFN="" LOG_CMD_FAIL_TRAPLINE=""
+# shellcheck disable=SC2034
+LOG_FAIL_CMD="" LOG_FAIL_LINE=""
 
 _log_mask() { # 过滤器：URL 里的密码、--password/--token 的值打码；含 __SECRET__ 的整行只留占位
     #      用法：printf '%s\n' "$text" | _log_mask
@@ -233,10 +244,43 @@ _log_hb_stop() {
     LOG_HB_PID=""
 }
 
+_log_call_site() { # log_cmd 内部调用：跳过日志模块自己的包装函数，输出真实调用点 file:line (func)
+    local i=1 fn line src
+    while [ "$i" -lt "${#FUNCNAME[@]}" ]; do
+        fn="${FUNCNAME[$i]}"
+        case "$fn" in
+            log_cmd|log_net|log_try|log_probe|log_swallow|run_with_heartbeat) i=$((i + 1)); continue ;;
+        esac
+        line="${BASH_LINENO[$((i - 1))]}"
+        src="${BASH_SOURCE[$i]:-}"
+        printf '%s:%s (%s)' "${src##*/}" "$line" "${fn:-main}"
+        return 0
+    done
+    printf 'unknown'
+}
+
+# shellcheck disable=SC2034  # 输出给调用方的 on_error 读取
+log_fail_resolve() { # on_error 开头调用：$1=BASH_COMMAND $2=LINENO $3=出错 surfaced 的函数（on_error 里取 ${FUNCNAME[1]:-main}）。
+    # ERR trap 是在 log_cmd 的栈帧弹出之后才跑的，届时看到的「函数 + 行号」= log_cmd 失败当下眼里的
+    # FUNCNAME[1] + BASH_LINENO[0]（失败时记在 LOG_CMD_FAIL_TRAPFN/TRAPLINE）。三项全对上才换——
+    # 被 || rc=$? 接住的 log_cmd 失败会留下 PENDING，之后同一函数或别的函数在字面相同的
+    # return "$rc" 上失败（函数可能相同，行号一定不同），不能算到它头上
+    LOG_FAIL_CMD="$1"
+    LOG_FAIL_LINE="$2"
+    if [ "${LOG_CMD_FAIL_PENDING:-0}" = "1" ] && [ "$1" = 'return "$rc"' ] \
+        && [ "${LOG_CMD_FAIL_TRAPFN:-}" = "${3:-main}" ] && [ "${LOG_CMD_FAIL_TRAPLINE:-}" = "$2" ]; then
+        LOG_FAIL_CMD="$LOG_CMD_FAIL_CMD"
+        LOG_FAIL_LINE="$LOG_CMD_FAIL_SITE"
+        LOG_CMD_FAIL_PENDING=0
+    fi
+    return 0
+}
+
 log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出原样、可 Ctrl-C）；外层记起止与耗时，
             # 静默过久打心跳，失败时终端 [warn] 并原样返回退出码（set -e 下与直跑一样中止脚本）
     local label="$1"; shift
-    local t0=$SECONDS rc=0 took
+    local t0=$SECONDS rc=0 took site
+    LOG_CMD_FAIL_PENDING=0
     _log_evt "run   [$label] $*"
     _log_hb_start "$label"
     "$@" || rc=$?
@@ -244,6 +288,13 @@ log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出�
     took=$((SECONDS - t0))
     _log_evt "done  [$label] rc=$rc ${took}s"
     if [ "$rc" -ne 0 ]; then
+        site=$(_log_call_site)
+        LOG_CMD_FAIL_CMD=$(printf '%s' "$*" | _log_mask)
+        LOG_CMD_FAIL_SITE="$site"
+        # trap 是在 log_cmd 的栈帧弹出后跑的：届时看到的「函数 + 行号」就是现在眼里的 FUNCNAME[1] / BASH_LINENO[0]
+        LOG_CMD_FAIL_TRAPFN="${FUNCNAME[1]:-main}"
+        LOG_CMD_FAIL_TRAPLINE="${BASH_LINENO[0]:-0}"
+        LOG_CMD_FAIL_PENDING=1
         log_warn "$label failed (exit=$rc, ${took}s)"
     elif [ "$took" -ge "${LOG_SLOW_SECS:-30}" ]; then
         log_warn "$label slow: took ${took}s (threshold ${LOG_SLOW_SECS:-30}s)"
@@ -430,6 +481,8 @@ die() {
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] k8s-ops.sh v$VERSION aborted (exit code $rc) at line $line" >&2
@@ -491,6 +544,401 @@ need_control_plane() {
 has_cluster_access() {
     local admin_conf="${K8S_ADMIN_CONF:-/etc/kubernetes/admin.conf}"
     [ -n "${KUBECONFIG:-}" ] || [ -f "$admin_conf" ]
+}
+
+# have CMD —— 存在性检查：command -v 的输出被 $() 吞掉，不写 >/dev/null（log-gaps 棘轮）
+have() {
+    [ -n "$(command -v "$1")" ]
+}
+
+# ---------- 安全基线（S1）：apiserver 审计日志 / kubelet readOnlyPort=0 ----------
+# 与 scripts/k8s-ops.sh 的 harden 动作同口径（单文件分发，各带一份）：
+#   * 审计策略写到 /etc/kubernetes/audit/audit-policy.yaml（已存在不覆盖，尊重自定义）
+#   * kube-apiserver 静态 Pod 清单补 --audit-log-* / --audit-policy-file，
+#     并挂 hostPath /etc/kubernetes/audit 与 /var/log/kubernetes。改之前备份、原地覆写保留权限；
+#     改完等 kubelet 重建的 apiserver 恢复应答，起不回来就放回备份——一次加固不能把控制面打停
+#   * kubelet config.yaml 显式写 readOnlyPort: 0（改了才重启 kubelet）
+#   * 不动 --anonymous-auth：kubelet 对 apiserver 的启动/存活/就绪探针都不带凭据，关掉匿名访问后
+#     探针拿到 401，kubelet 会反复杀 apiserver（2027-01-01 真机踩到，Event 原文
+#     "Startup probe failed: … statuscode: 401" / "failed startup probe, will be restarted"；
+#     kubeadm #3174 同一个问题）。匿名用户默认只能读健康检查和 /version（RBAC
+#     system:public-info-viewer），暴露面本来就小，不值得拿控制面的命去换。
+ensure_k8s_audit_policy() {
+    local etc="${K8S_ETC_DIR:-/etc/kubernetes}"
+    local dir="$etc/audit" f="$etc/audit/audit-policy.yaml"
+    mkdir -p "$dir"
+    if [ -s "$f" ]; then
+        echo "[ok] audit policy exists: $f"
+        return 0
+    fi
+    cat > "$f" <<'EOF'
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+- RequestReceived
+rules:
+- level: Metadata
+EOF
+    K8S_HARDEN_CHANGED=1
+    echo "[ok] wrote audit policy: $f"
+    return 0
+}
+
+patch_kube_apiserver_manifest() { # $1=manifest（默认 ${K8S_ETC_DIR:-/etc/kubernetes}/manifests/kube-apiserver.yaml）
+    local m="${1:-${K8S_ETC_DIR:-/etc/kubernetes}/manifests/kube-apiserver.yaml}"
+    K8S_APISERVER_PATCHED=0
+    if [ ! -f "$m" ]; then
+        echo "[warn] kube-apiserver manifest not found: $m (skip apiserver hardening)" >&2
+        return 1
+    fi
+    local tmp="$m.tmp.$$" bdir="${K8S_MANIFEST_BACKUP_DIR:-/var/backups/kubernetes-manifests}"
+    if ! awk '
+        { line[NR] = $0 }
+        END {
+            n = NR
+            if (n == 0) { print "[warn] empty kube-apiserver manifest" > "/dev/stderr"; exit 1 }
+            mount_start = 0; vol_start = 0; anchor = 0; all = ""
+            for (i = 1; i <= n; i++) {
+                l = line[i]
+                all = all "\n" l
+                if (l ~ /^[[:space:]]*- kube-apiserver[[:space:]]*$/) anchor = i
+                if (l ~ /^[[:space:]]*volumeMounts:[[:space:]]*$/) mount_start = i
+                if (l ~ /^[[:space:]]*volumes:[[:space:]]*$/) vol_start = i
+            }
+            if (anchor == 0) {
+                print "[warn] command anchor (- kube-apiserver) not found in manifest" > "/dev/stderr"
+                exit 1
+            }
+            # 已有的 volumeMounts / volumes 条目（按 section 识别，避免误判）
+            sec = ""; sec_ind = 0
+            for (i = 1; i <= n; i++) {
+                l = line[i]
+                if (i == mount_start) { sub(/[^[:space:]].*/, "", l); sec = "mount"; sec_ind = length(l); continue }
+                if (i == vol_start) { sub(/[^[:space:]].*/, "", l); sec = "vol"; sec_ind = length(l); continue }
+                if (sec == "") continue
+                match(l, /^[[:space:]]*/); ind = RLENGTH
+                if (l ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_-]*:/ && ind <= sec_ind) { sec = ""; continue }
+                if (sec == "mount") {
+                    if (l ~ /name:[[:space:]]*audit-policy([[:space:]]|$)/) have_mp = 1
+                    if (l ~ /name:[[:space:]]*audit-logs([[:space:]]|$)/) have_ml = 1
+                } else {
+                    if (l ~ /name:[[:space:]]*audit-policy([[:space:]]|$)/) have_vp = 1
+                    if (l ~ /name:[[:space:]]*audit-logs([[:space:]]|$)/) have_vl = 1
+                }
+            }
+            if ((!have_mp || !have_vp) && mount_start == 0) {
+                print "[warn] manifest has no volumeMounts: section for the audit policy" > "/dev/stderr"
+                exit 1
+            }
+            if ((!have_ml || !have_vl) && vol_start == 0) {
+                print "[warn] manifest has no volumes: section for the audit log" > "/dev/stderr"
+                exit 1
+            }
+            key[1] = "--audit-log-path=";           val[1] = "--audit-log-path=/var/log/kubernetes/audit.log"
+            key[2] = "--audit-log-maxage=";         val[2] = "--audit-log-maxage=30"
+            key[3] = "--audit-log-maxbackup=";      val[3] = "--audit-log-maxbackup=10"
+            key[4] = "--audit-log-maxsize=";        val[4] = "--audit-log-maxsize=100"
+            key[5] = "--audit-policy-file=";        val[5] = "--audit-policy-file=/etc/kubernetes/audit/audit-policy.yaml"
+            nm = 0
+            for (k = 1; k <= 5; k++) if (index(all, key[k]) == 0) missing[++nm] = val[k]
+            for (i = 1; i <= n; i++) {
+                l = line[i]
+                print l
+                if (i == anchor) {
+                    sub(/[^[:space:]].*/, "", l); ind = l
+                    for (k = 1; k <= nm; k++) print ind "- " missing[k]
+                }
+                if (i == mount_start && (!have_mp || !have_ml)) {
+                    sub(/[^[:space:]].*/, "", l); ind = l
+                    if (!have_mp) {
+                        print ind "- mountPath: /etc/kubernetes/audit"
+                        print ind "  name: audit-policy"
+                        print ind "  readOnly: true"
+                    }
+                    if (!have_ml) {
+                        print ind "- mountPath: /var/log/kubernetes"
+                        print ind "  name: audit-logs"
+                    }
+                }
+                if (i == vol_start && (!have_vp || !have_vl)) {
+                    sub(/[^[:space:]].*/, "", l); ind = l
+                    if (!have_vp) {
+                        print ind "- hostPath:"
+                        print ind "    path: /etc/kubernetes/audit"
+                        print ind "    type: DirectoryOrCreate"
+                        print ind "  name: audit-policy"
+                    }
+                    if (!have_vl) {
+                        print ind "- hostPath:"
+                        print ind "    path: /var/log/kubernetes"
+                        print ind "    type: DirectoryOrCreate"
+                        print ind "  name: audit-logs"
+                    }
+                }
+            }
+        }
+    ' "$m" > "$tmp"; then
+        rm -f "$tmp"
+        echo "[warn] failed to patch kube-apiserver manifest: $m" >&2
+        return 1
+    fi
+    # 不用 cmp（最小镜像可能没装 diffutils）：两边按字符串比，$(…) 天然去掉尾部换行
+    if [ "$(cat "$tmp")" = "$(cat "$m")" ]; then
+        rm -f "$tmp"
+        echo "[ok] kube-apiserver hardening already in place"
+        return 0
+    fi
+    # 备份放在 manifests 目录之外（kubelet 只认 .yaml/.yml/.json，但没必要让它看见）；备不了就不动清单
+    if ! mkdir -p "$bdir"; then
+        rm -f "$tmp"
+        echo "[warn] cannot create backup dir $bdir - kube-apiserver manifest left untouched" >&2
+        return 1
+    fi
+    K8S_APISERVER_BACKUP="$bdir/kube-apiserver-$(date +%Y%m%d-%H%M%S).yaml"
+    if ! cp -p "$m" "$K8S_APISERVER_BACKUP"; then
+        rm -f "$tmp"
+        echo "[warn] cannot back up $m - kube-apiserver manifest left untouched" >&2
+        return 1
+    fi
+    # 原地覆写而不是 mv：保留清单的属主/权限/SELinux 上下文（kubeadm 写的是 root 600）
+    cat "$tmp" > "$m"
+    rm -f "$tmp"
+    K8S_APISERVER_PATCHED=1
+    K8S_HARDEN_CHANGED=1
+    echo "[ok] hardened kube-apiserver manifest: $m (backup: $K8S_APISERVER_BACKUP)"
+    return 0
+}
+
+# 由 apply_k8s_hardening 经 log_cmd 调用：起止/耗时/心跳记一次，超时只 [warn] 一次（别把探针逐次包起来，
+# 等 150s 会刷出 50 行 warn）。清单变更后等 kubelet 重建 apiserver 并恢复应答；上限 K8S_HARDEN_WAIT（默认 150s）
+wait_k8s_apiserver_back() {
+    local wait="${K8S_HARDEN_WAIT:-150}" settle="${K8S_HARDEN_SETTLE:-25}" t=0 next=30 code
+    case "$wait" in ''|*[!0-9]*) wait=150 ;; esac
+    case "$settle" in ''|*[!0-9]*) settle=25 ;; esac
+    # K8S_HARDEN_WAIT=0：不等待也不校验（bats 套件用；真机上别关，改坏了清单要靠这里回滚）
+    [ "$wait" -gt 0 ] || return 0
+    if [ -z "$(command -v curl)" ]; then
+        echo "[info] curl not found - skipping the kube-apiserver readiness check"
+        return 0
+    fi
+    # 刚改完清单时旧容器还在应答：先给 kubelet 一点时间动手，再开始等「回来」
+    sleep "$settle"
+    while [ "$t" -lt "$wait" ]; do
+        # 探针不带凭据：任何 HTTP 应答都算 apiserver 活着（200/401/403），000 或 curl 失败才是没起来。
+        # stderr 不并进 code：curl 的告警混进来会让「非空且不是 000」被当成活着
+        code=$(curl -sk -o /dev/null -m 5 -w '%{http_code}' --noproxy '*' \
+            "https://127.0.0.1:${K8S_APISERVER_PORT:-6443}/readyz") || code=""
+        if [ -n "$code" ] && [ "$code" != "000" ]; then
+            echo "[ok] kube-apiserver is back on port ${K8S_APISERVER_PORT:-6443} (${t}s)"
+            return 0
+        fi
+        sleep 3
+        t=$((t + 3))
+        if [ "$t" -ge "$next" ]; then
+            echo "[info] still waiting for kube-apiserver (${t}s/${wait}s)"
+            next=$((next + 30))
+        fi
+    done
+    return 1
+}
+
+ensure_kubelet_readonly_port() {
+    local cfg="${KUBELET_CONFIG:-/var/lib/kubelet/config.yaml}"
+    KUBELET_READONLY_CHANGED=0
+    if [ ! -f "$cfg" ]; then
+        echo "[warn] kubelet config not found: $cfg (skip readOnlyPort hardening)" >&2
+        return 1
+    fi
+    if grep -qE '^[[:space:]]*readOnlyPort:[[:space:]]*0[[:space:]]*$' "$cfg"; then
+        echo "[ok] kubelet readOnlyPort=0 already set"
+        return 0
+    fi
+    if grep -qE '^[[:space:]]*readOnlyPort:' "$cfg"; then
+        sed -i -E 's/^([[:space:]]*)readOnlyPort:.*/\1readOnlyPort: 0/' "$cfg"
+    else
+        printf '\nreadOnlyPort: 0\n' >> "$cfg"
+    fi
+    KUBELET_READONLY_CHANGED=1
+    K8S_HARDEN_CHANGED=1
+    echo "[ok] kubelet readOnlyPort=0 written to $cfg"
+    return 0
+}
+
+apply_k8s_hardening() {
+    local k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}" rc=0 m
+    K8S_HARDEN_CHANGED=0
+    K8S_APISERVER_PATCHED=0
+    ensure_k8s_audit_policy || rc=1
+    m="$k8s_etc/manifests/kube-apiserver.yaml"
+    if patch_kube_apiserver_manifest "$m"; then
+        if [ "${K8S_APISERVER_PATCHED:-0}" = "1" ] \
+            && ! log_cmd "wait for kube-apiserver after the manifest change" wait_k8s_apiserver_back; then
+            echo "[ERROR] kube-apiserver did not answer within ${K8S_HARDEN_WAIT:-150}s after the manifest change" >&2
+            if [ -n "${K8S_APISERVER_BACKUP:-}" ] && [ -f "${K8S_APISERVER_BACKUP:-}" ]; then
+                cat "$K8S_APISERVER_BACKUP" > "$m"
+                echo "[info] restored the previous kube-apiserver manifest from $K8S_APISERVER_BACKUP" >&2
+            fi
+            rc=1
+        fi
+    else
+        rc=1
+    fi
+    if ensure_kubelet_readonly_port; then
+        if [ "${KUBELET_READONLY_CHANGED:-0}" = "1" ]; then
+            local swaps="${KUBELET_SWAPS_FILE:-/proc/swaps}" swap_on=0
+            if [ -r "$swaps" ] && [ "$(awk 'NR > 1 && $1 != "" { c++ } END { print c+0 }' "$swaps")" -gt 0 ] \
+                && ! grep -qE '^[[:space:]]*failSwapOn:[[:space:]]*false' "${KUBELET_CONFIG:-/var/lib/kubelet/config.yaml}"; then
+                swap_on=1
+            fi
+            if [ "$swap_on" = "1" ]; then
+                # 重启注定失败（kubelet 拒绝 swap on）：保留旧进程，提示手工先关 swap 再重启
+                echo "[warn] kubelet config updated but NOT restarted: swap is on (kubelet would fail to start); run 'swapoff -a' then 'systemctl restart kubelet'" >&2
+                rc=1
+            else
+                log_try "restart kubelet (readOnlyPort=0)" systemctl restart kubelet
+                if ! systemctl is-active --quiet kubelet; then
+                    echo "[warn] kubelet did not come back after restart (journalctl -u kubelet)" >&2
+                    rc=1
+                fi
+            fi
+        fi
+    else
+        rc=1
+    fi
+    return "$rc"
+}
+
+# ---------- 巡检（S2）：待装安全更新 / 组件 EOL 标记 / 安全基线现状（只提示，不判 failed） ----------
+
+do_harden() {
+    need_root
+    need_control_plane   # 在 worker 上跑只会建一个 audit 目录然后失败，没有意义
+    echo "Applying Kubernetes security hardening (apiserver audit log, kubelet readOnlyPort=0) ..."
+    if ! apply_k8s_hardening; then
+        echo "[STATUS] failed"
+        exit 1
+    fi
+    if [ "${K8S_HARDEN_CHANGED:-0}" = "1" ]; then
+        echo "[ok] hardening applied (kube-apiserver static pod restarts automatically)"
+        echo "[STATUS] changed"
+    else
+        echo "[ok] hardening already in place"
+        echo "[STATUS] skipped"
+    fi
+}
+
+# 待装安全更新数量：apt security pocket / dnf --security（dnf4/dnf5 都认 check-upgrade --security）。
+# 只读巡检，不许联网：apt 用 -s 模拟（只读本地索引）；dnf 用 --cacheonly（元数据过期就报「不可用」，
+# 而不是在 status 里静默下载几十 MB——GUI 有 180s 无输出看门狗）。包 log_cmd 留起止与耗时。
+security_updates_count() {
+    local out="" rc=0 n=0 pm=""
+    if have apt-get; then
+        if out=$(log_cmd "apt security check" env LC_ALL=C apt-get -s -o Debug::NoLocking=1 -o DPkg::Lock::Timeout=600 upgrade 2>&1); then
+            n=$(printf '%s\n' "$out" | awk 'tolower($1) == "inst" && tolower($0) ~ /security/ { c++ } END { print c+0 }')
+            printf '%s\n' "$n"
+            return 0
+        fi
+        return 1
+    fi
+    if have dnf; then
+        pm=dnf
+    elif have yum; then
+        pm=yum
+    else
+        return 1
+    fi
+    out=$(log_cmd "dnf security check" env LC_ALL=C "$pm" -q --cacheonly check-upgrade --security 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+        return 1
+    fi
+    n=$(printf '%s\n' "$out" | awk 'NF >= 3 && $1 ~ /\./ { c++ } END { print c+0 }')
+    printf '%s\n' "$n"
+    return 0
+}
+
+# 组件 EOL / 已知问题版本标记（数据来源：docs/脚本升级日程与版本兼容台账.md 第 3 节）。
+# 阈值集中在文件顶部的变量里，发版后只改那一处。
+report_version_marks() {
+    local ver="" minor="" cv="" cmaj="" dv="" dmaj="" ev="" emin=""
+    local kmin="${K8S_SUPPORTED_MINORS%% *}" kmax="${K8S_SUPPORTED_MINORS##* }"
+    if have kubectl; then
+        ver=$(LC_ALL=C kubectl version --client 2>&1) || ver=""
+        ver=$(printf '%s\n' "$ver" | awk '/^Client Version:/ { sub(/^Client Version:[[:space:]]+/, ""); print $1; exit }')
+        minor=$(printf '%s' "$ver" | sed -nE 's/^v?[0-9]+\.([0-9]+).*/\1/p')
+        case "$minor" in
+            ''|*[!0-9]*) ;;
+            *)
+                case " ${K8S_SUPPORTED_MINORS} " in
+                    *" $minor "*) echo "  [ok] k8s ${ver} (supported window 1.$kmin-1.$kmax)" ;;
+                    *) echo "  [warn] k8s ${ver}: outside the supported window (1.$kmin-1.$kmax); upgrade before its repo disappears" ;;
+                esac ;;
+        esac
+    fi
+    if have containerd; then
+        cv=$(containerd --version 2>&1) || cv=""
+        cv=$(printf '%s\n' "$cv" | awk 'NR == 1 { print $3 }')
+        cmaj="${cv#v}"; cmaj="${cmaj%%.*}"
+        case "$cmaj" in
+            ''|*[!0-9]*) ;;
+            1) echo "  [warn] containerd ${cv}: 1.x is EOL upstream (1.7 EOL 2026-09-30; k8s 1.36+ needs 2.x)" ;;
+            *) echo "  [ok] containerd ${cv}" ;;
+        esac
+    fi
+    if have docker; then
+        dv=$(docker --version 2>&1) || dv=""
+        dv=$(printf '%s' "$dv" | awk '{ print $3 }' | tr -d ',')
+        dmaj="${dv%%.*}"
+        case "$dmaj" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$dmaj" -lt "$DOCKER_MIN_MAJOR" ]; then
+                    echo "  [warn] Docker ${dv}: older than maintained major $DOCKER_MIN_MAJOR (run docker-update)"
+                else
+                    echo "  [ok] Docker ${dv}"
+                fi ;;
+        esac
+    fi
+    if is_control_plane; then
+        ev=$(kubectl -n kube-system get pods -l component=etcd -o jsonpath='{.items[0].spec.containers[0].image}' 2>&1) || ev=""
+        ev="${ev##*:}"
+        emin=$(printf '%s' "${ev#v}" | awk -F. '{ print $2 }')
+        case "$emin" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$emin" -lt "$ETCD_MIN_MINOR" ]; then
+                    echo "  [warn] etcd ${ev}: older than 3.$ETCD_MIN_MINOR (EOL upstream)"
+                else
+                    echo "  [ok] etcd ${ev}"
+                fi ;;
+        esac
+    fi
+}
+
+report_hardening_status() { # 只读现状、只提示：安全基线没做是「建议」，不是集群故障，不影响 status 的结论
+    local etc="${K8S_ETC_DIR:-/etc/kubernetes}" manifests apiserver cfg
+    manifests="${K8S_MANIFESTS_DIR:-$etc/manifests}"
+    apiserver="$manifests/kube-apiserver.yaml"
+    if is_control_plane; then
+        if [ -f "$apiserver" ]; then
+            if grep -q -- '--audit-log-path=' "$apiserver" && grep -q -- '--audit-policy-file=' "$apiserver"; then
+                echo "  [ok] apiserver audit log configured"
+            else
+                echo "  [tip] apiserver audit log not configured (run: k8s-ops.sh harden)"
+            fi
+        else
+            echo "  [tip] kube-apiserver manifest not found: $apiserver"
+        fi
+    fi
+    cfg="${KUBELET_CONFIG:-/var/lib/kubelet/config.yaml}"
+    if [ -f "$cfg" ]; then
+        if grep -qE '^[[:space:]]*readOnlyPort:[[:space:]]*0[[:space:]]*$' "$cfg"; then
+            echo "  [ok] kubelet readOnlyPort=0"
+        else
+            echo "  [tip] kubelet readOnlyPort is not 0 in $cfg (run: k8s-ops.sh harden)"
+        fi
+    else
+        echo "  [tip] kubelet config not found: $cfg (readOnlyPort not verified)"
+    fi
 }
 
 # ---------- etcd 访问（借道运行中的静态 Pod） ----------
@@ -559,13 +1007,79 @@ detect_pkg() {
     fi
 }
 
+# 等包管理器空闲：新装机开机后 apt-daily / unattended-upgrades 会连续持有 dpkg/lists/archives 锁，
+# 而 apt 自己的 DPkg::Lock::Timeout 对 lists/archives 锁无效（实测仍立即 exit 100）。调 apt 前先等这些
+# 进程退出；每 30s 打一行进度喂 GUI 无输出看门狗；超过 APT_IDLE_WAIT 秒打 [warn] 后继续，交给 apt 的锁超时兜底。
+# 各脚本各带一份（单文件分发），逐字一致由 apt-lock.bats 的 t_apt_helpers_parity 把关——改这里就六处一起改。
+#   * 进程名读 /proc/<pid>/comm（截断到 15 字符）：unattended-upgrade 显示为 unattended-upgr；
+#     不用 pgrep（部分发行版 pgrep 没有 -q，且每条要 fork 一次）
+#   * 名单只列「装包时才存在」的进程：packagekitd 是常驻守护进程，列进来会让装了 PackageKit 的机器
+#     每次调 apt 都白等满上限
+#   * 进度行一律打到 stderr：apt_wait_idle 会在命令替换里被间接调用（k8s-ops 的
+#     resolve_series_version → apt_get），stdout 只能留给真正的结果
+apt_busy_procs() {
+    local dir="${APT_PROC_DIR:-/proc}" f comm found=""
+    for f in "$dir"/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        read -r comm < "$f" || continue
+        case "$comm" in
+            unattended-upgr|apt-get|apt|dpkg)
+                case " $found " in
+                    *" $comm "*) ;;
+                    *) found="$found $comm" ;;
+                esac ;;
+        esac
+    done
+    printf '%s' "${found# }"
+}
+apt_wait_idle() { # 默认最多等 600s（APT_IDLE_WAIT / APT_IDLE_POLL 可覆盖，测试用）
+    local limit="${APT_IDLE_WAIT:-600}" poll="${APT_IDLE_POLL:-2}"
+    local waited=0 next=30 busy
+    case "$limit" in ''|*[!0-9]*) limit=600 ;; esac
+    case "$poll" in ''|*[!0-9]*|0) poll=2 ;; esac
+    [ "$limit" -gt 0 ] || return 0
+    busy=$(apt_busy_procs)
+    [ -n "$busy" ] || return 0
+    echo "[info] waiting for package manager to become idle ($busy) ..." >&2
+    while [ -n "$busy" ]; do
+        if [ "$waited" -ge "$limit" ]; then
+            log_warn "package manager still busy after ${waited}s ($busy) - continuing (apt lock timeout applies)"
+            return 0
+        fi
+        sleep "$poll" || :
+        waited=$((waited + poll))
+        busy=$(apt_busy_procs)
+        [ -n "$busy" ] || break
+        if [ "$waited" -ge "$next" ]; then
+            echo "[info] still waiting for package manager ($busy, ${waited}s) ..." >&2
+            next=$((next + 30))
+        fi
+    done
+    echo "[info] package manager idle after ${waited}s" >&2
+    return 0
+}
+
+# apt 非交互加固入口：等管理器空闲 + 锁超时 600s + 失败重试 + 网络超时 + 防 needrestart/debconf/配置文件
+# 冲突弹窗卡住。裸 apt-get 一律走这里（apt-lock.bats 的静态守卫会拦）
+apt_get() {
+    apt_wait_idle
+    env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=600 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+                "$@"
+}
+
 # resolve_series_version SERIES -> 输出 "upstream full"（如 "1.34.3 1:1.34.3-1.1"）
 # upstream 给 kubeadm upgrade apply 用（纯 semver），full 给包管理器钉版本用（完整串）
 resolve_series_version() {
     local series=$1 full="" up=""
     case "$PKG" in
         apt)
-            log_swallow "apt-get update" apt-get update -qq
+            log_try "apt-get update" apt_get update -qq
             # madison 版本串可能带 1: epoch：正则放宽到可选 epoch 前缀
             # （^1.38\. 匹配不上 1:1.38.2-1.1 会提前 no package found）；
             # 但输出保留完整串——apt 钉版 kubeadm='1:1.38.2-1.1' 必须含 epoch
@@ -638,7 +1152,7 @@ install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
             # 不带 --allow-change-held-packages：万一 unhold 没生效，让 apt 显式报 held 错，
             # 而不是带着别人的版本锁悄悄装
             apt-mark unhold $upkg >/dev/null 2>&1 || true
-            log_net "apt install k8s packages" apt-get install -y $pkgs
+            log_net "apt install k8s packages" apt_get install -y $pkgs
             apt-mark hold $upkg >/dev/null 2>&1 || true
             ;;
         dnf|yum)
@@ -651,7 +1165,7 @@ install_k8s_pkgs() { # $1=full_version $2...=pkg 名单
 # status —— 集群巡检（发现异常置 [STATUS] failed，全部健康则 ok）
 # ============================================================
 do_status() {
-    local healthy=1 not_ready bad_pods
+    local healthy=1 not_ready bad_pods n
     setup_kube
 
     echo "== Nodes =="
@@ -688,6 +1202,22 @@ do_status() {
         echo "== Certificates =="
         kubeadm certs check-expiration 2>&1 | sed 's/^/  /' || true
     fi
+
+    echo ""
+    echo "== Security baseline (advisory - does not affect the result) =="
+    report_hardening_status
+    if n=$(security_updates_count); then
+        if [ "$n" -gt 0 ]; then
+            echo "  [warn] security updates: $n pending (install security updates)"
+        else
+            echo "  [ok] security updates: none pending"
+        fi
+    else
+        echo "  [warn] security updates: count unavailable (no apt-get/dnf or query failed)"
+    fi
+    echo ""
+    echo "== Version / EOL =="
+    report_version_marks
 
     echo ""
     if [ "$healthy" -eq 1 ]; then
@@ -1554,7 +2084,7 @@ do_upgrade_plan() {
     command -v kubeadm >/dev/null 2>&1 || die "kubeadm not found"
     detect_pkg
     case "$PKG" in
-        apt)  log_swallow "apt-get update" apt-get update -qq ;;
+        apt)  log_try "apt-get update" apt_get update -qq ;;
         dnf)  log_swallow "dnf makecache" dnf makecache -q ;;
         yum)  log_swallow "yum makecache" yum makecache -q ;;
     esac
@@ -1990,7 +2520,8 @@ usage() {
 Usage: sudo bash k8s-ops.sh <action> [options]
 
 Actions:
-  status                        cluster health check (nodes/pods/kubelet/etcd/certs)
+  status                        cluster health check (nodes/pods/kubelet/etcd/certs/security)
+  harden                        apply security baseline (apiserver audit log, kubelet readOnlyPort=0; anonymous-auth is left alone)
   pods [-n NS]                  list pods, all namespaces unless -n given
   describe TYPE NAME [-n NS]    describe a resource (pod/svc/deploy/node/...)
   logs POD [-n NS] [-c CTR] [--tail N] [--previous]   pod logs (bounded tail; no follow mode)
@@ -2025,6 +2556,7 @@ main() {
     shift
     case "$action" in
         status)          do_status "$@" ;;
+        harden)          do_harden "$@" ;;
         pods)            do_pods "$@" ;;
         describe)        do_describe "$@" ;;
         logs)            do_logs "$@" ;;

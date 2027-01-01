@@ -1,6 +1,8 @@
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-rhel.sh v$VERSION aborted (exit code $rc) at line $line" >&2
@@ -97,13 +99,14 @@ detect_distro() {
     . "$os_release"
     DIST="${ID:-}"
     # 能力/血统探测：ID_LIKE 含 rhel/fedora/centos 的衍生版（openEuler/Anolis/麒麟/UOS…）
-    # 与 5 个白名单 ID 等价放行；ID 只用于显示与镜像站选择
+    # 与白名单 ID 等价放行；ID 只用于显示与镜像站选择。
+    # openEuler 25.09 起 os-release 没有 ID_LIKE，必须显式认 ID=openEuler。
     case " ${ID_LIKE:-} " in
         *" rhel "*|*" fedora "*|*" centos "*) ;;
         *)
             case $DIST in
-                rocky|almalinux|rhel|centos|fedora) ;;
-                *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: $DIST ${VERSION_ID:-}" ;;
+                rocky|almalinux|rhel|centos|fedora|openEuler) ;;
+                *) die "Rocky/AlmaLinux/RHEL/CentOS/Fedora/openEuler only, detected: $DIST ${VERSION_ID:-}" ;;
             esac
             ;;
     esac
@@ -147,6 +150,24 @@ pick_mirror() {
     esac
 }
 
+# openEuler 的仓库映射：官方 repo.openeuler.org/<版本>/...，国内镜像站是 <mirror>/openeuler/<版本>/...
+# 没有 ID_LIKE 的 25.09 也走这里；仓库里没有官方 docker-ce 源（③ 仓库映射表后置）。
+openeuler_repo_rewrite() { # $1=repo 文件 $2=镜像站 host
+    local f="$1" mirror="$2"
+    [ -f "$f" ] || return 1
+    sed -i -e "s|^baseurl=https\?://repo\.openeuler\.org/|baseurl=https://${mirror}/openeuler/|g" "$f"
+    grep -q "^baseurl=https://${mirror}/openeuler/" "$f"
+}
+
+# openEuler 上装容器运行时的动作先拒绝（选型未拍板，见 docs/openEuler容器运行时选型调研.md）
+openEuler_unsupported() { # $1=动作名
+    case "${DIST:-}" in
+        openEuler|openeuler)
+            die "$1 is not supported yet on openEuler: container runtime choice is pending (see docs/openEuler容器运行时选型调研.md); install the runtime manually or use a supported distro" ;;
+    esac
+    return 0
+}
+
 # ---------- mirror: 基础仓库换源 ----------
 do_mirror() {
     need_root
@@ -158,7 +179,8 @@ do_mirror() {
         return 0
     fi
 
-    local url_path
+    local url_path repo_dir bdir
+    repo_dir="${RHEL_REPO_DIR:-/etc/yum.repos.d}"
     case $DIST in
         rocky)
             url_path="rockylinux"
@@ -169,18 +191,20 @@ do_mirror() {
         fedora)
             url_path="fedora"
             ;;
+        openEuler|openeuler)
+            url_path="openeuler"
+            ;;
         *)
-            die "mirror switching supports Rocky/AlmaLinux/Fedora only (detected: $DIST)"
+            die "mirror switching supports Rocky/AlmaLinux/Fedora/openEuler only (detected: $DIST)"
             ;;
     esac
 
-    local bdir
-    bdir="/var/backups/rhel-config/$(date +%Y%m%d-%H%M%S)"
+    bdir="${RHEL_BACKUP_ROOT:-/var/backups/rhel-config}/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$bdir"
-    cp -a /etc/yum.repos.d "$bdir/" 2>/dev/null || true
+    cp -a "$repo_dir" "$bdir/" 2>/dev/null || true
     [ -d /usr/share/dnf5/repos.d ] && cp -a /usr/share/dnf5/repos.d "$bdir/" 2>/dev/null || true
     echo "Backed up repo configs -> $bdir"
-    log_chg "backup" /etc/yum.repos.d "$bdir"
+    log_chg "backup" "$repo_dir" "$bdir"
 
     if [ "$DIST" = "fedora" ]; then
         # Fedora 默认用 metalink；国内镜像统一走 /fedora/...，标准 repo 里
@@ -188,7 +212,7 @@ do_mirror() {
         # 只替换前缀，保留 $releasever/$basearch 变量与 gpgkey 配置。
         # Fedora 45+ 的 .repo 迁到 /usr/share/dnf5/repos.d，两处都兼容。
         local fed_files=() f
-        for f in /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo \
+        for f in "$repo_dir/fedora.repo" "$repo_dir/fedora-updates.repo" \
                  /usr/share/dnf5/repos.d/fedora.repo /usr/share/dnf5/repos.d/fedora-updates.repo; do
             [ -f "$f" ] && fed_files+=("$f")
         done
@@ -203,7 +227,7 @@ do_mirror() {
         # fedora-cisco-openh264 国内无镜像（阿里云/USTC/南大/TUNA 均不收录，2026-12 实测 404），
         # 留着启用时每次 dnf 都要等官方源超时 2-3 分钟——禁用（需要 H.264 解码且能出
         # 官方网的自行改回 enabled=1；换源前的配置在备份目录里有底）
-        for f in /etc/yum.repos.d/fedora-cisco-openh264.repo \
+        for f in "$repo_dir/fedora-cisco-openh264.repo" \
                  /usr/share/dnf5/repos.d/fedora-cisco-openh264.repo; do
             if [ -f "$f" ]; then
                 sed -i 's/^enabled=.*/enabled=0/' "$f"
@@ -214,11 +238,17 @@ do_mirror() {
         # 官方标准改法: 注释掉 mirrorlist，把 baseurl 指向国内镜像
         sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
             -e "s|^#baseurl=http://dl.rockylinux.org/\\\$contentdir|baseurl=https://${MIRROR}/rockylinux|g" \
-            /etc/yum.repos.d/Rocky-*.repo
+            "$repo_dir"/Rocky-*.repo
+    elif [ "$DIST" = "openEuler" ] || [ "$DIST" = "openeuler" ]; then
+        # openEuler.repo 的 baseurl 指向 repo.openeuler.org/<版本>/...（不带 $releasever）；
+        # 国内镜像站统一多一级 /openeuler/。没有命中任何行就当布局变了，明确报错
+        openeuler_repo_rewrite "$repo_dir/openEuler.repo" "$MIRROR" \
+            || die "openEuler repo rewrite failed ($repo_dir/openEuler.repo: no repo.openeuler.org baseurl found)"
+        echo "[info] openEuler repos -> https://${MIRROR}/openeuler/"
     else
         sed -i -e 's|^mirrorlist=|#mirrorlist=|g' \
             -e "s|^baseurl=https://repo.almalinux.org/almalinux|baseurl=https://${MIRROR}/almalinux|g" \
-            /etc/yum.repos.d/almalinux*.repo
+            "$repo_dir"/almalinux*.repo
     fi
 
     echo "Switched base repos to https://${MIRROR}/${url_path}"
@@ -247,6 +277,7 @@ docker_ce_repo_url() {
 do_docker() {
     need_root
     detect_distro
+    openEuler_unsupported "docker"
     local arg="" test=0
     while [ $# -gt 0 ]; do
         case $1 in
@@ -335,6 +366,8 @@ EOF
 do_k8s() {
     need_root
     detect_distro
+    # openEuler：没有可选的容器运行时，装了 kubelet 也只能空转，到 init 才被拒。提前拒绝，别留半套配置
+    openEuler_unsupported "k8s"
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
@@ -397,6 +430,7 @@ do_kernel_update() {
 do_docker_update() {
     need_root
     detect_distro
+    openEuler_unsupported "docker-update"
     echo "Upgrading Docker CE packages to latest ..."
     log_net "dnf upgrade docker-ce" pkg_upgrade -y docker-ce docker-ce-cli containerd.io \
         || die "docker update failed (if Docker was not installed via this script, run 'docker' first)"
@@ -410,6 +444,7 @@ do_docker_update() {
 do_k8s_update() {
     need_root
     detect_distro
+    openEuler_unsupported "k8s-update"
     local series="$K8S_SERIES_DEFAULT"
     while [ $# -gt 0 ]; do
         case $1 in
@@ -488,6 +523,8 @@ ensure_containerd() {
         fi
         echo "containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     else
+        # 发行版仓库里的 containerd 在 openEuler 上是 1.6.x，装了也达标不了：别先装再拒
+        openEuler_unsupported "containerd"
         echo "containerd not found; installing it ..."
         if log_net "dnf install containerd" pkg_install containerd \
             && command -v containerd >/dev/null 2>&1 \
@@ -500,6 +537,9 @@ ensure_containerd() {
         fi
     fi
 
+    # 走到这里说明本机要装/升级 containerd 才能达标。已有达标的 containerd（手工装的也算）在上面就返回了，
+    # 所以 openEuler 上的拒绝只拦「我们要动手装」这一步，和提示语「install the runtime manually」一致
+    openEuler_unsupported "containerd"
     MIRROR="${MIRROR:-mirrors.aliyun.com}"
     local repo_url
     repo_url=$(docker_ce_repo_url)
@@ -524,6 +564,8 @@ ensure_containerd() {
 # ---------- containerd-install: 只负责安装/升级 containerd（门槛见 containerd_version_ok） ----------
 do_containerd_install() {
     need_root
+    detect_distro
+    openEuler_unsupported "containerd-install"
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "[ERROR] containerd $(containerd_version) is too old (need $CONTAINERD_REQ_DESC); upgrading to containerd.io ..."
     fi
@@ -535,6 +577,7 @@ do_containerd_install() {
 do_containerd_config() {
     need_root
     detect_distro
+    openEuler_unsupported "containerd-config"
     command -v containerd >/dev/null 2>&1 \
         || die "containerd not found - run 'containerd-install' first"
     containerd_version_ok \
@@ -623,6 +666,9 @@ disable_swap_permanent() {
 # ---------- init: 初始化控制平面 ----------
 do_init() {
     need_root
+    detect_distro
+    # openEuler：init 之前就给准确的原因，而不是走到 verify_containerd_cri 才说 CRI 没就绪
+    openEuler_unsupported "k8s"
     local k8s_etc="${K8S_ETC_DIR:-/etc/kubernetes}"
     if [ -e "$k8s_etc/admin.conf" ] || [ -e "$k8s_etc/manifests/kube-apiserver.yaml" ]; then
         die "existing control-plane state found in $k8s_etc - refusing to init (if a cluster is already running, skip init; only run 'sudo bash $0 reset -y' if you intend to destroy and re-init)"
@@ -704,6 +750,14 @@ do_init() {
     fi
 
     echo ""
+    # 安全基线（S1）：apiserver 审计日志 + kubelet readOnlyPort=0（--anonymous-auth 不动，见 apply_k8s_hardening）
+    if apply_k8s_hardening; then
+        if [ "${K8S_HARDEN_CHANGED:-0}" = "1" ]; then
+            echo "[ok] security baseline applied (apiserver audit log, kubelet readOnlyPort=0)"
+        fi
+    else
+        log_warn "post-init hardening incomplete - check [warn] lines above"
+    fi
     echo "[ok] control plane initialized. Next:"
     echo "  1) sudo bash $0 cni      (flannel | calico)"
     echo "  2) kubectl get nodes     (Ready after CNI)"

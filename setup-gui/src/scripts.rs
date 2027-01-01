@@ -335,7 +335,8 @@ pub fn parse_os_release(text: &str) -> crate::model::DistroInfo {
     }
     info.family = match info.id.as_str() {
         "ubuntu" | "debian" | "linuxmint" | "pop" => Some(Family::Deb),
-        "rocky" | "almalinux" | "rhel" | "centos" | "fedora" => Some(Family::Rhel),
+        // openEuler 25.09 起 os-release 没有 ID_LIKE，必须按显式 ID 认（与 setup-rhel.sh 同口径）
+        "rocky" | "almalinux" | "rhel" | "centos" | "fedora" | "openEuler" => Some(Family::Rhel),
         _ => {
             // ID_LIKE 兜底
             let like = format!("{}|{}", info.codename, info.id);
@@ -460,6 +461,11 @@ mod tests {
         );
         assert_eq!(openeuler.family, Some(crate::model::Family::Rhel));
         assert_eq!(openeuler.id, "openEuler");
+        // 25.09 起没有 ID_LIKE：靠显式 ID 认
+        let openeuler_2509 = parse_os_release(
+            "NAME=\"openEuler\"\nID=\"openEuler\"\nVERSION_ID=\"25.09\"\nPRETTY_NAME=\"openEuler 25.09\"\n",
+        );
+        assert_eq!(openeuler_2509.family, Some(crate::model::Family::Rhel));
 
         let kylin = parse_os_release("ID=\"kylin\"\nID_LIKE=\"rhel,fedora,centos\"\nVERSION_ID=\"V10\"\n");
         assert_eq!(kylin.family, Some(crate::model::Family::Rhel));

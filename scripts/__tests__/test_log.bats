@@ -49,6 +49,8 @@ die() {
 }
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "[ERROR] demo aborted (exit code $rc) at line $line: $cmd" >&2
 }
@@ -81,6 +83,23 @@ _demo_cmd_fail() {
     echo "before"
     log_cmd "pull pause" bash -c 'echo "pulling"; echo "ctr: failed to resolve reference" >&2; exit 7'
     echo "unreachable"
+}
+_demo_wrapped_fail() {
+    log_init demo
+    _demo_inner_fail
+}
+_demo_inner_fail() {
+    log_cmd "apt-get install foo" bash -c 'echo "E: Unable to locate package foo" >&2; exit 100'
+}
+_demo_stale_pending() { # log_cmd 的失败被调用方接住（|| rc=$?），之后别的函数在 return "$rc" 上失败
+    log_init demo
+    log_cmd "apt-get install foo" bash -c 'exit 100' || rc=$?
+    _demo_tail_fail
+    echo "unreachable"
+}
+_demo_tail_fail() {
+    local rc=5
+    return "$rc"
 }
 _demo_slow() {
     log_init demo
@@ -205,6 +224,28 @@ export DEMO_FUNCS
     assert_contains "done  [pull pause] rc=7" "$(evt_of)" "event file has the result line"
     assert_contains "abort rc=7 at line" "$(evt_of)" "ERR trap hook recorded the abort"
     assert_contains "exit  rc=7" "$(evt_of)" "conclusion line records the exit code"
+}
+
+@test "t_log_cmd_failure_reports_real_command_and_call_site" {
+    run_demo _demo_wrapped_fail
+    assert_eq 100 "$RC" "failing command status propagates"
+    assert_contains "at line demo-funcs.sh:" "$OUT" "points at the real call site instead of the module line"
+    assert_contains "(_demo_inner_fail)" "$OUT" "names the calling function"
+    assert_contains "bash -c" "$OUT" "shows the real command text"
+    assert_contains "Unable to locate package foo" "$OUT" "command output still visible"
+    assert_not_contains 'return "$rc"' "$OUT" "does not report the module's return line"
+    assert_contains "abort rc=100 at line demo-funcs.sh:" "$(evt_of)" "event log carries the real call site"
+    assert_contains "(_demo_inner_fail)" "$(evt_of)" "event log names the calling function"
+}
+
+@test "t_log_fail_resolve_ignores_stale_log_cmd_failure" {
+    # 被接住的 log_cmd 失败会留下 PENDING 标志；之后任何函数里字面为 return "$rc" 的失败，
+    # 不能被换成那条旧命令（只换「确实发生在 log_cmd 里的 return」）
+    run_demo _demo_stale_pending
+    assert_eq 5 "$RC" "the later failure's status propagates"
+    assert_contains "aborted (exit code 5)" "$OUT" "reports the real failure"
+    assert_not_contains "bash -c exit 100" "$OUT" "the handled log_cmd failure's command is not reported as the abort cause"
+    assert_contains ": return " "$OUT" "the abort names the command that actually failed"
 }
 
 @test "t_log_cmd_records_duration_and_warns_slow" {

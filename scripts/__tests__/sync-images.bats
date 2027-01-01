@@ -290,7 +290,7 @@ EOF
     run_fn main push 10.0.0.1:5000
     FAKE_CMDS=""
     FAKE_ONLY=""
-    assert_contains "apt-get install -y skopeo" "$(cat "$APT_LOG")" "先尝试自动安装"
+    assert_contains "install -y skopeo" "$(cat "$APT_LOG")" "先尝试自动安装"
     # 假 command 表里 skopeo 始终"不存在"，走的是安装失败后的兜底提示分支
     assert_eq 1 "$RC" "兜底提示分支退出码"
     assert_contains "手工安装" "$OUT" "给出手工安装指引"
@@ -313,7 +313,7 @@ EOF
     run_fn main push 10.0.0.1:5000
     assert_eq 1 "$RC" "安装失败退出码"
     assert_contains "手工安装" "$OUT" "安装失败给出手工指引"
-    assert_contains "apt-get install -y skopeo" "$(cat "$APT_LOG")" "确实尝试过安装"
+    assert_contains "install -y skopeo" "$(cat "$APT_LOG")" "确实尝试过安装"
 }
 
 @test "t_pull_ssh_save_load_push" {

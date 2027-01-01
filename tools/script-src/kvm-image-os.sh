@@ -536,8 +536,9 @@ do_osdb_update() {
         elif command -v yum >/dev/null 2>&1; then
             yum install -y osinfo-db-tools || die "yum install osinfo-db-tools failed"
         elif command -v apt-get >/dev/null 2>&1; then
-            apt-get update -qq || true
-            apt-get install -y osinfo-db-tools || die "apt-get install osinfo-db-tools failed"
+            log_try "apt-get update" apt_get update -qq
+            log_cmd "apt install osinfo-db-tools" apt_get install -y osinfo-db-tools \
+                || die "apt-get install osinfo-db-tools failed"
             command -v osinfo-db-import >/dev/null 2>&1 \
                 || die "osinfo-db-import still missing after installing osinfo-db-tools"
         else
@@ -561,8 +562,9 @@ do_osdb_update() {
     elif command -v yum >/dev/null 2>&1; then
         yum upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] yum upgrade osinfo-db: skipped (not in repo or already newest)"
     elif command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq || true
-        apt-get install --only-upgrade -y osinfo-db >/dev/null 2>&1 || echo "[info] apt osinfo-db: skipped (already newest in repo)"
+        log_try "apt-get update" apt_get update -qq
+        log_cmd "apt upgrade osinfo-db" apt_get install --only-upgrade -y osinfo-db \
+            || echo "[info] apt osinfo-db: skipped (already newest in repo)"
     else
         echo "[warn] no dnf/yum/apt-get, skip distro repo step"
     fi

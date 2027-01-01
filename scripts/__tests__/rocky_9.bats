@@ -66,7 +66,7 @@ _rocky() { # Rocky Linux 9.5 (Blue Onyx)
     mk_os_release version_id=2023 id=amzn
     run_fn peek_distro
     assert_fails "Amazon Linux is refused today" test "$RC" -eq 0
-    assert_contains "Rocky/AlmaLinux/RHEL/CentOS/Fedora only, detected: amzn 2023" "$ERR" "reports the detected id"
+    assert_contains "Rocky/AlmaLinux/RHEL/CentOS/Fedora/openEuler only, detected: amzn 2023" "$ERR" "reports the detected id"
 }
 
 # ---------- dnf4 代际：排 Exclude 的旗标、升级子命令 ----------

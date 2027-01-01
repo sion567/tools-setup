@@ -14,8 +14,8 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`、`scripts/setup-security.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：28 套 Bats 桩测试（`*.bats`，536 用例，其中 16 条 `skip`，不碰系统、不联网）。
-  入口 `bash scripts/__tests__/run.sh [关键字]`（无参数并行跑全部，带关键字串行过滤）；
+- `scripts/__tests__/`：30 套 Bats 桩测试（`*.bats`，551 用例，其中 15 条 `skip`，不碰系统、不联网）。
+  入口 `bash scripts/__tests__/run.sh [关键字] [--filter <用例名正则>]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
   Git Bash 未装 bats 时无法运行。`run.sh` 仍兼容旧 `*.bash` 分派，但套件已全部迁完。
@@ -31,6 +31,13 @@
   会触发 141 中止脚本。用 `grep -m1`，或让 `awk` 读完全部输入在 `END` 输出。
 - 长耗时命令（apt/dnf/大下载）不要静默 `>/dev/null 2>&1`：GUI 有 180s 无输出看门狗，
   用 `run_with_heartbeat` / `apt_install` 并打进度/心跳。
+- **apt 操作一律走加固助手，裸 `apt-get` 由守卫测试拦**（`scripts/__tests__/apt-lock.bats`）：
+  调 apt 前先 `apt_wait_idle` 等 `unattended-upgr`/`apt-get`/`apt`/`dpkg`/`packagekitd` 退出
+  （上限 `APT_IDLE_WAIT` 默认 600s，超时 `[warn]` 后交给 apt 锁超时；锁超时统一 600s）；
+  单文件分发模型下 `deb.sh`/`kvm-common.sh`/`k8s-ops.sh`/`setup-time.sh`/`setup-security.sh`/`sync-images.sh`
+  各带一份助手（`apt_install`/`apt_update`/`apt_remove`/`apt_upgrade`/`apt_get`）。
+  openEuler 25.09 起 os-release 没有 `ID_LIKE`：`detect_distro` 与 GUI 显式认 `ID=openEuler`，
+  换源映射到 `<mirror>/openeuler/`，装容器运行时的动作在 openEuler 上提前 `die ... not supported yet`。
 - 新逻辑在对应 `scripts/__tests__/*.bats` 加 `@test "t_<name>"`（复用 `bats-helper.sh`），
   数据放 `$TMP_DIR`、外部命令用 `stub`，不碰真实系统/联网；断言失败必须返回非零
   （`if <cond>; then echo "  FAIL [...]" >&2; return 1; fi`），不累加 `PASS`/`FAIL`。
@@ -239,3 +246,25 @@ config 关键字段、kubelet 日志）；`verify_containerd_cri` 失败保留 p
   不打 changed——别把它改回无条件成功。
 - **出网命令照 §GUI 远端执行语义 从 /etc/environment 现读代理**：升级链里的
   `kubeadm upgrade plan/apply`、pause 预拉走 `log_net`，别改成裸命令。
+
+### 8. 安全基线（S1/S2 落地后踩过的坑，2027-01-01）
+
+- **不要给 kubeadm 集群的 apiserver 加 `--anonymous-auth=false`**：kubelet 对 apiserver 的启动/存活/就绪探针
+  不带凭据，关掉匿名访问后探针拿 401，kubelet 会反复杀 apiserver（真机 Event：`Startup probe failed …
+  statuscode: 401` / `failed startup probe, will be restarted`；kubeadm #3174 同一问题）。第一版 harden 写进去过，
+  真机上 apiserver restartCount 一路涨、kubectl 间歇不通，已撤销。匿名用户默认只能读健康检查和 `/version`，
+  暴露面本来就小。`patch_kube_apiserver_manifest` 只加审计参数，两份拷贝（common.sh 生成物 / k8s-ops.sh）逐字一致，
+  `security-baseline.bats` 的 parity 用例把关。
+- **改静态 Pod 清单要有安全网**：先备份到 manifests 目录**外**（备不了就不动清单），原地 `cat >` 覆写保 600/SELinux
+  上下文（别 `mv`），改完等 kubelet 重建 apiserver（`log_cmd` 包住整个等待循环：默认 150s、每 30s 进度、
+  探针拿到任何 HTTP 应答含 401/403 都算活着、curl 失败/000 才是没起来），超时把备份写回去并失败退出。
+  探针必须 `--noproxy '*'`（SSH 会话环境可能是旧代理）。
+- **「没加固」是建议，不是故障**：`k8s-ops status` 的安全基线段只打 `[tip]`，不影响 `[STATUS]`；
+  `setup-security ports` 的标记分两级——`[RISK]` 只给 2379/2375/10255，6443/10250 每台节点默认监听 0.0.0.0，标 `[LIMIT]`。
+- **套件以 root 跑在装了集群的开发机上**：`lib.sh` 默认把 `K8S_ETC_DIR` / `KUBELET_CONFIG` / `K8S_MANIFEST_BACKUP_DIR`
+  指到用例临时目录、`K8S_HARDEN_WAIT=0` 关掉真 curl 探测；需要这些路径的用例自己覆盖，别改回默认值。
+- **`assert_contains -- "--flag" "$text" "…"`**：helper 现在认开头的 `--`（此前不认，断言实际在查「needle 里有没有
+  `--`」，13 处常年绿）。
+- **apt 助手六份拷贝**（`setup-deb`/`setup-time`/`setup-security`/`k8s-ops`/`kvm-setup`/`sync-images`）统一为
+  `apt_busy_procs` / `apt_wait_idle` / `apt_get`，`apt-lock.bats` 的 `t_apt_helpers_parity` 逐字把关；
+  `apt_wait_idle` 的进度行一律 stderr（它会在 `$(…)` 里被间接调用），stdout 只留给真正的结果。

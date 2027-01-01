@@ -176,7 +176,8 @@ STUBEOF
     if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] age == TTL must count as expired" >&2; return 1; fi
     run_fn stamp_fresh "$f" 0
     if [ "$RC" -eq 0 ]; then echo "  FAIL [$desc] TTL=0 must disable the cache" >&2; return 1; fi
-    echo $(( $(date +%s) - 599 )) > "$f"
+    # 留 10s 余量：599 只给 1s，套件并行跑时调度一卡就跨过 TTL（2027-01-01 全量里偶发红）
+    echo $(( $(date +%s) - 590 )) > "$f"
     run_fn stamp_fresh "$f" 600
     assert_eq 0 "$RC" "age < TTL is fresh"
     run_fn stamp_write "$TMP_DIR/no-such-dir/s.stamp"
@@ -938,7 +939,7 @@ EOF
     assert_eq 0 "$RC" "switch to aliyun exits 0"
     assert_contains "New sources written -> $TMP_DIR/apt/sources.list.d/ubuntu.sources" "$OUT" "rewrites deb822"
     assert_contains "URIs: https://mirrors.aliyun.com/ubuntu/" "$(cat "$TMP_DIR/apt/sources.list.d/ubuntu.sources")" "aliyun URIs written"
-    assert_contains "DPkg::Lock::Timeout=120" "$(cat "$TMP_DIR/apt.log")" "apt-get update waits for lock"
+    assert_contains "DPkg::Lock::Timeout=600" "$(cat "$TMP_DIR/apt.log")" "apt-get passes the lock timeout option"
     assert_contains "update" "$(cat "$TMP_DIR/apt.log")" "runs apt-get update"
     if compgen -G "$TMP_DIR/apt/sources-backup-*" >/dev/null; then
         :

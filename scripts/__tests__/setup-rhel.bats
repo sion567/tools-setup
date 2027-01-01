@@ -574,6 +574,9 @@ EOF
 #!/usr/bin/env bash
 echo 0
 EOF
+    # init 开头 detect_distro（openEuler 在动包之前就要拒绝）：用例自带 RHEL 家族夹具，
+    # 不依赖跑测试的机器碰巧是什么发行版（Debian 上会先被家族检查拦下）
+    mk_os_release name="Rocky Linux" version_id=9.5 id=rocky like="rhel centos fedora" pretty="Rocky Linux 9.5"
     local etc="$TMP_DIR/rhel-init-existing-k8s"
     mkdir -p "$etc/manifests"
     : > "$etc/manifests/kube-apiserver.yaml"

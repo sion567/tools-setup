@@ -77,6 +77,8 @@ EOF
 # 在 bats_load_script 之后调用：把碰系统的前置函数换成往合并日志里记一步的桩
 _init_overrides() {
     need_root() { :; }
+    # init 收尾的 S1 硬化会读 kubelet 配置：指到测试临时区（不存在则跳过），不碰宿主机
+    export KUBELET_CONFIG="$TMP_DIR/kubelet-config-missing.yaml"
     verify_containerd_cri() { echo "step: verify_containerd_cri" >> "$CALLS"; return 0; }
     set_hostname() { echo "step: set_hostname ${1:-}" >> "$CALLS"; }
     k8s_kernel_sysctl() { echo "step: k8s_kernel_sysctl" >> "$CALLS"; }
@@ -523,6 +525,35 @@ EOF
     run_fn resolve_series_version 1.38
     assert_eq "1.38.2 1:1.38.2-1.1" "$OUT" "apt epoch stripped from the upstream version, kept for the package version"
     unset FAKE_APT_KUBEADM
+}
+
+@test "t_kubeadm_resolve_target_stays_clean_while_apt_is_busy" {
+    # 回归（2027-01-01 复查 P1）：apt_wait_idle 的进度行原本打 stdout，而 resolve_series_version 是在
+    # $(…) 里被 resolve_upgrade_target 调用的——真机复现 "Target: v[info] (from v1.37.2)"：
+    # 进度行混进解析结果，read 把第一行 "[info] waiting …" 当成了版本号
+    # shellcheck disable=SC2034
+    PKG=apt
+    export FAKE_APT_KUBEADM=1.37.3-1.1
+    mkdir -p "$TMP_DIR/proc/777"
+    printf 'dpkg\n' > "$TMP_DIR/proc/777/comm"
+    export APT_PROC_DIR="$TMP_DIR/proc" APT_IDLE_WAIT=10 APT_IDLE_POLL=1
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+printf 'sleep\n' > "$TMP_DIR/proc/777/comm"
+exit 0
+EOF
+    run_fn resolve_upgrade_target ""
+    assert_eq 0 "$RC" "resolves while the package manager is busy"
+    assert_eq "No series given; using current series: v1.37
+Target: v1.37.3 (from v1.37.2)" "$OUT" "stdout is only the resolution lines"
+    assert_contains "waiting for package manager to become idle (dpkg)" "$ERR" "progress goes to stderr"
+    # 还原全局 no-op sleep 桩，别让后面的用例吃到这里的行为
+    stub sleep <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    unset FAKE_APT_KUBEADM
+    PKG=dnf
 }
 
 @test "t_kubeadm_upgrade_already_latest" {

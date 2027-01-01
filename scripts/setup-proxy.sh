@@ -105,6 +105,12 @@ LOG_DIR="${LOG_DIR-/var/log/linux-setup}"
 LOG_NAME="" LOG_FILE="" LOG_EVT="" LOG_START=0 LOG_PID="" LOG_HB_PID=""
 LOG_AT_EXIT=()
 LOG_DIAG_DOMAIN="${LOG_DIAG_DOMAIN:-}"
+# log_cmd 失败时记下真实命令与调用点：ERR trap 会落在模块内的 return "$rc" 上，
+# on_error 用 log_fail_resolve 换回它们（trap 看到的只是 "return \"$rc\"" 与模块行号）
+# shellcheck disable=SC2034  # 部分独立脚本没有 on_error，由调用方（on_error）读取
+LOG_CMD_FAIL_PENDING=0 LOG_CMD_FAIL_CMD="" LOG_CMD_FAIL_SITE="" LOG_CMD_FAIL_TRAPFN="" LOG_CMD_FAIL_TRAPLINE=""
+# shellcheck disable=SC2034
+LOG_FAIL_CMD="" LOG_FAIL_LINE=""
 
 _log_mask() { # 过滤器：URL 里的密码、--password/--token 的值打码；含 __SECRET__ 的整行只留占位
     #      用法：printf '%s\n' "$text" | _log_mask
@@ -247,10 +253,43 @@ _log_hb_stop() {
     LOG_HB_PID=""
 }
 
+_log_call_site() { # log_cmd 内部调用：跳过日志模块自己的包装函数，输出真实调用点 file:line (func)
+    local i=1 fn line src
+    while [ "$i" -lt "${#FUNCNAME[@]}" ]; do
+        fn="${FUNCNAME[$i]}"
+        case "$fn" in
+            log_cmd|log_net|log_try|log_probe|log_swallow|run_with_heartbeat) i=$((i + 1)); continue ;;
+        esac
+        line="${BASH_LINENO[$((i - 1))]}"
+        src="${BASH_SOURCE[$i]:-}"
+        printf '%s:%s (%s)' "${src##*/}" "$line" "${fn:-main}"
+        return 0
+    done
+    printf 'unknown'
+}
+
+# shellcheck disable=SC2034  # 输出给调用方的 on_error 读取
+log_fail_resolve() { # on_error 开头调用：$1=BASH_COMMAND $2=LINENO $3=出错 surfaced 的函数（on_error 里取 ${FUNCNAME[1]:-main}）。
+    # ERR trap 是在 log_cmd 的栈帧弹出之后才跑的，届时看到的「函数 + 行号」= log_cmd 失败当下眼里的
+    # FUNCNAME[1] + BASH_LINENO[0]（失败时记在 LOG_CMD_FAIL_TRAPFN/TRAPLINE）。三项全对上才换——
+    # 被 || rc=$? 接住的 log_cmd 失败会留下 PENDING，之后同一函数或别的函数在字面相同的
+    # return "$rc" 上失败（函数可能相同，行号一定不同），不能算到它头上
+    LOG_FAIL_CMD="$1"
+    LOG_FAIL_LINE="$2"
+    if [ "${LOG_CMD_FAIL_PENDING:-0}" = "1" ] && [ "$1" = 'return "$rc"' ] \
+        && [ "${LOG_CMD_FAIL_TRAPFN:-}" = "${3:-main}" ] && [ "${LOG_CMD_FAIL_TRAPLINE:-}" = "$2" ]; then
+        LOG_FAIL_CMD="$LOG_CMD_FAIL_CMD"
+        LOG_FAIL_LINE="$LOG_CMD_FAIL_SITE"
+        LOG_CMD_FAIL_PENDING=0
+    fi
+    return 0
+}
+
 log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出原样、可 Ctrl-C）；外层记起止与耗时，
             # 静默过久打心跳，失败时终端 [warn] 并原样返回退出码（set -e 下与直跑一样中止脚本）
     local label="$1"; shift
-    local t0=$SECONDS rc=0 took
+    local t0=$SECONDS rc=0 took site
+    LOG_CMD_FAIL_PENDING=0
     _log_evt "run   [$label] $*"
     _log_hb_start "$label"
     "$@" || rc=$?
@@ -258,6 +297,13 @@ log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出�
     took=$((SECONDS - t0))
     _log_evt "done  [$label] rc=$rc ${took}s"
     if [ "$rc" -ne 0 ]; then
+        site=$(_log_call_site)
+        LOG_CMD_FAIL_CMD=$(printf '%s' "$*" | _log_mask)
+        LOG_CMD_FAIL_SITE="$site"
+        # trap 是在 log_cmd 的栈帧弹出后跑的：届时看到的「函数 + 行号」就是现在眼里的 FUNCNAME[1] / BASH_LINENO[0]
+        LOG_CMD_FAIL_TRAPFN="${FUNCNAME[1]:-main}"
+        LOG_CMD_FAIL_TRAPLINE="${BASH_LINENO[0]:-0}"
+        LOG_CMD_FAIL_PENDING=1
         log_warn "$label failed (exit=$rc, ${took}s)"
     elif [ "$took" -ge "${LOG_SLOW_SECS:-30}" ]; then
         log_warn "$label slow: took ${took}s (threshold ${LOG_SLOW_SECS:-30}s)"
@@ -443,6 +489,8 @@ die() {
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-proxy.sh v$VERSION aborted (exit code $rc) at line $line" >&2
@@ -530,8 +578,9 @@ EOF
         fi
         echo "no_proxy=\"${NO_PROXY_LIST}\""
     } >> "$ENV_FILE"
-    chmod 644 "$ENV_FILE"
-    echo "[ok] env  proxy   -> $ENV_FILE (re-login to take effect)"
+    # 代理口令明文在文件里：只留 root 可读（systemd EnvironmentFile / PAM 都以 root 读）
+    chmod 600 "$ENV_FILE"
+    echo "[ok] env  proxy   -> $ENV_FILE (mode 600; re-login to take effect)"
     log_chg "write" "$ENV_FILE"
 
     echo ""

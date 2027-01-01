@@ -46,6 +46,7 @@ EOF
     assert_contains 'all_proxy="socks5h://puser:Password123%21@192.168.40.198:1080"' "$(cat "$ENV_FILE")" "写入 all_proxy 指向 SOCKS5"
     assert_contains 'ALL_PROXY="socks5h://' "$(cat "$ENV_FILE")" "写入 ALL_PROXY"
     assert_contains "10.0.0.0/8" "$(cat "$ENV_FILE")" "NO_PROXY 含内网段（防集群流量被代理劫持）"
+    assert_eq "600" "$(stat -c %a "$ENV_FILE")" "含代理口令的 /etc/environment 只给 root 读（S7）"
     assert_contains "not a dnf system" "$OUT" "非 dnf 系跳过 dnf 配置"
     assert_eq "不存在" "$([ -f "$CONTAINERD_CONF" ] && echo 存在 || echo 不存在)" "apply 不预埋 containerd 代理 drop-in"
     assert_eq "不存在" "$([ -f "$DOCKER_CONF" ] && echo 存在 || echo 不存在)" "apply 不预埋 docker 代理 drop-in"

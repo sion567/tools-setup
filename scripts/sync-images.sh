@@ -115,6 +115,12 @@ LOG_DIR="${LOG_DIR-/var/log/linux-setup}"
 LOG_NAME="" LOG_FILE="" LOG_EVT="" LOG_START=0 LOG_PID="" LOG_HB_PID=""
 LOG_AT_EXIT=()
 LOG_DIAG_DOMAIN="${LOG_DIAG_DOMAIN:-}"
+# log_cmd 失败时记下真实命令与调用点：ERR trap 会落在模块内的 return "$rc" 上，
+# on_error 用 log_fail_resolve 换回它们（trap 看到的只是 "return \"$rc\"" 与模块行号）
+# shellcheck disable=SC2034  # 部分独立脚本没有 on_error，由调用方（on_error）读取
+LOG_CMD_FAIL_PENDING=0 LOG_CMD_FAIL_CMD="" LOG_CMD_FAIL_SITE="" LOG_CMD_FAIL_TRAPFN="" LOG_CMD_FAIL_TRAPLINE=""
+# shellcheck disable=SC2034
+LOG_FAIL_CMD="" LOG_FAIL_LINE=""
 
 _log_mask() { # 过滤器：URL 里的密码、--password/--token 的值打码；含 __SECRET__ 的整行只留占位
     #      用法：printf '%s\n' "$text" | _log_mask
@@ -257,10 +263,43 @@ _log_hb_stop() {
     LOG_HB_PID=""
 }
 
+_log_call_site() { # log_cmd 内部调用：跳过日志模块自己的包装函数，输出真实调用点 file:line (func)
+    local i=1 fn line src
+    while [ "$i" -lt "${#FUNCNAME[@]}" ]; do
+        fn="${FUNCNAME[$i]}"
+        case "$fn" in
+            log_cmd|log_net|log_try|log_probe|log_swallow|run_with_heartbeat) i=$((i + 1)); continue ;;
+        esac
+        line="${BASH_LINENO[$((i - 1))]}"
+        src="${BASH_SOURCE[$i]:-}"
+        printf '%s:%s (%s)' "${src##*/}" "$line" "${fn:-main}"
+        return 0
+    done
+    printf 'unknown'
+}
+
+# shellcheck disable=SC2034  # 输出给调用方的 on_error 读取
+log_fail_resolve() { # on_error 开头调用：$1=BASH_COMMAND $2=LINENO $3=出错 surfaced 的函数（on_error 里取 ${FUNCNAME[1]:-main}）。
+    # ERR trap 是在 log_cmd 的栈帧弹出之后才跑的，届时看到的「函数 + 行号」= log_cmd 失败当下眼里的
+    # FUNCNAME[1] + BASH_LINENO[0]（失败时记在 LOG_CMD_FAIL_TRAPFN/TRAPLINE）。三项全对上才换——
+    # 被 || rc=$? 接住的 log_cmd 失败会留下 PENDING，之后同一函数或别的函数在字面相同的
+    # return "$rc" 上失败（函数可能相同，行号一定不同），不能算到它头上
+    LOG_FAIL_CMD="$1"
+    LOG_FAIL_LINE="$2"
+    if [ "${LOG_CMD_FAIL_PENDING:-0}" = "1" ] && [ "$1" = 'return "$rc"' ] \
+        && [ "${LOG_CMD_FAIL_TRAPFN:-}" = "${3:-main}" ] && [ "${LOG_CMD_FAIL_TRAPLINE:-}" = "$2" ]; then
+        LOG_FAIL_CMD="$LOG_CMD_FAIL_CMD"
+        LOG_FAIL_LINE="$LOG_CMD_FAIL_SITE"
+        LOG_CMD_FAIL_PENDING=0
+    fi
+    return 0
+}
+
 log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出原样、可 Ctrl-C）；外层记起止与耗时，
             # 静默过久打心跳，失败时终端 [warn] 并原样返回退出码（set -e 下与直跑一样中止脚本）
     local label="$1"; shift
-    local t0=$SECONDS rc=0 took
+    local t0=$SECONDS rc=0 took site
+    LOG_CMD_FAIL_PENDING=0
     _log_evt "run   [$label] $*"
     _log_hb_start "$label"
     "$@" || rc=$?
@@ -268,6 +307,13 @@ log_cmd() { # log_cmd <标签> <命令…>：命令照常前台直跑（输出�
     took=$((SECONDS - t0))
     _log_evt "done  [$label] rc=$rc ${took}s"
     if [ "$rc" -ne 0 ]; then
+        site=$(_log_call_site)
+        LOG_CMD_FAIL_CMD=$(printf '%s' "$*" | _log_mask)
+        LOG_CMD_FAIL_SITE="$site"
+        # trap 是在 log_cmd 的栈帧弹出后跑的：届时看到的「函数 + 行号」就是现在眼里的 FUNCNAME[1] / BASH_LINENO[0]
+        LOG_CMD_FAIL_TRAPFN="${FUNCNAME[1]:-main}"
+        LOG_CMD_FAIL_TRAPLINE="${BASH_LINENO[0]:-0}"
+        LOG_CMD_FAIL_PENDING=1
         log_warn "$label failed (exit=$rc, ${took}s)"
     elif [ "$took" -ge "${LOG_SLOW_SECS:-30}" ]; then
         log_warn "$label slow: took ${took}s (threshold ${LOG_SLOW_SECS:-30}s)"
@@ -481,12 +527,78 @@ EOF
 
 # ---------- 公共 ----------
 
+# 等包管理器空闲：新装机开机后 apt-daily / unattended-upgrades 会连续持有 dpkg/lists/archives 锁，
+# 而 apt 自己的 DPkg::Lock::Timeout 对 lists/archives 锁无效（实测仍立即 exit 100）。调 apt 前先等这些
+# 进程退出；每 30s 打一行进度喂 GUI 无输出看门狗；超过 APT_IDLE_WAIT 秒打 [warn] 后继续，交给 apt 的锁超时兜底。
+# 各脚本各带一份（单文件分发），逐字一致由 apt-lock.bats 的 t_apt_helpers_parity 把关——改这里就六处一起改。
+#   * 进程名读 /proc/<pid>/comm（截断到 15 字符）：unattended-upgrade 显示为 unattended-upgr；
+#     不用 pgrep（部分发行版 pgrep 没有 -q，且每条要 fork 一次）
+#   * 名单只列「装包时才存在」的进程：packagekitd 是常驻守护进程，列进来会让装了 PackageKit 的机器
+#     每次调 apt 都白等满上限
+#   * 进度行一律打到 stderr：apt_wait_idle 会在命令替换里被间接调用（k8s-ops 的
+#     resolve_series_version → apt_get），stdout 只能留给真正的结果
+apt_busy_procs() {
+    local dir="${APT_PROC_DIR:-/proc}" f comm found=""
+    for f in "$dir"/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        read -r comm < "$f" || continue
+        case "$comm" in
+            unattended-upgr|apt-get|apt|dpkg)
+                case " $found " in
+                    *" $comm "*) ;;
+                    *) found="$found $comm" ;;
+                esac ;;
+        esac
+    done
+    printf '%s' "${found# }"
+}
+apt_wait_idle() { # 默认最多等 600s（APT_IDLE_WAIT / APT_IDLE_POLL 可覆盖，测试用）
+    local limit="${APT_IDLE_WAIT:-600}" poll="${APT_IDLE_POLL:-2}"
+    local waited=0 next=30 busy
+    case "$limit" in ''|*[!0-9]*) limit=600 ;; esac
+    case "$poll" in ''|*[!0-9]*|0) poll=2 ;; esac
+    [ "$limit" -gt 0 ] || return 0
+    busy=$(apt_busy_procs)
+    [ -n "$busy" ] || return 0
+    echo "[info] waiting for package manager to become idle ($busy) ..." >&2
+    while [ -n "$busy" ]; do
+        if [ "$waited" -ge "$limit" ]; then
+            log_warn "package manager still busy after ${waited}s ($busy) - continuing (apt lock timeout applies)"
+            return 0
+        fi
+        sleep "$poll" || :
+        waited=$((waited + poll))
+        busy=$(apt_busy_procs)
+        [ -n "$busy" ] || break
+        if [ "$waited" -ge "$next" ]; then
+            echo "[info] still waiting for package manager ($busy, ${waited}s) ..." >&2
+            next=$((next + 30))
+        fi
+    done
+    echo "[info] package manager idle after ${waited}s" >&2
+    return 0
+}
+
+# apt 非交互加固入口：等管理器空闲 + 锁超时 600s + 失败重试 + 网络超时 + 防 needrestart/debconf/配置文件
+# 冲突弹窗卡住。裸 apt-get 一律走这里（apt-lock.bats 的静态守卫会拦）
+apt_get() {
+    apt_wait_idle
+    env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=600 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+                "$@"
+}
+
 # skopeo 缺失时自动安装；进度直接回显不静默（GUI 有 180s 无输出看门狗）
 ensure_skopeo() {
   command -v skopeo >/dev/null 2>&1 && return 0
   echo "[info] skopeo 未安装，尝试自动安装（进度见下方输出）..."
   if command -v apt-get >/dev/null 2>&1; then
-    log_net "apt install skopeo" env DEBIAN_FRONTEND=noninteractive apt-get install -y skopeo
+    log_net "apt install skopeo" apt_get install -y skopeo
   elif command -v dnf >/dev/null 2>&1; then
     log_net "dnf install skopeo" dnf install -y skopeo
   elif command -v yum >/dev/null 2>&1; then

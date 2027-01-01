@@ -78,6 +78,8 @@
    `$releasever`，应可直接用。待定：容器运行时走静态二进制还是 moby。接入顺序：① 显式认 `ID=openEuler` +
    装不了的动作提前 `die "not supported yet"`；② 换源映射到 openEuler 自己的镜像站（§2.4 第 3 步）；
    ③ 仓库映射表（§2.4 第 4 步）与容器运行时路线；每步补 openeuler.bats（夹具改用 25.09 的 os-release）。
+   **2027-01-01 进展**：① 已落地（脚本 detect_distro + GUI parse_os_release 显式认 `ID=openEuler`；装运行时动作提前 `die ... not supported yet`）；
+   ② 已落地（`do_mirror` 映射 `<mirror>/openeuler/`，WSL openEuler 25.09 真机换源+makecache 验证通过）；③ 仍后置（见《openEuler容器运行时选型调研.md》）。
 
 ## 中期规划（规模驱动：机器过了 30 台再动）
 

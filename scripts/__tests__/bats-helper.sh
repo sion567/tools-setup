@@ -33,8 +33,10 @@ assert_eq() { # $1=期望值 $2=实际值 $3=说明
     fi
 }
 
-# 断言 $2（文本）包含 $1（子串）
+# 断言 $2（文本）包含 $1（子串）。子串以 - 开头时可以写成 assert_contains -- "--flag" "$text"：
+# 开头的 -- 会被摘掉（2027-01-01 前这里不认 --，写成那样的断言实际在查「needle 里有没有 --」，常年绿）
 assert_contains() { # $1=子串 $2=文本 $3=说明
+    [ "${1:-}" != "--" ] || shift
     case "$2" in
         *"$1"*) ;;
         *)
@@ -48,6 +50,7 @@ assert_contains() { # $1=子串 $2=文本 $3=说明
 
 # 断言 $2（文本）不包含 $1（子串）——「拒绝路径没动东西」这类反向断言用
 assert_not_contains() { # $1=子串 $2=文本 $3=说明
+    [ "${1:-}" != "--" ] || shift
     case "$2" in
         *"$1"*)
             echo "  FAIL [${BATS_TEST_DESCRIPTION:-}] $3" >&2
@@ -137,6 +140,11 @@ foreach_family() { # $1=检查函数名
     for s in setup-deb.sh setup-rhel.sh; do
         if ! (
             bats_load_script "$s"
+            # rhel 家族的 init/join 开头 detect_distro（openEuler 要在动包之前拒绝）：默认给一份 Rocky 夹具，
+            # 用例不依赖跑测试的机器碰巧是什么发行版；用例自己 mk_os_release 过就不覆盖
+            if [ "$s" = setup-rhel.sh ] && [ -z "${OS_RELEASE_FILE:-}" ]; then
+                mk_os_release name="Rocky Linux" version_id=9.5 id=rocky like="rhel centos fedora" pretty="Rocky Linux 9.5"
+            fi
             for a in assert_eq assert_contains assert_rc0 assert_fails assert_grep_count; do
                 eval "_fam_$a() $(declare -f "$a" | sed '1d')"
                 eval "$a() { local q=0; _fam_$a \"\$@\" || q=\$?; [ \"\$q\" -eq 0 ] || exit \"\$q\"; }"

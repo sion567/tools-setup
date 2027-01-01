@@ -37,10 +37,12 @@ case "$mode" in
 esac
 
 # 被包装器调用的函数名（包装行上的每个词，只要是本仓库定义过的函数，都算）
+# 词尾的 ; ) | & 一并剥掉：`if ! log_cmd "…" wait_xxx; then` 这种写在条件位置上的包装调用，
+# 末尾带分号的函数名此前认不出来，被包的函数照样算「未包装」（2027-01-01 wait_k8s_apiserver_back 撞上）
 WRAPPED="$(awk -v q="'" '
     FNR == 1 { n = split(files, fl, "\n"); for (i = 1; i <= n; i++) while ((getline l < fl[i]) > 0) if (match(l, /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/)) { f = substr(l, 1, RLENGTH); sub(/\(\).*/, "", f); known[f] = 1 } }
     /log_(cmd|net|try)[[:space:]]|run_with_heartbeat[[:space:]]|retry_run(_to)?[[:space:]]/ {
-        for (i = 1; i <= NF; i++) { t = $i; gsub(/["\\]/, "", t); gsub(q, "", t); if (t in known) hit[t] = 1 }
+        for (i = 1; i <= NF; i++) { t = $i; gsub(/["\\;)|&]/, "", t); gsub(q, "", t); if (t in known) hit[t] = 1 }
     }
     END { for (t in hit) printf "%s ", t }
 ' files="$FILES" $FILES)"

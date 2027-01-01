@@ -59,7 +59,11 @@ sudo bash setup-deb.sh node-prep -n k8s-worker1 --disable-swap   # 在 worker �
 sudo bash setup-deb.sh join              # 在 worker 上执行
 
 # 6. 集群跑起来之后的 day-2 运维
-sudo bash k8s-ops.sh status
+sudo bash k8s-ops.sh status      # 节点/Pod/kubelet/etcd/证书 + 安全基线/待装安全更新/组件 EOL
+sudo bash k8s-ops.sh harden      # 安全基线（S1）：apiserver 审计日志 + kubelet readOnlyPort=0（不动 --anonymous-auth）
+                                # （只在控制面跑；init 结束时也会自动执行，幂等；改清单前先备份到
+                                #   /var/backups/kubernetes-manifests，等 apiserver 回来，回不来自动回滚；
+                                #   swap 开着的机器只写配置不重启 kubelet）
 sudo bash k8s-ops.sh etcd-backup
 
 # 7. KVM 宿主机（可选）
@@ -413,6 +417,12 @@ sudo bash setup-security.sh status
 - `ports` 盘点只读：本机 LISTEN（tcp/udp + 进程）、DNAT/REDIRECT 规则（iptables 或 nft 二选一探测）、
   K8s NodePort（有 kubectl 凭据才查，NO_PROXY 覆盖集群网段）、NAT VM（有 virsh 才列）；任一段取不到
   只 [warn] + 空段（"没有"和"失败"是两回事），`---PORTS---` 块供 GUI 解析、显示在属性窗口「端口面」段。
+  管理端口（6443 / 10250 / 2379 / 2375 / 10255）监听在 `0.0.0.0` / `*` / `[::]` 时进程列带 `[RISK]`。
+- K8s 管理端口收口（S1，按运维网段/集群网段放行；`port add` 已在前面列出）：
+  `sudo bash setup-security.sh port add 6443/tcp 10.0.9.0/24,10.244.0.0/16 -y`，10250/2379/2375 同理；
+  搭配 `k8s-ops.sh harden` 与 `k8s-ops.sh status` 的安全基线段一起验收。
+- `setup-security.sh status` 与 `k8s-ops.sh status` 都会报 `security updates : N pending`（apt security pocket /
+  dnf `--security`；dnf4/dnf5 都用 `check-upgrade --security`）。
 - deb 系 PAM 走 pam-configs profile（`/usr/share/pam-configs/setup-security-*`）+ `pam-auth-update --package`，
   手改 common-* 会被重建冲掉；RHEL 系 faillock 走 `authselect enable-feature with-faillock`，
   pwhistory 直插当前栈文件（下次 `authselect apply-changes` 会冲掉，重跑本命令恢复）。

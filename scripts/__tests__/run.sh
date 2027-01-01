@@ -4,6 +4,7 @@
 #
 #   bash scripts/__tests__/run.sh          # 全部（并行跑，按文件名顺序输出结果）
 #   bash scripts/__tests__/run.sh kvm      # 只跑文件名含 kvm 的（串行，输出即时可见）
+#   bash scripts/__tests__/run.sh kvm --filter apt_wait   # 再按用例名过滤（透传 bats --filter）
 #
 # 套件按后缀分派：
 #   *.bats —— Bats（bats-helper.sh 复用 lib.sh 的桩与 run_fn，输出 Bats TAP）
@@ -12,7 +13,7 @@
 # 每个测试文件在独立进程里跑，互不影响；任一失败则退出码非 0。
 # 这些测试不碰系统、不联网：系统命令全部由桩替代（见 lib.sh）。
 #
-# 全量以 WSL 为基线（17 套 Bats / 254 用例，约 25 秒）；Windows Git Bash 的进程创建很贵，
+# 全量以 WSL 为基线（29 套 Bats / 527 用例，约 35 秒）；Windows Git Bash 的进程创建很贵，
 # 且未装 bats 时只能跑零个套件。各套件使用各自的 TMP_DIR/stub 目录（per-process mktemp），
 # 彼此无共享状态，可以安全并行；结果按文件名顺序汇总输出，与串行一致。
 # ============================================================
@@ -26,7 +27,13 @@ done < <(printf '%s\n' *.bash *.bats | LC_ALL=C sort)
 
 run_suite() { # $1=套件文件名；stdout/stderr 由调用方决定
     case "$1" in
-        *.bats) bats --formatter tap "$1" ;;
+        *.bats)
+            if [ -n "$bats_filter" ]; then
+                bats --formatter tap --filter "$bats_filter" "$1"
+            else
+                bats --formatter tap "$1"
+            fi
+            ;;
         *) bash "$1" ;;
     esac
 }
@@ -45,8 +52,24 @@ need_bats_for() { # $1=套件文件名；.bats 且无 bats 时返回非 0
 
 rc=0
 ran=0
+bats_filter=""
+keyword=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --filter)
+            [ $# -ge 2 ] || { echo "run.sh: --filter needs a PATTERN" >&2; exit 2; }
+            bats_filter="$2"; shift 2 ;;
+        --filter=*)
+            bats_filter="${1#--filter=}"; shift ;;
+        -h|--help)
+            sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0 ;;
+        *)
+            keyword="$1"; shift ;;
+    esac
+done
 
-if [ -z "${1:-}" ]; then
+if [ -z "$keyword" ]; then
     # 全量模式：先确认所需工具都在，避免每个 .bats 各报一遍
     for f in "${files[@]}"; do
         if ! need_bats_for "$f"; then
@@ -76,7 +99,7 @@ fi
 
 # 过滤模式：串行，输出即时可见（只跑一个套件，并行没有收益）
 for f in "${files[@]}"; do
-    case "$f" in *"$1"*) ;; *) continue ;; esac
+    case "$f" in *"$keyword"*) ;; *) continue ;; esac
     if ! need_bats_for "$f"; then
         exit 2
     fi
@@ -86,7 +109,7 @@ for f in "${files[@]}"; do
     fi
 done
 if [ "$ran" -eq 0 ]; then
-    echo "no test file matches '$1'" >&2
+    echo "no test file matches '$keyword'" >&2
     exit 2
 fi
 exit $rc

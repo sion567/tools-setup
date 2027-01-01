@@ -1,6 +1,8 @@
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] setup-deb.sh v$VERSION aborted (exit code $rc) at line $line" >&2
@@ -84,9 +86,73 @@ run_with_heartbeat() { # $1=标签; 其余=命令
     log_cmd "$label" "$@"
 }
 
-# apt 非交互安装：防 needrestart/debconf/配置文件冲突弹窗卡住；
-# 等 dpkg 锁最多 120s，网络卡死时按超时重试而不是无限静默挂起。
-# 装包前自动刷新索引：新装机/清过 lists 的机器不刷就装会 no installation candidate
+# 等包管理器空闲：新装机开机后 apt-daily / unattended-upgrades 会连续持有 dpkg/lists/archives 锁，
+# 而 apt 自己的 DPkg::Lock::Timeout 对 lists/archives 锁无效（实测仍立即 exit 100）。调 apt 前先等这些
+# 进程退出；每 30s 打一行进度喂 GUI 无输出看门狗；超过 APT_IDLE_WAIT 秒打 [warn] 后继续，交给 apt 的锁超时兜底。
+# 各脚本各带一份（单文件分发），逐字一致由 apt-lock.bats 的 t_apt_helpers_parity 把关——改这里就六处一起改。
+#   * 进程名读 /proc/<pid>/comm（截断到 15 字符）：unattended-upgrade 显示为 unattended-upgr；
+#     不用 pgrep（部分发行版 pgrep 没有 -q，且每条要 fork 一次）
+#   * 名单只列「装包时才存在」的进程：packagekitd 是常驻守护进程，列进来会让装了 PackageKit 的机器
+#     每次调 apt 都白等满上限
+#   * 进度行一律打到 stderr：apt_wait_idle 会在命令替换里被间接调用（k8s-ops 的
+#     resolve_series_version → apt_get），stdout 只能留给真正的结果
+apt_busy_procs() {
+    local dir="${APT_PROC_DIR:-/proc}" f comm found=""
+    for f in "$dir"/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        read -r comm < "$f" || continue
+        case "$comm" in
+            unattended-upgr|apt-get|apt|dpkg)
+                case " $found " in
+                    *" $comm "*) ;;
+                    *) found="$found $comm" ;;
+                esac ;;
+        esac
+    done
+    printf '%s' "${found# }"
+}
+apt_wait_idle() { # 默认最多等 600s（APT_IDLE_WAIT / APT_IDLE_POLL 可覆盖，测试用）
+    local limit="${APT_IDLE_WAIT:-600}" poll="${APT_IDLE_POLL:-2}"
+    local waited=0 next=30 busy
+    case "$limit" in ''|*[!0-9]*) limit=600 ;; esac
+    case "$poll" in ''|*[!0-9]*|0) poll=2 ;; esac
+    [ "$limit" -gt 0 ] || return 0
+    busy=$(apt_busy_procs)
+    [ -n "$busy" ] || return 0
+    echo "[info] waiting for package manager to become idle ($busy) ..." >&2
+    while [ -n "$busy" ]; do
+        if [ "$waited" -ge "$limit" ]; then
+            log_warn "package manager still busy after ${waited}s ($busy) - continuing (apt lock timeout applies)"
+            return 0
+        fi
+        sleep "$poll" || :
+        waited=$((waited + poll))
+        busy=$(apt_busy_procs)
+        [ -n "$busy" ] || break
+        if [ "$waited" -ge "$next" ]; then
+            echo "[info] still waiting for package manager ($busy, ${waited}s) ..." >&2
+            next=$((next + 30))
+        fi
+    done
+    echo "[info] package manager idle after ${waited}s" >&2
+    return 0
+}
+
+# apt 非交互加固入口：等管理器空闲 + 锁超时 600s + 失败重试 + 网络超时 + 防 needrestart/debconf/配置文件
+# 冲突弹窗卡住。裸 apt-get 一律走这里（apt-lock.bats 的静态守卫会拦）
+apt_get() {
+    apt_wait_idle
+    env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=600 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+                "$@"
+}
+
+# apt 安装：装包前自动刷新索引：新装机/清过 lists 的机器不刷就装会 no installation candidate
 # （chrony/k8s prereq 都踩过）。不新鲜才刷（stamp TTL 内的后续操作跳过）；
 # 刷新失败不阻断安装——离线机器可能靠本地已有索引装包，装不上时 apt 自报缺包，
 # 且 stamp 不写入，下一条 apt_install 会重试刷新。
@@ -94,14 +160,15 @@ apt_install() {
     if ! apt_index_fresh; then
         apt_update || log_warn "apt index refresh failed - continuing with existing index"
     fi
-    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-        apt-get -o Dpkg::Options::="--force-confdef" \
-                -o Dpkg::Options::="--force-confold" \
-                -o DPkg::Lock::Timeout=120 \
-                -o Acquire::Retries=3 \
-                -o Acquire::http::Timeout=60 \
-                -o Acquire::https::Timeout=60 \
-                install -y "$@"
+    apt_get install -y "$@"
+}
+
+apt_remove() {
+    apt_get remove -y "$@"
+}
+
+apt_upgrade() {
+    apt_get upgrade "$@"
 }
 
 # apt 刷新索引：等 apt 列表锁（可能有另一个 apt 进程仍在跑）而不是立即 exit 100，
@@ -109,7 +176,8 @@ apt_install() {
 # 换镜像/加仓库后刷一次，后续装包在 TTL 内直接复用）。
 # shellcheck disable=SC2120
 apt_update() {
-    apt-get -o DPkg::Lock::Timeout=120 \
+    apt_wait_idle
+    apt-get -o DPkg::Lock::Timeout=600 \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=60 \
             -o Acquire::https::Timeout=60 \
@@ -464,10 +532,7 @@ EOF
     echo "Refreshing apt index ..."
     apt_update
     echo "Upgrading installed packages (kernel excluded; use 'kernel-update' for kernels) ..."
-    if DEBIAN_FRONTEND=noninteractive apt-get -y \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        upgrade; then
+    if log_net "apt upgrade" apt_upgrade; then
         rm -f "$pin"
     else
         rm -f "$pin"
@@ -648,8 +713,7 @@ ensure_containerd() {
     # 老发行版的 containerd/runc 包与 containerd.io 冲突：先移除旧包
     if command -v containerd >/dev/null 2>&1 && ! containerd_version_ok; then
         echo "Removing old distro containerd/runc before installing containerd.io ..."
-        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get remove -y containerd runc \
-            >/dev/null 2>&1 || true
+        log_try "apt remove old containerd/runc" apt_remove containerd runc
     fi
     run_with_heartbeat "containerd.io (docker-ce repo)" apt_install containerd.io \
         || die "failed to install containerd.io from docker-ce repo (proxy? check apt proxy config)"
@@ -844,6 +908,14 @@ do_init() {
     fi
 
     echo ""
+    # 安全基线（S1）：apiserver 审计日志 + kubelet readOnlyPort=0（--anonymous-auth 不动，见 apply_k8s_hardening）
+    if apply_k8s_hardening; then
+        if [ "${K8S_HARDEN_CHANGED:-0}" = "1" ]; then
+            echo "[ok] security baseline applied (apiserver audit log, kubelet readOnlyPort=0)"
+        fi
+    else
+        log_warn "post-init hardening incomplete - check [warn] lines above"
+    fi
     echo "[ok] control plane initialized. Next:"
     echo "  1) sudo bash $0 cni        (install CNI: flannel | calico)"
     echo "  2) kubectl get nodes       (Ready after CNI is up)"

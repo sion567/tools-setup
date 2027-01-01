@@ -14,6 +14,8 @@ die() {
 
 on_error() {
     local rc=$1 cmd=$2 line=$3
+    log_fail_resolve "$cmd" "$line" "${FUNCNAME[1]:-main}"
+    cmd="$LOG_FAIL_CMD"; line="$LOG_FAIL_LINE"
     log_on_error "$rc" "$cmd" "$line"
     echo "" >&2
     echo "[ERROR] kvm-setup.sh v$VERSION aborted (exit code $rc) at line $line" >&2
@@ -36,6 +38,72 @@ need_root() {
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "'$1' not found - run: kvm-setup.sh install"
+}
+
+# 等包管理器空闲：新装机开机后 apt-daily / unattended-upgrades 会连续持有 dpkg/lists/archives 锁，
+# 而 apt 自己的 DPkg::Lock::Timeout 对 lists/archives 锁无效（实测仍立即 exit 100）。调 apt 前先等这些
+# 进程退出；每 30s 打一行进度喂 GUI 无输出看门狗；超过 APT_IDLE_WAIT 秒打 [warn] 后继续，交给 apt 的锁超时兜底。
+# 各脚本各带一份（单文件分发），逐字一致由 apt-lock.bats 的 t_apt_helpers_parity 把关——改这里就六处一起改。
+#   * 进程名读 /proc/<pid>/comm（截断到 15 字符）：unattended-upgrade 显示为 unattended-upgr；
+#     不用 pgrep（部分发行版 pgrep 没有 -q，且每条要 fork 一次）
+#   * 名单只列「装包时才存在」的进程：packagekitd 是常驻守护进程，列进来会让装了 PackageKit 的机器
+#     每次调 apt 都白等满上限
+#   * 进度行一律打到 stderr：apt_wait_idle 会在命令替换里被间接调用（k8s-ops 的
+#     resolve_series_version → apt_get），stdout 只能留给真正的结果
+apt_busy_procs() {
+    local dir="${APT_PROC_DIR:-/proc}" f comm found=""
+    for f in "$dir"/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        read -r comm < "$f" || continue
+        case "$comm" in
+            unattended-upgr|apt-get|apt|dpkg)
+                case " $found " in
+                    *" $comm "*) ;;
+                    *) found="$found $comm" ;;
+                esac ;;
+        esac
+    done
+    printf '%s' "${found# }"
+}
+apt_wait_idle() { # 默认最多等 600s（APT_IDLE_WAIT / APT_IDLE_POLL 可覆盖，测试用）
+    local limit="${APT_IDLE_WAIT:-600}" poll="${APT_IDLE_POLL:-2}"
+    local waited=0 next=30 busy
+    case "$limit" in ''|*[!0-9]*) limit=600 ;; esac
+    case "$poll" in ''|*[!0-9]*|0) poll=2 ;; esac
+    [ "$limit" -gt 0 ] || return 0
+    busy=$(apt_busy_procs)
+    [ -n "$busy" ] || return 0
+    echo "[info] waiting for package manager to become idle ($busy) ..." >&2
+    while [ -n "$busy" ]; do
+        if [ "$waited" -ge "$limit" ]; then
+            log_warn "package manager still busy after ${waited}s ($busy) - continuing (apt lock timeout applies)"
+            return 0
+        fi
+        sleep "$poll" || :
+        waited=$((waited + poll))
+        busy=$(apt_busy_procs)
+        [ -n "$busy" ] || break
+        if [ "$waited" -ge "$next" ]; then
+            echo "[info] still waiting for package manager ($busy, ${waited}s) ..." >&2
+            next=$((next + 30))
+        fi
+    done
+    echo "[info] package manager idle after ${waited}s" >&2
+    return 0
+}
+
+# apt 非交互加固入口：等管理器空闲 + 锁超时 600s + 失败重试 + 网络超时 + 防 needrestart/debconf/配置文件
+# 冲突弹窗卡住。裸 apt-get 一律走这里（apt-lock.bats 的静态守卫会拦）
+apt_get() {
+    apt_wait_idle
+    env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+        apt-get -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                -o DPkg::Lock::Timeout=600 \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=60 \
+                -o Acquire::https::Timeout=60 \
+                "$@"
 }
 
 # ---------- 宿主机识别：架构 / 包管理家族 / libvirt 判活 ----------
