@@ -545,7 +545,7 @@ redact_stream() {
             # 键名大小写不敏感（PASSWORD / TOKEN / API_KEY 等全大写同样打码，用 tolower 匹配、原串取值）
             # 键前要求词边界：绕过 bypass=1 / compass=2 里的小写 pass；下划线算边界（KUBE_TOKEN）、
             # CamelCase 新词也算边界（AuthToken 打码）
-            re = "(pass(word|wd|phrase)?|passphrase|token|secret|api[_-]?key|ssl[_-]?key|private[_-]?key|client[_-]?key[_-]?data|client[_-]?certificate[_-]?data|certificate[_-]?authority[_-]?data)[\"\047]?[[:space:]]*[:=][[:space:]]*"
+            re = "(pass(word|wd|phrase)?|passphrase|authtoken|token|secret[_-]?key|secret|api[_-]?key|ssl[_-]?key|private[_-]?key|client[_-]?key[_-]?data|client[_-]?certificate[_-]?data|certificate[_-]?authority[_-]?data|pw|sshpass)[\"\047]?[[:space:]]*[:=][[:space:]]*"
             out = ""
             pos = 1
             low = tolower(line)

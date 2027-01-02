@@ -66,6 +66,17 @@ bats_load_script redact.sh
     assert_contains "bypass=1 compass=2" "$OUT" "bypass/compass 仍不误打码"
 }
 
+@test "t_redact_remaining_key_forms" {
+    OUT=$(printf 'SECRET_KEY=Secret16\nUSER_PW=Secret17\nSSHPASS=Secret18\nauthtoken=Secret19\n' | redact_stream)
+    for s in Secret16 Secret17 Secret18 Secret19; do
+        assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c "$s")" "泄露 $s"
+    done
+    assert_contains "SECRET_KEY=REDACTED" "$OUT" "SECRET_KEY"
+    assert_contains "USER_PW=REDACTED" "$OUT" "USER_PW"
+    assert_contains "SSHPASS=REDACTED" "$OUT" "SSHPASS"
+    assert_contains "authtoken=REDACTED" "$OUT" "全小写 authtoken"
+}
+
 @test "t_redact_masks_ips_with_stable_placeholders" {
     OUT=$(printf 'node1 192.168.1.5 node2 192.168.1.5 gw 10.244.0.1 loop 127.0.0.1 any 0.0.0.0 cidr 10.244.0.0/16\n' | redact_stream)
     assert_eq 2 "$(printf '%s\n' "$OUT" | grep -o '<ip1>' | wc -l)" "同一 IP 映射到同一占位"

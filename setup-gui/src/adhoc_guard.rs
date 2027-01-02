@@ -52,12 +52,17 @@ const DANGEROUS: &[&str] = &[
     "nmcli con down", "nmcli con disconnect", "nmcli dev disconnect", "nmcli device disconnect",
 ];
 
-/// 归一化段首命令：去引号/括号/反斜杠、小写、取 basename（`/bin/rm`、`"rm"`、`r\m` 都认成 rm）
+/// 归一化段首命令：去引号/括号/反斜杠、小写、取 basename（`/bin/rm`、`"rm"`、`r\m` 都认成 rm）。
+/// 选项词（以 `-` 开头）不取 basename：`--kubeconfig=/k/config` 取了 basename 会变成 `config`，
+/// 多词高危模式就把它当「非选项的多余词」而放弃匹配（`kubectl --kubeconfig=/k delete ns` 漏成 Write）
 fn normalize_head(tok: &str) -> String {
     let t = tok
         .replace('\\', "")
         .trim_matches(|c| matches!(c, '(' | ')' | '"' | '\''))
         .to_lowercase();
+    if t.starts_with('-') {
+        return t;
+    }
     match t.rsplit('/').next() {
         Some(last) if !last.is_empty() => last.to_string(),
         _ => t,
@@ -72,15 +77,19 @@ const DANGEROUS_WORDS: &[&str] = &[
     "shred", "parted", "lvremove", "userdel", "mkfs",
 ];
 
-/// 参数位置不会执行命令的纯文本/查看命令：`grep reboot`、`echo shutdown`、
-/// `sed 's/reboot//'` 不判高危（它们的写动作由只读复核单独把关）
+/// 参数位置不会执行命令的纯文本/查看/查询命令：`grep reboot`、`echo shutdown`、
+/// `sed 's/reboot//'`、`kubectl get pods -n shutdown`、`rpm -q parted` 不判高危
+/// （它们的写动作由只读复核/多词高危模式单独把关）
 const EXEMPT_READONLY: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "echo", "printf", "sed", "awk", "gawk", "mawk",
     "cat", "tac", "head", "tail", "less", "more", "wc", "sort", "uniq", "cut", "tr",
     "rev", "fold", "od", "hexdump", "strings", "ls", "stat", "file", "readlink",
     "realpath", "basename", "dirname", "journalctl", "dmesg", "df", "du", "free",
     "ps", "uptime", "uname", "id", "whoami", "locale", "printenv", "nproc", "lscpu",
-    "lsblk", "blkid", "arch",
+    "lsblk", "blkid", "arch", "which", "type", "find", "tree",
+    // 查询/子命令复核类（危险子命令由 DANGEROUS 多词模式把关：kubectl delete、systemctl stop…）
+    "systemctl", "kubectl", "crictl", "ctr", "docker", "nerdctl", "virsh",
+    "dnf", "yum", "rpm", "dpkg", "apt-cache", "apt-get", "apt", "top",
 ];
 
 /// 归一化词是否命中单词高危项（mkfs 前缀族一并命中：mkfs.ext4）
@@ -90,16 +99,49 @@ fn word_is_dangerous(w: &str) -> bool {
         .any(|d| w == *d || (*d == "mkfs" && w.starts_with("mkfs")))
 }
 
-/// 多词模式匹配（选项可插在模式词之间）：模式首词已命中段首，其余模式词按顺序
-/// 在后续词里找（跳过额外选项及其值）——`systemctl --no-pager stop`、`ip -n ns route del`
+/// 带值的长选项（多词模式匹配时跳过其取值：`kubectl --namespace default delete`）
+const LONG_VALUE_OPTS: &[&str] = &[
+    "--namespace", "--unit", "--host", "--user", "--group", "--context", "--kubeconfig",
+    "--server", "--output", "--selector", "--field-selector", "--config", "--connect",
+    "--type", "--state", "--property", "--machine", "--root", "--signal", "--kill-whom",
+    "--lines", "--address", "--snapshotter", "--timeout", "--repo", "--enablerepo",
+    "--disablerepo", "--setopt", "--releasever", "--installroot", "--exclude", "--color",
+    "--prompt", "--close-from", "--chdir", "--chroot", "--command-timeout", "--option",
+    "--debuglevel", "--forcearch",
+];
+
+/// 多词模式匹配（选项可插在模式词之间，选项的取值跳过）：模式首词已命中段首，
+/// 其余模式词按顺序匹配，只跳过选项 token（短选项可能带值吞下一个词，
+/// 带值长选项见 LONG_VALUE_OPTS）——`systemctl --no-pager stop`、`ip -n ns route del`；
+/// 非选项的多余词不跳过，避免 `systemctl status reboot` 误判
 fn mode_matches(words: &[String], pw: &[&str]) -> bool {
-    let mut i = 1;
-    for w in &words[1..] {
-        if i < pw.len() && w == pw[i] {
-            i += 1;
-        }
+    if words.first().map(|s| s.as_str()) != Some(pw[0]) {
+        return false;
     }
-    i == pw.len()
+    let mut i = 1;
+    let mut j = 1;
+    while i < pw.len() {
+        if j >= words.len() {
+            return false;
+        }
+        let w = &words[j];
+        if w == pw[i] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if w.starts_with('-') {
+            let takes_value = (!w.starts_with("--") && w.len() == 2)
+                || (w.starts_with("--") && !w.contains('=') && LONG_VALUE_OPTS.contains(&w.as_str()));
+            j += 1;
+            if takes_value && j < words.len() && !words[j].starts_with('-') && words[j] != pw[i] {
+                j += 1;
+            }
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// awk 脚本里是否调用 system（允许 `system (` 这样带空格的写法）
@@ -1057,24 +1099,6 @@ fn is_dangerous(cmd: &str) -> bool {
             .collect();
         // 归一化词（去引号/反斜杠/basename）：r\eboot、/sbin/reboot 都认成 reboot
         let words: Vec<String> = toks.iter().map(|t| normalize_head(t)).collect();
-        if head == "rm" {
-            // rm 带递归旗标（-r/-R/--recursive，可合并在短旗标簇里如 -vrf）即高危
-            if lower_toks[1..].iter().any(|t| {
-                t == "--recursive"
-                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('r'))
-            }) {
-                return true;
-            }
-        }
-        if head == "dd" {
-            // 任何 if=/of= 形态都算高危（防 of=… if=… 换序漏网）
-            if lower_toks[1..]
-                .iter()
-                .any(|t| t.starts_with("of=") || t.starts_with("if="))
-            {
-                return true;
-            }
-        }
         for p in DANGEROUS {
             let pw: Vec<&str> = p.split(' ').collect();
             if pw.len() == 1 {
@@ -1086,11 +1110,43 @@ fn is_dangerous(cmd: &str) -> bool {
                 return true;
             }
         }
-        // 词级兜底：只读文本命令的参数位置豁免
-        if !EXEMPT_READONLY.contains(&head.as_str())
-            && words.iter().any(|w| word_is_dangerous(w))
-        {
-            return true;
+        // 内嵌 shell：`bash -c "sudo -u root reboot"` 引号内容整体成一个词，取 -c 后的参数递归分级
+        if matches!(head.as_str(), "bash" | "sh" | "dash" | "zsh" | "ksh" | "ash" | "busybox") {
+            if let Some(pos) = lower_toks.iter().position(|t| {
+                t == "-c"
+                    || (t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t[1..].contains('c'))
+            }) {
+                if let Some(arg) = toks.get(pos + 1) {
+                    if is_dangerous(arg) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 词级兜底（仅非豁免段）：rm 递归 / dd if=·of= 按段内任意位置判定
+        // （xargs rm -rf、command/exec rm -rf、dd 换序），单词高危项同理；
+        // 只读文本/查询命令的参数位置豁免（grep reboot、rpm -q parted、kubectl get pods -n shutdown）
+        if !EXEMPT_READONLY.contains(&head.as_str()) {
+            for (i, w) in words.iter().enumerate() {
+                if w == "rm"
+                    && lower_toks[i + 1..].iter().any(|t| {
+                        t == "--recursive"
+                            || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('r'))
+                    })
+                {
+                    return true;
+                }
+                if w == "dd"
+                    && lower_toks[i + 1..]
+                        .iter()
+                        .any(|t| t.starts_with("of=") || t.starts_with("if="))
+                {
+                    return true;
+                }
+            }
+            if words.iter().any(|w| word_is_dangerous(w)) {
+                return true;
+            }
         }
     }
     subs.iter().any(|s| is_dangerous(s))
@@ -1336,6 +1392,91 @@ mod tests {
         assert_eq!(c("journalctl -u reboot --no-pager"), AdhocClass::ReadOnly);
         assert_eq!(c("sed 's/reboot //' /tmp/boot.conf"), AdhocClass::ReadOnly);
         assert_eq!(c("echo reboot"), AdhocClass::ReadOnly);
+    }
+
+    // 复核四轮 P2：非单词高危（rm -r / dd of=）同样按词级兜底，前缀/引号/嵌套 shell 不降级
+    #[test]
+    fn non_word_high_risk_with_prefixes_stays_dangerous() {
+        for cmd in [
+            "echo hi | xargs rm -rf",
+            "command rm -rf /tmp/x",
+            "exec rm -rf /tmp/x",
+            "\"sudo\" rm -rf /tmp/x",
+            "echo hi | xargs dd of=/dev/sdb",
+            "command dd if=/dev/zero of=/dev/sdb",
+            "bash -c \"sudo -u root reboot\"",
+            "sh -c 'rm -rf /tmp/x'",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::Dangerous, "应判高危: {cmd}");
+        }
+    }
+
+    // 复核五轮 P2：`--opt=/path` 形式的选项值里带 /，归一化取 basename 后不再是「选项」，
+    // 多词模式遇到它就放弃——kubectl/systemctl 整段豁免了词级兜底，多词模式是唯一防线。
+    // `--kubeconfig=/path` 是 kubectl 的常见写法，不能因为和 `--kubeconfig /path` 写法不同就降级
+    #[test]
+    fn long_option_with_path_value_keeps_multi_word_pattern() {
+        for cmd in [
+            "kubectl --kubeconfig=/k/config delete ns x",
+            "kubectl --server=https://x delete ns x",
+            "kubectl --context=/ctx/prod delete pods --all",
+            "systemctl --root=/mnt stop nginx",
+            "systemctl --host=root@h reboot",
+            "virsh --connect=qemu:///system destroy vm1",
+            "sudo --chdir=/tmp reboot",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::Dangerous, "应判高危: {cmd}");
+        }
+        // 写法分开的对照（本来就该是 Dangerous，锁住不退化）
+        for cmd in [
+            "kubectl --kubeconfig /k/config delete ns x",
+            "systemctl --root /mnt stop nginx",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::Dangerous, "应判高危: {cmd}");
+        }
+        // 只读子命令不受影响：选项值里的路径不是子命令
+        for cmd in [
+            "kubectl --kubeconfig=/k/config get nodes",
+            "kubectl --kubeconfig=/k/config get pods -n shutdown",
+            "systemctl --root=/mnt status nginx",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::ReadOnly, "应为只读: {cmd}");
+        }
+    }
+
+    // 复核四轮 P3：词级兜底不误伤日常查询（查询/子命令复核类命令整段豁免）
+    #[test]
+    fn query_commands_not_misjudged_dangerous() {
+        for cmd in [
+            "kubectl get pods -n shutdown",
+            "kubectl get deploy reboot",
+            "virsh dominfo shutdown",
+            "dnf info parted",
+            "rpm -q parted",
+            "dpkg -l parted",
+            "apt-cache policy parted",
+            "which shutdown",
+            "type reboot",
+            "find / -name 'reboot*'",
+            "ls /usr/sbin/mkfs*",
+            "systemctl status reboot",
+        ] {
+            assert!(c(cmd) != AdhocClass::Dangerous, "不应判高危: {cmd}");
+        }
+        // 带子命令复核的只读查询仍是 ReadOnly
+        for cmd in [
+            "kubectl get pods -n shutdown",
+            "virsh dominfo shutdown",
+            "dnf info parted",
+            "rpm -q parted",
+            "dpkg -l parted",
+            "apt-cache policy parted",
+            "find / -name 'reboot*'",
+            "ls /usr/sbin/mkfs*",
+            "systemctl status reboot",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::ReadOnly, "应为只读: {cmd}");
+        }
     }
 
     // 复核二轮 P3：守卫误拦（前置赋值 / 算术展开 / 引号里的 > 与 reboot/shutdown）
