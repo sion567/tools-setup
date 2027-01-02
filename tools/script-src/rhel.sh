@@ -837,10 +837,11 @@ do_cni() {
         f="${K8S_MANIFEST_TMP:-/tmp}/kube-flannel.yml"
         # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
         # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
+        # 三个源都钉 CNI_FLANNEL_TAG（S4：不跟 master；字节经 SHA256 校验）
         local urls=(
-            "https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
-            "https://gitee.com/mirrors/flannel/raw/master/Documentation/kube-flannel.yml"
-            "https://ghfast.top/https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+            "https://raw.githubusercontent.com/flannel-io/flannel/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
+            "https://gitee.com/mirrors/flannel/raw/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
+            "https://ghfast.top/https://raw.githubusercontent.com/flannel-io/flannel/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
         )
         local ok="" u
         rm -f "$f"
@@ -854,6 +855,8 @@ do_cni() {
             fi
         done
         [ -n "$ok" ] || die "download failed: all flannel manifest sources unreachable (proxy? check /etc/environment)"
+        # S4 供应链：先验哈希再改写（sed 会动字节，校验必须在前）
+        verify_manifest_sha256 "$f" flannel
         sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
         grep -Fq "\"Network\": \"${cidr}\"" "$f" \
             || die "flannel CIDR patch failed (manifest layout changed?)"
@@ -878,6 +881,7 @@ do_cni() {
         f="${K8S_MANIFEST_TMP:-/tmp}/calico.yaml"
         log_net "download calico manifest" curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
             || die "download failed: $CALICO_URL (needs proxy; check /etc/environment)"
+        verify_manifest_sha256 "$f" calico
         # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
         # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
         # 集群实际网段。该字符串在清单里全文唯一，sed 安全

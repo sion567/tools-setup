@@ -1899,6 +1899,15 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-list <name>         list snapshots of a VM
   snapshot-restore <name> <tag> [-y]   revert VM to a snapshot (changes since are LOST)
   snapshot-delete <name> <tag>         delete a snapshot
+  isolate <name> [-y] [--keep SRC]     incident response: snapshot first, then detach
+                       every NIC whose source is not SRC (default: NAT 'default');
+                       refuses to detach every NIC (keep one reachable via --keep);
+                       idempotent when there is nothing to detach
+  forensics <name> <user@vm-ip> [outdir]
+                       read-only evidence bundle (tar.gz, 0600, in VM_DIR):
+                       host-side virsh dumpxml/domiflist/snapshot-list + guest-side
+                       ps/connections/cron/timers/units/authorized_keys/recent
+                       changes (/etc /usr/bin /tmp, 7d) via ssh key auth (BatchMode)
   clone <src> -n <new> [-y]    full disk clone of a shut-off VM (virt-clone)
   autostart <name> on|off   control auto-start at host boot
   resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]
@@ -3240,6 +3249,151 @@ do_snapshot_delete() {
     echo "[ok] snapshot '$tag' deleted from $name"
 }
 
+# ---------- isolate：一键隔离（S5 事件响应） ----------
+# 断业务网、保留管理网；动手前先打内部快照留现场。默认管理网 = NAT 'default'
+# （本工具的跳板链是 Windows -> 宿主机 -> VM 的 NAT IP）；源为桥接/直连的业务网卡
+# 全部卸下，管理路径挂在别的网络里时用 --keep <source> 指定。
+# 安全阀：keep 的源在网卡列表里找不到、隔离会把网卡一块不剩地卸掉时直接拒绝。
+# 幂等：没有业务网卡时打 skipped 提示，不重复打快照。
+do_isolate() {
+    need_root "$@"
+    need_cmd virsh
+    local name="${1:-}" assume=0 keep="default"
+    if [ $# -gt 0 ]; then shift; fi
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y) assume=1 ;;
+            --keep) keep="${2:-}"; shift ;;
+            *) die "usage: isolate <name> [-y] [--keep <network|bridge source>]" ;;
+        esac
+        shift
+    done
+    [ -n "$name" ] && [ -n "$keep" ] || die "usage: isolate <name> [-y] [--keep <source>]"
+    # 不写 >/dev/null 2>&1（log-gaps 的 swallow 指标）：看 dominfo 是否给出 Id 行
+    virsh dominfo "$name" 2>&1 | grep -q "^Id:" || die "VM not found: $name"
+    if [ "$assume" -ne 1 ]; then
+        if [[ -t 0 ]]; then
+            local reply
+            echo "Isolate '$name': snapshot first, then detach every NIC whose source is not '$keep'."
+            read -r -p "Proceed? [y/N]: " reply
+            case $reply in y|Y) ;; *) die "Cancelled" ;; esac
+        else
+            die "Non-interactive: pass -y to confirm"
+        fi
+    fi
+    # 盘点网卡（domiflist 列序：Interface Type Source Model MAC）
+    local nics_file total=0 business=0 det_type det_src det_mac
+    nics_file=$(mktemp "${TMPDIR:-/tmp}/domiflist-$name.XXXXXX")
+    virsh domiflist "$name" | awk 'NF>=5 && $2 ~ /^(network|bridge|direct|ethernet)$/ {print $2"|"$3"|"$5}' > "$nics_file" || :
+    while IFS='|' read -r det_type det_src det_mac; do
+        [ -n "$det_type" ] || continue
+        total=$((total + 1))
+        [ "$det_src" = "$keep" ] || business=$((business + 1))
+    done < "$nics_file"
+    if [ "$business" -eq 0 ]; then
+        rm -f -- "$nics_file"
+        echo "[ok] $name already isolated (no NIC outside '$keep' to detach)"
+        return 0
+    fi
+    if [ "$business" -eq "$total" ]; then
+        rm -f -- "$nics_file"
+        die "isolation would detach every NIC of '$name' (source '$keep' not found among its NICs) - keep one reachable via --keep <source>"
+    fi
+    # 动手前先打快照：失败就不动网卡（快照随磁盘走，事后可回滚到隔离前状态）
+    local tag
+    tag="iso-$(date +%Y%m%d-%H%M%S)"
+    virsh snapshot-create-as "$name" "$tag" "pre-isolate snapshot (kvm-setup.sh v$VERSION)" \
+        || die "pre-isolate snapshot failed for $name, VM left untouched"
+    echo "[ok] pre-isolate snapshot '$tag' created for $name"
+    # 运行中的 VM 同时卸 live 与持久配置（重启后业务网不再回来）；关机的只卸配置
+    local state live_flags=""
+    state=$(virsh domstate "$name" 2>&1 || :)
+    if [ "$state" = "running" ]; then live_flags="--live"; fi
+    while IFS='|' read -r det_type det_src det_mac; do
+        [ -n "$det_type" ] || continue
+        [ "$det_src" = "$keep" ] && continue
+        # shellcheck disable=SC2086
+        virsh detach-interface "$name" --type "$det_type" --mac "$det_mac" $live_flags --config \
+            || echo "[warn] detach failed for $det_mac ($det_type/$det_src) - check virsh domiflist manually"
+    done < "$nics_file"
+    rm -f -- "$nics_file"
+    echo "[ok] isolated $name: detached $business NIC(s), kept $((total - business)) on '$keep'"
+    echo "     verify: virsh domiflist $name ; snapshot: sudo bash $0 snapshot-list $name"
+}
+
+# ---------- forensics：取证包（S5 事件响应） ----------
+# 宿主机侧采集 virsh dumpxml / domiflist / 快照列表；guest 侧经 ssh（BatchMode，key
+# 认证；ssh 到不了就失败并把宿主机侧现场留在临时目录）采集只读现场：
+# 进程 / 连接 / cron / timers / units / authorized_keys / /etc /usr/bin /tmp 最近改动。
+# 打包落 outdir（默认 $VM_DIR）并 chmod 600 —— 事件期间证据不出宿主机，离线分析。
+do_forensics() {
+    need_root "$@"
+    need_cmd virsh
+    local name="${1:-}" target="${2:-}" outdir="${3:-$VM_DIR}"
+    [ -n "$name" ] && [ -n "$target" ] || die "usage: forensics <name> <user@vm-ip> [outdir]"
+    virsh dominfo "$name" 2>&1 | grep -q "^Id:" || die "VM not found: $name"
+    [ -d "$outdir" ] || die "output dir not found: $outdir (pass the VM disk dir or create it)"
+    [ -n "$(command -v ssh)" ] || die "ssh not found on this host"
+    local ts work tarball
+    ts=$(date +%Y%m%d-%H%M%S)
+    work=$(mktemp -d "${TMPDIR:-/tmp}/forensics-$name.XXXXXX")
+    tarball="$outdir/forensics-$name-$ts.tar.gz"
+    # 宿主机侧：virsh 失败不中断取证（有多少收多少）
+    virsh dumpxml "$name" > "$work/host-virsh-dumpxml.txt" || :
+    virsh domiflist "$name" > "$work/host-virsh-domiflist.txt" || :
+    virsh snapshot-list "$name" > "$work/host-virsh-snapshots.txt" || :
+    printf '%s\n' "$ts" > "$work/host-collected-at.txt"
+    # guest 侧：只读采集脚本喂给 ssh bash -s，正文回传。guest 里的命令不写任何东西；
+    # 最后 exit 0：个别命令缺失/失败不影响整体退出码（分节内容缺了看得出来）
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" bash -s \
+        > "$work/guest-collect.txt" 2> "$work/guest-collect.err" <<'GUEST'
+echo "=== basic ==="
+hostname
+date -u
+uname -a
+uptime
+echo "=== network ==="
+ip -br addr || ip addr
+ip route
+echo "=== processes ==="
+ps auxf
+echo "=== connections ==="
+ss -tunap
+ss -s
+echo "=== cron ==="
+crontab -l
+cat /etc/crontab
+ls -la /etc/cron.d /etc/cron.daily /etc/cron.hourly
+cat /etc/cron.d/* 2>&1
+ls -la /var/spool/cron /var/spool/cron/crontabs
+echo "=== timers ==="
+systemctl list-timers --all --no-pager
+echo "=== units (services) ==="
+systemctl list-units --type=service --all --no-pager
+ls -la /etc/systemd/system /etc/systemd/system/multi-user.target.wants
+echo "=== authorized_keys ==="
+cat /root/.ssh/authorized_keys
+cat /home/*/.ssh/authorized_keys
+echo "=== recent changes (7d): /etc /usr/bin ==="
+find /etc /usr/bin -xdev -mtime -7 -ls
+echo "=== recent changes (7d): /tmp ==="
+ls -la /tmp
+find /tmp -xdev -mtime -7 -ls
+echo "=== logins (last) ==="
+last -aF -n 50
+exit 0
+GUEST
+    then
+        die "guest collection failed over ssh ($target) - key auth from this host to the VM required; host-side artifacts kept in $work"
+    fi
+    tar -czf "$tarball" -C "$work" .
+    chmod 600 "$tarball"
+    rm -rf -- "$work"
+    echo "[ok] forensics bundle: $tarball"
+    echo "     contents: host virsh xml/ifaces/snapshots + guest ps/conn/cron/timers/units/keys/recent-changes"
+    echo "     copy it OFF this host before further actions; analyze offline"
+}
+
 # ---------- clone：全量克隆（virt-clone；源 VM 必须关机） ----------
 do_clone() {
     need_root "$@"
@@ -3490,6 +3644,8 @@ main() {
         snapshot-list) do_snapshot_list "$@" ;;
         snapshot-restore) do_snapshot_restore "$@" ;;
         snapshot-delete) do_snapshot_delete "$@" ;;
+        isolate)  do_isolate "$@" ;;
+        forensics) do_forensics "$@" ;;
         clone)    do_clone "$@" ;;
         cache-list)   do_cache_list "$@" ;;
         cache-delete) do_cache_delete "$@" ;;

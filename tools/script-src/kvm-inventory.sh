@@ -126,6 +126,15 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-list <name>         list snapshots of a VM
   snapshot-restore <name> <tag> [-y]   revert VM to a snapshot (changes since are LOST)
   snapshot-delete <name> <tag>         delete a snapshot
+  isolate <name> [-y] [--keep SRC]     incident response: snapshot first, then detach
+                       every NIC whose source is not SRC (default: NAT 'default');
+                       refuses to detach every NIC (keep one reachable via --keep);
+                       idempotent when there is nothing to detach
+  forensics <name> <user@vm-ip> [outdir]
+                       read-only evidence bundle (tar.gz, 0600, in VM_DIR):
+                       host-side virsh dumpxml/domiflist/snapshot-list + guest-side
+                       ps/connections/cron/timers/units/authorized_keys/recent
+                       changes (/etc /usr/bin /tmp, 7d) via ssh key auth (BatchMode)
   clone <src> -n <new> [-y]    full disk clone of a shut-off VM (virt-clone)
   autostart <name> on|off   control auto-start at host boot
   resize <name> [-m MB] [-c N] [--disk +20G|-s 40G]

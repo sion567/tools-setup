@@ -19,7 +19,7 @@ SCRIPTS="$ROOT/scripts"
 PRODUCT_OF_DEB="setup-deb.sh"
 PRODUCT_OF_RHEL="setup-rhel.sh"
 PRODUCT_OF_KVM="kvm-setup.sh"
-ALL_SCRIPTS="setup-ip.sh setup-time.sh setup-proxy.sh setup-deb.sh setup-rhel.sh kvm-setup.sh k8s-ops.sh gen-images.sh check-images.sh export-images.sh import-images.sh setup-registry.sh setup-registry-client.sh push-images.sh sync-images.sh"
+ALL_SCRIPTS="setup-ip.sh setup-time.sh setup-proxy.sh setup-deb.sh setup-rhel.sh kvm-setup.sh k8s-ops.sh gen-images.sh check-images.sh export-images.sh import-images.sh setup-registry.sh setup-registry-client.sh push-images.sh sync-images.sh redact.sh"
 EXPECTED_TRAP="trap -- 'on_error \$? \"\$BASH_COMMAND\" \"\$LINENO\"' ERR"
 
 ENABLED=()
@@ -107,10 +107,10 @@ assert_rc0() { # $1=说明 其余=命令
         assert_rc0 "$prod function set == fragment function set" cmp -s "$TMP_DIR/frag-fn-$t.txt" "$TMP_DIR/fn-$t.txt"
     done
     # 三份脚本与 setup-ip.sh 的函数定义数基线（单行函数也计入）
-    assert_eq 100 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 100 functions"
-    assert_eq 100 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 100 functions"
+    assert_eq 102 "$(func_names "$SCRIPTS/$PRODUCT_OF_DEB" | wc -l)" "setup-deb.sh has 102 functions"
+    assert_eq 102 "$(func_names "$SCRIPTS/$PRODUCT_OF_RHEL" | wc -l)" "setup-rhel.sh has 102 functions"
     if [ -f "$SRC/template-kvm.tpl" ]; then
-        assert_eq 131 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 131 functions"
+        assert_eq 133 "$(func_names "$SCRIPTS/$PRODUCT_OF_KVM" | wc -l)" "kvm-setup.sh has 133 functions"
     fi
 }
 
@@ -119,9 +119,9 @@ assert_rc0() { # $1=说明 其余=命令
     for t in "${ENABLED[@]}"; do
         prod="$(product_of "$t")"
         if [ "$t" = deb ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL HEARTBEAT_INTERVAL APT_INDEX_STAMP APT_INDEX_TTL DOCKER_APT_KEYRING DOCKER_APT_SOURCES K8S_APT_KEYRING K8S_APT_SOURCES LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN LOG_CMD_FAIL_PENDING LOG_CMD_FAIL_CMD LOG_CMD_FAIL_SITE LOG_CMD_FAIL_TRAPFN LOG_CMD_FAIL_TRAPLINE LOG_FAIL_CMD LOG_FAIL_LINE"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CNI_FLANNEL_TAG CNI_FLANNEL_SHA256 CNI_CALICO_TAG CNI_CALICO_SHA256 CALICO_URL HEARTBEAT_INTERVAL APT_INDEX_STAMP APT_INDEX_TTL DOCKER_APT_KEYRING DOCKER_APT_SOURCES K8S_APT_KEYRING K8S_APT_SOURCES LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN LOG_CMD_FAIL_PENDING LOG_CMD_FAIL_CMD LOG_CMD_FAIL_SITE LOG_CMD_FAIL_TRAPFN LOG_CMD_FAIL_TRAPLINE LOG_FAIL_CMD LOG_FAIL_LINE"
         elif [ "$t" = rhel ]; then
-            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL PKG_INDEX_STAMP PKG_INDEX_TTL K8S_YUM_REPO LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN LOG_CMD_FAIL_PENDING LOG_CMD_FAIL_CMD LOG_CMD_FAIL_SITE LOG_CMD_FAIL_TRAPFN LOG_CMD_FAIL_TRAPLINE LOG_FAIL_CMD LOG_FAIL_LINE"
+            vars="K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CNI_FLANNEL_TAG CNI_FLANNEL_SHA256 CNI_CALICO_TAG CNI_CALICO_SHA256 CALICO_URL PKG_INDEX_STAMP PKG_INDEX_TTL K8S_YUM_REPO LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN LOG_CMD_FAIL_PENDING LOG_CMD_FAIL_CMD LOG_CMD_FAIL_SITE LOG_CMD_FAIL_TRAPFN LOG_CMD_FAIL_TRAPLINE LOG_FAIL_CMD LOG_FAIL_LINE"
         else
             vars="TS BACKUP_DIR APP_DIR DEFAULT_OS_VARIANT IMG_BASE_TUNA IMG_BASE_NJU IMG_BASE_ALIYUN KVM_ENV_PROXY_FILE VM_DIR OS_RELEASE_FILE STDIN_SECRET_PREFIX RESULT_BEGIN RESULT_END INV_BEGIN STORAGE_BEGIN BRIDGES_BEGIN OSIDS_BEGIN SECTIONS_END SYSFS_NET NET_GUARD_UNIT NET_GUARD_DIR NET_GUARD NET_GUARD_SECS NET_GUARD_EXPORT_FNS NET_GUARD_EXPORT_VARS OSLIST_FILTER OSDB_MIN_FEDORA OSDB_RELEASE LOG_DIR LOG_NAME LOG_FILE LOG_EVT LOG_START LOG_PID LOG_HB_PID LOG_AT_EXIT LOG_DIAG_DOMAIN LOG_CMD_FAIL_PENDING LOG_CMD_FAIL_CMD LOG_CMD_FAIL_SITE LOG_CMD_FAIL_TRAPFN LOG_CMD_FAIL_TRAPLINE LOG_FAIL_CMD LOG_FAIL_LINE"
         fi
@@ -209,7 +209,7 @@ assert_rc0() { # $1=说明 其余=命令
         assert_eq 0 "$count" "VERSION not defined in fragment $(basename "$f")"
     done
     local v
-    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CALICO_URL LOG_DIR; do
+    for v in K8S_SERIES_DEFAULT PAUSE_IMAGE IMAGE_REPO ENV_PROXY_FILE CNI_URL CNI_FLANNEL_TAG CNI_FLANNEL_SHA256 CNI_CALICO_TAG CNI_CALICO_SHA256 CALICO_URL LOG_DIR; do
         count="$(grep -rc "^$v=" "$SRC"/template-*.tpl "$SRC"/*.sh | awk -F: '{s+=$2} END{print s+0}')"
         assert_eq 1 "$count" "$v defined exactly once across templates and fragments"
     done

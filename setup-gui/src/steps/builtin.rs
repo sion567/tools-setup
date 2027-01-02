@@ -148,6 +148,8 @@ pub fn is_session_only_step(id: &str) -> bool {
             | "kvm-snapshot-list"
             | "kvm-snapshot-restore"
             | "kvm-snapshot-delete"
+            | "kvm-isolate"
+            | "kvm-forensics"
     )
 }
 
@@ -2388,6 +2390,31 @@ netplan 与 NetworkManager 两条路径都有".into();
         ParamDef::text("name", "VM 名称", "", None, true),
         ParamDef::text("tag", "快照 tag", "", None, true),
     ];
+
+    // S5 事件响应：一键隔离（先快照、断业务网保管理网）与取证包（只读采集离线打包）
+    let mut isolate = kvm_base("kvm-isolate", "一键隔离 VM", 85);
+    isolate.template = "bash {script} isolate {name} -y {keep}".into();
+    isolate.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("keep", "保留的网卡源", "default", None, false)
+            .with_help("默认保留 NAT default（跳板链经宿主机到 VM 的 NAT IP）；\
+                管理路径挂在桥接上时填 br0"),
+    ];
+    isolate.danger = Danger::Warn;
+    isolate.description = "事件响应：先打 pre-isolate 快照，再卸掉源不是 keep 的全部网卡\
+        （运行中 live+config，关机仅 config）；会把网卡卸光的配置被拒绝；无可卸网卡时幂等".into();
+
+    let mut forensics = kvm_base("kvm-forensics", "VM 取证包", 86);
+    forensics.template = "bash {script} forensics {name} {target}".into();
+    forensics.params = vec![
+        ParamDef::text("name", "VM 名称", "", None, true),
+        ParamDef::text("target", "guest SSH 地址", "", None, true)
+            .with_help("user@VM-IP（如 root@192.168.122.10）；宿主机需有到该 VM 的 SSH key"),
+    ];
+    forensics.danger = Danger::Warn;
+    forensics.description = "只读取证打包（tar.gz 0600，落在 VM 磁盘目录）：宿主机侧 virsh \
+        dumpxml/网卡/快照 + guest 侧进程/连接/cron/timers/units/authorized_keys/最近 7 天改动\
+        （ssh BatchMode 到不了则只留宿主机侧现场）。取证先于处置，分析离线做".into();
 
     let mut clone = kvm_base("kvm-clone", "克隆 VM", 84);
     clone.template = "bash {script} clone {src} -n {dst} -y".into();

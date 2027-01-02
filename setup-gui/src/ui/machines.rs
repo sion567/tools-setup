@@ -191,6 +191,8 @@ pub(crate) fn side_panel(app: &mut App, root: &mut egui::Ui) {
                         body: "将执行：pkill -f \"netplan try\"；rm /run/netplan/netplan-try.ready；netplan apply\n执行后自动复验 ip -br addr。".into(),
                         yes_label: "清理".into(),
                         action: crate::app::ConfirmAction::CleanLockOnly(sel.clone()),
+                        gate: None,
+                        gate_input: String::new(),
                     });
                 }
             });
@@ -334,6 +336,8 @@ fn machine_row(
                         m.name
                     ),
                     yes_label: "重启".into(),
+                    gate: Some(crate::app::ConfirmGate::MachinePassword(m.id.clone())),
+                    gate_input: String::new(),
                     action: crate::app::ConfirmAction::Reboot {
                         machine_id: m.id.clone(),
                     },
@@ -357,6 +361,8 @@ fn machine_row(
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", m.display()),
                 yes_label: "移除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(m.id.clone()),
+                gate: None,
+                gate_input: String::new(),
             });
         }
     });
@@ -473,6 +479,8 @@ fn render_machine_child(
                 body: format!("将从列表移除 {}（不影响远程机器本身）。", c.display()),
                 yes_label: "移除".into(),
                 action: crate::app::ConfirmAction::DeleteMachine(c.id.clone()),
+                gate: None,
+                gate_input: String::new(),
             });
         }
     });

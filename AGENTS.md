@@ -6,7 +6,7 @@
 
 ## 目录与职责
 
-- `scripts/`：扁平存放 16 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
+- `scripts/`：扁平存放 17 个脚本 + `README.md`（无 GUI 时的离线安装手册，含镜像备份/私服详解）+ `images.txt.example`
   （`images.txt` 由 `gen-images.sh` / GUI 现场生成，不入库）；目录内只有 `__tests__/` 一个子目录。
 - `scripts/setup-deb.sh` / `scripts/setup-rhel.sh` / `scripts/kvm-setup.sh`：**生成物，勿手改**。
   源片段在 `tools/script-src/`（`common.sh` + 家族片段 + 模板），改完跑 `bash tools/gen-setup.sh`，
@@ -14,7 +14,7 @@
 - `scripts/k8s-ops.sh`、`scripts/setup-ip.sh`、`scripts/setup-time.sh`、
   `scripts/setup-proxy.sh`、`scripts/setup-registry*.sh`、`scripts/setup-security.sh`：独立运维脚本。
 - `setup-gui/`：GUI 源码。**脚本内嵌到 exe 里分发**，只改 `scripts/` 不重建 GUI，远端机器拿不到新脚本。
-- `scripts/__tests__/`：30 套 Bats 桩测试（`*.bats`，551 用例，其中 15 条 `skip`，不碰系统、不联网）。
+- `scripts/__tests__/`：31 套 Bats 桩测试（`*.bats`，571 用例，其中 15 条 `skip`，不碰系统、不联网）。
   入口 `bash scripts/__tests__/run.sh [关键字] [--filter <用例名正则>]`（无参数并行跑全部，带关键字串行过滤）；
   公共桩/断言在 `lib.sh` 与 `bats-helper.sh`（假 `command -v` 表、PATH 桩、全局 no-op `sleep` 桩、
   `run_fn` → `OUT`/`ERR`/`RC`）。需要 WSL/Linux 的 bats（基线 1.11.1），全量约 20 秒，以 WSL 结果为准；
@@ -46,7 +46,11 @@
   （0101 的 `resolve_series_version` 就是这么漏过去的）。新写的用例跑不出红，说明它没测到东西。
 - 改完脚本至少跑：`bash -n scripts/<file>.sh` + `bash scripts/__tests__/run.sh <关键字>`；
   交付前跑 `bash tools/shellcheck.sh`（基线 0 error / 0 warning，新增告警为回归）、
-  `bash tools/log-gaps.sh --check`（日志缺口棘轮，坏的指标不许升、好的不许降）与 WSL 全量：
+  `bash tools/log-gaps.sh --check`（日志缺口棘轮，坏的指标不许升、好的不许降）、
+  `bash tools/contract-tests.sh`（§9 契约测试：真发行版上验证 dnf 的 exclude 绕过/列表升序/
+  dnf5 代际差异三条契约，`--setup-repo --series v1.37` 可临时建带 exclude= 的 repo，
+  验收矩阵三台 dnf 机各跑一遍；2027-01-02 拍板**条件强制**——动 dnf 查询/`excl_flags`/
+  repo 文件生成的改动必跑，其余改动只提醒）与 WSL 全量：
   `wsl -d Debian -- bash -lc 'cd /mnt/e/workspace/tools-setup && bash scripts/__tests__/run.sh'`
   （ShellCheck/bats 需 WSL/Linux，路径按本机调整）。涉及 GUI 逻辑再跑 Rust 测试；
   **动了 dnf/apt 查询、包管理器旗标或家族探测的，再到对应的真发行版上跑一遍**（本机 WSL：
@@ -75,6 +79,7 @@
 | `setup-deb.sh` / `setup-rhel.sh` / `kvm-setup.sh`（**生成物，勿手改**） | `tools/script-src/` 对应片段或 `template-*.tpl` | `gen-setup.sh` → `gen-parity` → 对应套件 → 重建 GUI |
 | 其余 12 个独立 `.sh` | 直接改 `scripts/xxx.sh` | `bash -n` → 对应套件 → 重建 GUI |
 | 生成器 / 测试 / `scripts/README.md` | 直接改对应文件 | `gen-parity`（或对应套件） |
+| dnf 查询 / `dnf_major`·`excl_flags`·`dnf_excl` / repo 文件生成（2027-01-02 拍板：条件强制） | 对应片段或脚本 | 上述流程之外，**必跑** `bash tools/contract-tests.sh --setup-repo --series v1.37`（真发行版 root，验收矩阵三台 dnf 机各一遍） |
 
 生成物流程展开（`gen-setup.sh [deb rhel kvm] [--out DIR]`，不带目标时生成全部已启用目标；Windows 可直接双击 `tools/gen-setup.bat`，或让 `cargo build` 经 `setup-gui/build.rs` 自动生成）：
 
@@ -160,8 +165,10 @@ cd setup-gui && cargo test && cargo build --release   # 脚本内嵌进 exe，�
 - 不要臆造国内镜像仓库名。`docker.io/flannelcn/flannel*` 在 Docker Hub 根本不存在，
   导致 Pod `Init:ImagePullBackOff`。镜像重写后要用可核对的官方仓库/tag（如
   `docker.io/flannel/flannel`、`docker.io/flannel/flannel-cni-plugin`），必要时查 Hub API。
-- flannel 清单来自 `master`（会变）：注意多源回退、CIDR 改写、镜像域名两代
-  (`rancher/mirrored-*`、`ghcr.io/flannel-io/*`)，失配要 `[warn]`。
+- flannel 清单**已钉 release tag + SHA256 校验**（S4，2027-01-01）：`CNI_FLANNEL_TAG`/`CNI_FLANNEL_SHA256`
+  等常量在 `tools/script-src/common.sh`（flannel v0.29.0、calico v3.33.0），`do_cni` 下载后先
+  `verify_manifest_sha256` 再 sed 改写，哈希不匹配删清单拒 apply；**换 tag 必须同步更新哈希**（无哈希同样拒绝）。
+  多源回退、CIDR 改写、镜像域名两代 (`rancher/mirrored-*`、`ghcr.io/flannel-io/*`) 照旧，失配要 `[warn]`。
 - 新版 flannel 清单移除了 install-cni 头容器：`/opt/cni/bin` 要单独装（`cni_binaries`：
   rhel 装 containernetworking-plugins 后复制 `/usr/libexec/cni/*`，deb 装 kubernetes-cni
   直落 /opt/cni/bin）。缺失会让所有非 hostNetwork Pod 卡 `ContainerCreating`

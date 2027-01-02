@@ -43,7 +43,7 @@ _code_lines() { # $@=文件
         assert_eq 'if [ -z "${BASH_VERSION:-}" ]; then
   exec bash "$0" "$@"' "$(grep -A1 "^$guard\$" "$f")" "$(basename "$f"): guard and exec lines"
     done
-    assert_eq 16 "$n" "all 16 scripts carry the guard"
+    assert_eq 17 "$n" "all 17 scripts carry the guard"
 }
 
 # P2 的验收：用 dash 调用时自动改用 bash 重跑，输出用法而不是语法错误。

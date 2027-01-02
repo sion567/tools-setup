@@ -982,6 +982,8 @@ pub(crate) fn request_run(app: &mut App, machine_id: &str, step_id: &str) {
                     machine_id: machine_id.to_string(),
                     step_id: step_id.to_string(),
                 },
+                gate: None,
+                gate_input: String::new(),
             });
         }
         Danger::Destructive => {
@@ -996,6 +998,8 @@ pub(crate) fn request_run(app: &mut App, machine_id: &str, step_id: &str) {
                 title: format!("! {}", step.title),
                 body,
                 yes_label: "确认执行".into(),
+                gate: Some(crate::app::ConfirmGate::MachinePassword(machine_id.to_string())),
+                gate_input: String::new(),
                 action: crate::app::ConfirmAction::RunStep {
                     machine_id: machine_id.to_string(),
                     step_id: step_id.to_string(),

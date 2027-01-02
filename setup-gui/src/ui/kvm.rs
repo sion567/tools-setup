@@ -967,6 +967,8 @@ pub(crate) fn render(app: &mut App, ui: &mut egui::Ui) {
                                 body: format!("将从列表移除 {name}（不影响远程机器本身）。"),
                                 yes_label: "移除".into(),
                                 action: crate::app::ConfirmAction::DeleteMachine(sel.clone()),
+                                gate: None,
+                                gate_input: String::new(),
                             });
                         }
                     });
@@ -1204,6 +1206,8 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                 action: crate::app::ConfirmAction::CleanupStaleVmMachines(
                     machine_sel.to_string(),
                 ),
+                gate: None,
+                gate_input: String::new(),
             });
         }
         ui.label(egui::RichText::new("NAT 网段（默认 192.168.122.x）只能从宿主机访问，可用「修改 NAT 网段」步骤调整；桥接 VM 的 IP 可直接进内网").weak());
@@ -1341,6 +1345,42 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                 set_step_param(app, &mid, "kvm-snapshot", "tag", "");
                                 app.launch_step(&mid, "kvm-snapshot");
                             }
+                            if ui
+                                .small_button("隔离")
+                                .on_hover_text("事件响应：先打 pre-isolate 快照，再断业务网\
+                                    （保留 NAT default 管理网）；管理网在桥接上时用卡片改 keep=br0")
+                                .clicked()
+                            {
+                                set_step_param(app, &mid, "kvm-isolate", "name", &vm.name);
+                                set_step_param(app, &mid, "kvm-isolate", "keep", "default");
+                                app.confirm = Some(crate::app::ConfirmDialog {
+                                    title: format!("隔离虚拟机 {}", vm.name),
+                                    body: format!(
+                                        "将给「{}」打 pre-isolate 快照，然后卸掉所有源不是 default（NAT）的网卡：\
+                                         业务网断开、管理网保留。\n执行：kvm-setup.sh isolate {} -y",
+                                        vm.name, vm.name
+                                    ),
+                                    yes_label: "确认隔离".into(),
+                                    gate: Some(crate::app::ConfirmGate::MachinePassword(mid.clone())),
+                                    gate_input: String::new(),
+                                    action: crate::app::ConfirmAction::RunStep {
+                                        machine_id: mid.clone(),
+                                        step_id: "kvm-isolate".into(),
+                                    },
+                                });
+                            }
+                            if ui
+                                .small_button("取证")
+                                .on_hover_text("只读取证包（tar.gz 0600，落在 VM 磁盘目录）：宿主机 virsh 现场 + \
+                                    guest 进程/连接/cron/timers/authorized_keys/最近改动；\
+                                    需宿主机到 VM 的 SSH key（目标默认 root@VM-IP，可在卡片改）")
+                                .clicked()
+                            {
+                                let target = format!("root@{}", plain_ip(&vm.ip));
+                                set_step_param(app, &mid, "kvm-forensics", "name", &vm.name);
+                                set_step_param(app, &mid, "kvm-forensics", "target", &target);
+                                app.launch_step(&mid, "kvm-forensics");
+                            }
                             if !running && ui
                                 .small_button("克隆")
                                 .on_hover_text("从该 VM 全量克隆出新 VM（关机状态才能克隆）")
@@ -1368,6 +1408,8 @@ fn inventory_section(app: &mut App, ui: &mut egui::Ui, machine_sel: &str) {
                                         vm.name, vm.name
                                     ),
                                     yes_label: "确认删除".into(),
+                                    gate: Some(crate::app::ConfirmGate::MachinePassword(mid.clone())),
+                                    gate_input: String::new(),
                                     action: crate::app::ConfirmAction::RunStep {
                                         machine_id: mid.clone(),
                                         step_id: "kvm-destroy".into(),

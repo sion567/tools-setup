@@ -1098,7 +1098,26 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
 }
 
 fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
-    let Some(dlg) = app.confirm.take() else { return };
+    let Some(mut dlg) = app.confirm.take() else { return };
+    // S3 带外确认门：预取该机器记住的口令快照，逐帧判定 gate_ok
+    let (has_gate, stored, gate_ok) = match &dlg.gate {
+        Some(crate::app::ConfirmGate::MachinePassword(mid)) => {
+            let stored = app
+                .state
+                .machine(&mid)
+                .and_then(|m| m.login_password())
+                .unwrap_or("")
+                .to_string();
+            let ok = if stored.is_empty() {
+                // 机器没存口令：退化为「输入任意 ≥6 字符」（人工在场确认）
+                dlg.gate_input.chars().count() >= 6
+            } else {
+                dlg.gate_input == stored
+            };
+            (true, stored, ok)
+        }
+        None => (false, String::new(), true),
+    };
     let mut open = true;
     let mut yes = false;
     let mut cancel = false;
@@ -1108,9 +1127,32 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
         .collapsible(false)
         .show(ctx, |ui| {
             ui.label(dlg.body.clone());
+            if has_gate {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("带外确认：");
+                    let hint = if stored.is_empty() {
+                        "机器未保存登录口令：输入任意 6 位以上内容确认"
+                    } else {
+                        "再输一遍该机器的登录口令"
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.gate_input)
+                            .password(true)
+                            .hint_text(hint)
+                            .desired_width(220.0),
+                    );
+                });
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(egui::RichText::new(dlg.yes_label.as_str()).strong()).clicked() {
+                if ui
+                    .add_enabled(
+                        gate_ok,
+                        egui::Button::new(egui::RichText::new(dlg.yes_label.as_str()).strong()),
+                    )
+                    .clicked()
+                {
                     yes = true;
                 }
                 if ui.button("取消").clicked() {

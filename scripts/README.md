@@ -14,7 +14,7 @@
 | `setup-proxy.sh` | 客户端接入 3proxy，配置 apt/dnf/环境变量/docker 代理 |
 | `setup-deb.sh` | Debian/Ubuntu 系：apt 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
 | `setup-rhel.sh` | RHEL 系（Rocky/Alma/Fedora）：dnf 换源、Docker、Kubernetes、containerd、init/cni/join/status/reset |
-| `kvm-setup.sh` | KVM 宿主机安装、桥接、云镜像创建、VM 生命周期、快照/克隆、inventory/oslist |
+| `kvm-setup.sh` | KVM 宿主机安装、桥接、云镜像创建、VM 生命周期、快照/克隆、inventory/oslist；事件响应 `isolate`（先快照、断业务网保管理网）与 `forensics`（宿主机 + guest 只读取证包） |
 | `k8s-ops.sh` | 与发行版无关的 K8s day-2 运维：巡检、Pod/日志、drain、etcd 备份恢复、证书、升级 |
 | `gen-images.sh` | 生成本机全量镜像清单 `images.txt`（供备份/推私服消费） |
 | `check-images.sh` | 预筛 containerd image store 下 `docker save` 会产出坏包的镜像 |
@@ -24,6 +24,7 @@
 | `setup-registry-client.sh` | 各机器配置 daemon.json 与 containerd hosts.toml 接入私服，含 `probe` 探测 |
 | `push-images.sh` | 本机已有镜像直接打 tag + push 到私服 |
 | `sync-images.sh` | skopeo 一步入私服：本机直推 / 仓到仓补拉 / ssh 反向收集 |
+| `redact.sh` | 日志脱敏（离线、免 root）：外发前打码代理口令 / token / IP（稳定占位），原文件不动 |
 
 数据模板：`images.txt.example`（复制为 `images.txt` 后按一行一个 `镜像名:标签` 填写；`images.txt` 不入库，由 `gen-images.sh` 或 GUI 现场生成）。
 
@@ -71,6 +72,17 @@ sudo bash kvm-setup.sh check
 sudo bash kvm-setup.sh install
 sudo bash kvm-setup.sh bridge -i ens33
 sudo bash kvm-setup.sh create -n vm1 --cloud
+
+# 8. 事件响应（S5）：疑似失陷的 VM 先隔离、再取证
+sudo bash kvm-setup.sh isolate vm1 -y            # 先打 pre-isolate 快照，再卸掉非 NAT 的业务网卡
+                                                 # （管理网在桥接上时加 --keep br0；会把网卡卸光的配置被拒绝）
+sudo bash kvm-setup.sh forensics vm1 root@192.168.122.10
+                                                 # 宿主机 virsh 现场 + guest 进程/连接/cron/timers/keys/最近改动
+                                                 # 打包落 /var/lib/libvirt/images（0600），离线分析
+
+# 9. 日志外发（含发给 AI 助手）前先脱敏（S6，离线工具、原文件不动）
+bash redact.sh /var/log/linux-setup/k8s-ops-*.log -o /tmp/out
+bash redact.sh - < some.log > clean.log          # stdin -> stdout（管道用法）
 ```
 
 各脚本的完整子命令与参数见 `sudo bash <脚本>.sh help`；`setup-ip.sh` / `setup-time.sh` / `setup-proxy.sh` 支持 `-n` 试运行或 `status` 只读查看，改动网络前建议先试。
@@ -423,6 +435,18 @@ sudo bash setup-security.sh status
   搭配 `k8s-ops.sh harden` 与 `k8s-ops.sh status` 的安全基线段一起验收。
 - `setup-security.sh status` 与 `k8s-ops.sh status` 都会报 `security updates : N pending`（apt security pocket /
   dnf `--security`；dnf4/dnf5 都用 `check-upgrade --security`）。
+- CNI 清单钉 release tag + SHA256 校验（S4）：flannel v0.29.0 / calico v3.33.0，常量在 `tools/script-src/common.sh`
+  （`CNI_FLANNEL_TAG`/`CNI_FLANNEL_SHA256`/`CNI_CALICO_*`），`do_cni` 下载后先 `verify_manifest_sha256` 再改写，
+  哈希不匹配删清单拒绝 apply。**换 tag 必须同步更新 SHA256**（无哈希同样拒绝）；三个下载源对同一 tag
+  服务相同字节。测试用 `CNI_SHA256_FLANNEL`/`CNI_SHA256_CALICO` 环境变量覆盖（bats 桩用）。
+- `redact.sh` 脱敏规则（S6）：`Authorization: Bearer <token>`、`scheme://user:pass@host`、
+  `password/passwd/pass/token/secret/api_key/private-key [=:] 值`、IPv4 → `<ip1>/<ip2>` 稳定占位
+  （同一 IP 同一占位；127.0.0.1/0.0.0.0 保留）。默认不落运行日志（LOG_DIR 置空，stdout 纯净）。
+- `kvm-setup.sh isolate`（S5）：先 `snapshot-create-as iso-<时间戳>`（失败不动网卡）→ 卸掉源不是
+  `--keep`（默认 `default` = NAT 管理网）的全部网卡（运行中 `--live --config`，关机仅 `--config`）；
+  keep 的源找不到、会把网卡卸光时直接拒绝；无可卸网卡时幂等 `[ok] ... already isolated`。
+- `kvm-setup.sh forensics`（S5）：宿主机 virsh dumpxml/domiflist/快照列表 + guest 侧 ssh（BatchMode，
+  key 认证；连不上则只留宿主机侧现场并报错）只读采集，tar.gz 落 outdir（默认 `$VM_DIR`）chmod 600。
 - deb 系 PAM 走 pam-configs profile（`/usr/share/pam-configs/setup-security-*`）+ `pam-auth-update --package`，
   手改 common-* 会被重建冲掉；RHEL 系 faillock 走 `authselect enable-feature with-faillock`，
   pwhistory 直插当前栈文件（下次 `authselect apply-changes` 会冲掉，重跑本命令恢复）。

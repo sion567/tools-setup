@@ -1472,3 +1472,167 @@ EOF
     assert_contains "[chg] nmcli add bridge br0 -> rc=0" "$OUT" "bridge creation is recorded"
     assert_contains "[chg] nmcli up br0 -> rc=0" "$OUT" "bridge activation is recorded"
 }
+
+# ---------- isolate：一键隔离（S5 事件响应） ----------
+
+# isolate 共用桩：vm1 运行中、vm2 已关机；网卡布局由 $TMP_DIR/domiflist.fixture 控制
+_isolate_stubs() { # 可选参数：覆盖 vm2 的 domiflist 正文；默认两块网卡（NAT + 桥接）
+    cat > "$TMP_DIR/domiflist.fixture" <<'EOF'
+ Interface   Type      Source        Model       MAC
+-------------------------------------------------------------
+ vnet0       network   default       virtio      52:54:00:aa:bb:01
+ vnet1       bridge    br0           virtio      52:54:00:aa:bb:02
+EOF
+    if [ -n "${1:-}" ]; then printf '%s\n' "$1" > "$TMP_DIR/domiflist.fixture"; fi
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1 $2" in
+  "dominfo vm1"|"dominfo vm2") printf 'Id: 1\nName: %s\nState: running\n' "$2" ;;
+  "domstate vm1") echo running ;;
+  "domstate vm2") echo "shut off" ;;
+  "domiflist vm1"|"domiflist vm2") cat "$TMP_DIR/domiflist.fixture" ;;
+  "snapshot-create-as"*) exit 0 ;;
+  "detach-interface"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+}
+
+@test "t_isolate_snapshots_first_then_detaches_business_nics" {
+    _isolate_stubs
+    run_fn do_isolate vm1 -y
+    assert_eq 0 "$RC" "rc 0"
+    # 快照在卸网卡之前（动手前先留现场）
+    assert_eq 1 "$(grep -c '^snapshot-create-as vm1 iso-' "$TMP_DIR/virsh.log")" "先打 pre-isolate 快照"
+    assert_eq 1 "$(grep -c '^detach-interface vm1 --type bridge --mac 52:54:00:aa:bb:02' "$TMP_DIR/virsh.log")" "卸业务网卡（按 MAC）"
+    # 运行中的 VM：live + config 都卸（重启后不再回来）
+    assert_eq 1 "$(grep -c 'detach-interface vm1.*--live --config' "$TMP_DIR/virsh.log")" "运行中同时卸 live 与持久配置"
+    # 管理网（NAT default）不动
+    assert_eq 0 "$(grep -c '52:54:00:aa:bb:01' "$TMP_DIR/virsh.log")" "NAT 管理网卡不动"
+    assert_contains "[ok] isolated vm1" "$OUT" "成功提示"
+}
+
+@test "t_isolate_shut_off_vm_detaches_config_only" {
+    _isolate_stubs
+    run_fn do_isolate vm2 -y
+    assert_eq 0 "$RC" "rc 0"
+    assert_eq 1 "$(grep -c 'detach-interface vm2.*--config' "$TMP_DIR/virsh.log")" "关机 VM 只卸持久配置"
+    assert_eq 0 "$(grep -c 'detach-interface vm2.*--live' "$TMP_DIR/virsh.log")" "不传 --live"
+}
+
+@test "t_isolate_refuses_when_every_nic_would_go" {
+    # 只有桥接网卡：默认 keep=default 会一块不剩——必须拒绝，不给操作员留死局
+    _isolate_stubs ' vnet1       bridge    br0           virtio      52:54:00:aa:bb:02'
+    run_fn do_isolate vm1 -y
+    assert_eq 1 "$RC" "全部网卡都会被卸下 -> 拒绝"
+    assert_contains "would detach every NIC" "$ERR" "说明原因与 --keep 用法"
+    assert_eq 0 "$(grep -c 'detach-interface' "$TMP_DIR/virsh.log")" "没有卸任何网卡"
+    assert_eq 0 "$(grep -c 'snapshot-create-as' "$TMP_DIR/virsh.log")" "没动手就不打快照"
+}
+
+@test "t_isolate_idempotent_when_no_business_nic" {
+    _isolate_stubs ' vnet0       network   default       virtio      52:54:00:aa:bb:01'
+    run_fn do_isolate vm1 -y
+    assert_eq 0 "$RC" "rc 0（幂等）"
+    assert_contains "already isolated" "$OUT" "打 skipped 提示"
+    assert_eq 0 "$(grep -c 'detach-interface' "$TMP_DIR/virsh.log")" "无可卸网卡不重复动手"
+    assert_eq 0 "$(grep -c 'snapshot-create-as' "$TMP_DIR/virsh.log")" "不重复打快照"
+}
+
+@test "t_isolate_keep_option_and_confirmation" {
+    _isolate_stubs ' vnet1       bridge    br0           virtio      52:54:00:aa:bb:02'
+    # --keep br0：桥接当管理网，仍无业务网卡可卸 -> 幂等
+    run_fn do_isolate vm1 -y --keep br0
+    assert_eq 0 "$RC" "--keep br0 rc"
+    assert_contains "already isolated" "$OUT" "--keep 指定的源被保留"
+    assert_eq 0 "$(grep -c 'detach-interface' "$TMP_DIR/virsh.log")" "没有卸网卡"
+    # 非 -y 的非交互调用拒绝执行
+    _isolate_stubs
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_isolate vm1
+    assert_eq 1 "$RC" "非交互无 -y 拒绝"
+    assert_contains "Non-interactive: pass -y" "$ERR" "给出 -y 提示"
+    assert_eq 0 "$(grep -c 'snapshot-create-as\|detach-interface' "$TMP_DIR/virsh.log")" "拒绝时什么都没做"
+}
+
+@test "t_isolate_requires_existing_vm" {
+    _isolate_stubs
+    run_fn do_isolate nosuchvm -y
+    assert_eq 1 "$RC" "不存在的 VM 报错"
+    assert_contains "VM not found: nosuchvm" "$ERR" "说明原因"
+}
+
+# ---------- forensics：取证包（S5 事件响应） ----------
+
+_forensics_stubs() {
+    mkdir -p "$VM_DIR"
+    : > "$TMP_DIR/virsh.log"; : > "$TMP_DIR/ssh.log"
+    stub virsh <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$TMP_DIR/virsh.log"
+case "$1 $2" in
+  "dominfo vm1") printf 'Id: 1\nName: vm1\nState: running\n' ;;
+  "dumpxml vm1") echo "<domain type='kvm'><name>vm1</name></domain>" ;;
+  "domiflist vm1") echo " vnet0       network   default       virtio      52:54:00:aa:bb:01" ;;
+  "snapshot-list vm1") echo " snap-x" ;;
+  *) exit 1 ;;
+esac
+EOF
+    # ssh 桩：吐出预置的 guest 采集正文；SSH_FAIL=1 模拟连不上
+    stub ssh <<'EOF'
+#!/usr/bin/env bash
+echo "ssh $*" >> "$TMP_DIR/ssh.log"
+if [ -n "${SSH_FAIL:-}" ]; then exit 255; fi
+cat "$TMP_DIR/guest.fixture"
+EOF
+    cat > "$TMP_DIR/guest.fixture" <<'EOF'
+=== os ===
+Linux vm1 6.1.0
+=== ps ===
+    1 ?  Ss  /sbin/init
+=== conn ===
+ESTAB 192.168.122.10:22
+EOF
+}
+
+@test "t_forensics_bundles_host_and_guest_artifacts" {
+    _forensics_stubs
+    run_fn do_forensics vm1 root@192.168.122.10 "$VM_DIR"
+    assert_eq 0 "$RC" "rc 0"
+    # 宿主机侧三件套都采了
+    grep -q '^dumpxml vm1$' "$TMP_DIR/virsh.log" || { echo "  FAIL 未采 dumpxml" >&2; return 1; }
+    grep -q '^snapshot-list vm1$' "$TMP_DIR/virsh.log" || { echo "  FAIL 未采快照列表" >&2; return 1; }
+    # guest 侧走 ssh key 认证（BatchMode），目标是 user@ip
+    grep -q 'BatchMode=yes' "$TMP_DIR/ssh.log" || { echo "  FAIL 未用 BatchMode" >&2; return 1; }
+    grep -q 'root@192.168.122.10' "$TMP_DIR/ssh.log" || { echo "  FAIL 目标不对" >&2; return 1; }
+    # 包落在 $VM_DIR，权限 600，内容含宿主机与 guest 两部分
+    local tarball
+    tarball=$(printf '%s\n' "$OUT" | grep -o "$VM_DIR/forensics-vm1-[0-9-]*\.tar\.gz" | head -n1)
+    [ -n "$tarball" ] || { echo "  FAIL 输出里没有包路径" >&2; return 1; }
+    [ -f "$tarball" ] || { echo "  FAIL 包不存在: $tarball" >&2; return 1; }
+    assert_eq 1 "$(test -r "$tarball" && test ! -x "$tarball" && echo 1 || echo 0)" "包权限 600（不可执行）"
+    assert_eq 1 "$(tar -tzf "$tarball" | grep -c 'host-virsh-dumpxml.txt')" "宿主机 dumpxml 在包里"
+    assert_eq 1 "$(tar -tzf "$tarball" | grep -c 'guest-collect.txt')" "guest 采集正文在包里"
+}
+
+@test "t_forensics_guest_ssh_failure_reports_and_keeps_host_side" {
+    _forensics_stubs
+    export SSH_FAIL=1
+    run_fn do_forensics vm1 root@192.168.122.10 "$VM_DIR"
+    assert_eq 1 "$RC" "guest 采集失败 -> 非零"
+    assert_contains "guest collection failed" "$ERR" "说明是 guest 侧失败"
+    assert_contains "host-side artifacts kept" "$ERR" "宿主机侧现场保留（可另行取走）"
+}
+
+@test "t_forensics_requires_name_and_target" {
+    _forensics_stubs
+    run_fn do_forensics
+    assert_eq 1 "$RC" "缺参数报错"
+    assert_contains "usage: forensics <name> <user@vm-ip>" "$ERR" "给出用法"
+    run_fn do_forensics vm1
+    assert_eq 1 "$RC" "缺 guest 地址报错"
+    run_fn do_forensics nosuchvm root@127.0.0.1
+    assert_eq 1 "$RC" "不存在的 VM 报错"
+    assert_contains "VM not found: nosuchvm" "$ERR" "说明原因"
+}

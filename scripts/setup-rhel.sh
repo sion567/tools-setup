@@ -497,14 +497,51 @@ IMAGE_REPO="registry.aliyuncs.com/google_containers"
 # 从这里读代理注入 ctr 命令——不用会话里的环境变量（GUI 长连接是连接建立时的旧快照，
 # apply 之后不会刷新，见 setup-proxy.sh / AGENTS.md）
 ENV_PROXY_FILE="${ENV_PROXY_FILE:-/etc/environment}"
+# S4 供应链：CNI 清单钉 release tag + SHA256 校验，不跟 master（上游未验证的改动
+# 会被 kubectl apply 直接带进集群）。三个源（官方 raw / gitee / ghfast）对同一 tag
+# 服务相同字节，2027-01-01 实测哈希一致；换 tag 时必须同步更新哈希（verify_
+# manifest_sha256 发现无哈希会拒绝执行，见下面的函数）。
 # 顶层常量：保留供后续 CNI 安装与 gen-parity 名单校验
 # shellcheck disable=SC2034
-CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+CNI_URL="https://raw.githubusercontent.com/flannel-io/flannel/v0.29.0/Documentation/kube-flannel.yml"
+CNI_FLANNEL_TAG="v0.29.0"
+CNI_FLANNEL_SHA256="ce6648c9361be12c2fd9e6fc0d9bdce1905bc73d619bc8e8ff426737c6b29415"
 # 固定 tag 而非 master：清单随版本变，生产环境要可复现；v3.32 起 CALICO_IPV4POOL_CIDR
 # 块默认注释，do_cni 里做了放开+改网段的兼容处理
 # 跨片段常量：deb.sh / rhel.sh 的 do_cni 读取
 # shellcheck disable=SC2034
-CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml"
+CNI_CALICO_TAG="v3.33.0"
+CNI_CALICO_SHA256="2de8f47595fb9c41b3f47d7b767a1f8e72ecf84057af834738ff12689a234da5"
+CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/${CNI_CALICO_TAG}/manifests/calico.yaml"
+
+# 钉住哈希的读取口：环境变量 CNI_SHA256_FLANNEL / CNI_SHA256_CALICO 可覆盖
+# （bats 桩 curl 落盘的是测试夹具字节，测试把夹具哈希报进来——生产环境没有这两个
+# 环境变量，走钉住的常量；与 K8S_MANIFEST_TMP / APT_PROC_DIR 等测试接缝同款）
+cni_expected_sha256() { # $1=flannel|calico -> 哈希（未钉时输出空）
+    case $1 in
+        flannel) printf '%s' "${CNI_SHA256_FLANNEL:-$CNI_FLANNEL_SHA256}" ;;
+        calico)  printf '%s' "${CNI_SHA256_CALICO:-$CNI_CALICO_SHA256}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# CNI 清单校验：下载完成后、sed 改写前调用（改写会动字节，校验必须在前）。
+# 哈希不匹配 -> 删掉清单并 die；未钉哈希（维护者升 tag 忘了更新表）同样拒绝。
+verify_manifest_sha256() { # $1=清单文件 $2=flannel|calico
+    local f=$1 plugin=$2 expect actual
+    expect=$(cni_expected_sha256 "$plugin")
+    [ -n "$expect" ] \
+        || die "no SHA256 pinned for the $plugin manifest - pin one in common.sh before installing (supply chain)"
+    # 不写 command -v x >/dev/null 2>&1（log-gaps 的 swallow/full 指标）；[ -n "$(command -v ...)" ] 同义
+    [ -n "$(command -v sha256sum)" ] || die "sha256sum not found - cannot verify the $plugin manifest"
+    # sha256sum 失败（清单被并发删掉等）actual 为空，走下面的 mismatch 分支报错
+    actual=$(sha256sum "$f" | awk '{print $1}') || :
+    if [ "$actual" != "$expect" ]; then
+        log_try "remove tampered manifest" rm -f "$f"
+        die "manifest checksum mismatch for $plugin (expected $expect, got $actual) - \
+possible tampering or tag drift; manifest deleted, NOT applied"
+    fi
+}
 
 # ---------- 包索引刷新 stamp（deb/rhel 公共） ----------
 # GUI 远端执行是「每个操作一次独立脚本运行」：进程内的新鲜标记活不过单次运行，
@@ -2613,10 +2650,11 @@ do_cni() {
         f="${K8S_MANIFEST_TMP:-/tmp}/kube-flannel.yml"
         # 多源回退：企业代理对 raw.githubusercontent.com 常超时/白名单拦截，
         # 依次试 官方源(走代理) → gitee 镜像(直连) → ghproxy 加速(直连)
+        # 三个源都钉 CNI_FLANNEL_TAG（S4：不跟 master；字节经 SHA256 校验）
         local urls=(
-            "https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
-            "https://gitee.com/mirrors/flannel/raw/master/Documentation/kube-flannel.yml"
-            "https://ghfast.top/https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml"
+            "https://raw.githubusercontent.com/flannel-io/flannel/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
+            "https://gitee.com/mirrors/flannel/raw/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
+            "https://ghfast.top/https://raw.githubusercontent.com/flannel-io/flannel/${CNI_FLANNEL_TAG}/Documentation/kube-flannel.yml"
         )
         local ok="" u
         rm -f "$f"
@@ -2630,6 +2668,8 @@ do_cni() {
             fi
         done
         [ -n "$ok" ] || die "download failed: all flannel manifest sources unreachable (proxy? check /etc/environment)"
+        # S4 供应链：先验哈希再改写（sed 会动字节，校验必须在前）
+        verify_manifest_sha256 "$f" flannel
         sed -i "s|\"Network\": \"10\.244\.0\.0/16\"|\"Network\": \"${cidr}\"|" "$f"
         grep -Fq "\"Network\": \"${cidr}\"" "$f" \
             || die "flannel CIDR patch failed (manifest layout changed?)"
@@ -2654,6 +2694,7 @@ do_cni() {
         f="${K8S_MANIFEST_TMP:-/tmp}/calico.yaml"
         log_net "download calico manifest" curl --connect-timeout 5 --max-time 60 -fsSL "$CALICO_URL" -o "$f" \
             || die "download failed: $CALICO_URL (needs proxy; check /etc/environment)"
+        verify_manifest_sha256 "$f" calico
         # v3.2x 起清单里 CALICO_IPV4POOL_CIDR 整块默认注释（注释着就走内置 192.168.0.0/16
         # 池）——先放开注释（老版本本来就未注释，前两条 sed 不命中），再把 value 改成
         # 集群实际网段。该字符串在清单里全文唯一，sed 安全

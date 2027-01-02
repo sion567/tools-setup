@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adhoc_guard;
 mod app;
 mod config_io;
 mod history;

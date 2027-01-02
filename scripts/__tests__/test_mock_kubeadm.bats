@@ -73,6 +73,12 @@ stub swapon <<'EOF'
 #!/usr/bin/env bash
 cat "$TMP_DIR/swapon-show" 2>/dev/null || true
 EOF
+# S4 供应链校验要 sha256sum：真机都有（coreutils），这里透传真二进制——
+# 哈希是纯本地计算，桩里做真算不碰系统；FAKE_STUBS_ONLY 下没有这条 command -v 会找不到
+stub sha256sum <<'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/sha256sum "$@"
+EOF
 
 # 在 bats_load_script 之后调用：把碰系统的前置函数换成往合并日志里记一步的桩
 _init_overrides() {
@@ -87,6 +93,15 @@ _init_overrides() {
     use_apt_proxy() { :; }
     cluster_pod_cidr() { printf '%s' "${FAKE_CLUSTER_CIDR:-}"; }
     dump_kube_init_diag() { echo "step: dump_kube_init_diag" >> "$CALLS"; echo "--- crictl pods ---" >&2; }
+}
+
+# S4 供应链校验：真机行为 = 下载的字节与钉住的哈希一致。桩 curl 落盘的是夹具字节，
+# 这里把夹具的真实哈希报给脚本（模拟「上游字节没变」）；坏哈希用例故意给错值。
+# 不在桩里伪造哈希：校验逻辑对桩与真机走同一份代码（verify_manifest_sha256）。
+_export_fixture_sha256() {
+    local h=""
+    [ -f "$TMP_DIR/manifest.fixture" ] && h=$(sha256sum "$TMP_DIR/manifest.fixture" | awk '{print $1}')
+    export CNI_SHA256_FLANNEL="$h" CNI_SHA256_CALICO="$h"
 }
 
 # ---------------------------------------------------------------- init
@@ -337,6 +352,7 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
     printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni flannel -c 10.244.0.0/16
@@ -357,6 +373,7 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
     export FAKE_CLUSTER_CIDR=10.33.0.0/16
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni flannel
@@ -375,18 +392,20 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
     export FAKE_CURL_FAIL_FIRST=1
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni flannel
         assert_eq 0 "$RC" "$1: cni rc with the first source timing out"
         assert_eq 2 "$(grep -c '^curl ' "$CALLS")" "$1: two sources tried"
-        assert_contains "[ok] downloaded from: https://gitee.com/mirrors/flannel/raw/master/Documentation/kube-flannel.yml" "$OUT" "$1: second source used"
+        assert_contains "[ok] downloaded from: https://gitee.com/mirrors/flannel/raw/v0.29.0/Documentation/kube-flannel.yml" "$OUT" "$1: second source used"
     }
     foreach_family _chk_cni
     export FAKE_CURL_FAIL_ALL=1
     unset FAKE_CURL_FAIL_FIRST
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni flannel
@@ -401,6 +420,7 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
     printf '%s' "$_CALICO_FIXTURE" > "$TMP_DIR/manifest.fixture"
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni calico -c 10.10.0.0/16
@@ -413,11 +433,67 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
     foreach_family _chk_cni
 }
 
+# S4 供应链：下载的字节必须命中钉住的 SHA256，不匹配就丢弃清单并拒绝 apply。
+# 两家族共用同一份 verify_manifest_sha256（common.sh），各跑一遍防漂移
+@test "t_kubeadm_cni_sha256_mismatch_rejects" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        export CNI_SHA256_FLANNEL="deadbeef0000000000000000000000000000000000000000000000000000dead"
+        run_fn do_cni flannel
+        assert_eq 1 "$RC" "$1: flannel hash mismatch -> die"
+        assert_contains "checksum mismatch" "$ERR" "$1: explains"
+        assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
+        assert_eq 0 "$(test -f "$K8S_MANIFEST_TMP/kube-flannel.yml" && echo 1 || echo 0)" "$1: tampered manifest removed"
+        unset CNI_SHA256_FLANNEL
+    }
+    foreach_family _chk_cni
+    printf '%s' "$_CALICO_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        export CNI_SHA256_CALICO="deadbeef0000000000000000000000000000000000000000000000000000dead"
+        run_fn do_cni calico -c 10.244.0.0/16
+        assert_eq 1 "$RC" "$1: calico hash mismatch -> die"
+        assert_contains "checksum mismatch" "$ERR" "$1: explains"
+        assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
+        assert_eq 0 "$(test -f "$K8S_MANIFEST_TMP/calico.yaml" && echo 1 || echo 0)" "$1: tampered manifest removed"
+        unset CNI_SHA256_CALICO
+    }
+    foreach_family _chk_cni
+}
+
+# S4 供应链：flannel 跟 master 会把没验证过的上游改动直接 apply 进集群 —— 清单 URL 必须钉 release tag。
+# FAIL_FIRST 让回退真走到第二个源：日志里能看到 raw.githubusercontent 与 gitee 两条钉住 tag 的 URL
+@test "t_kubeadm_cni_urls_pinned_to_release_tag" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    export FAKE_CURL_FAIL_FIRST=1
+    _chk_cni() {
+        _init_overrides
+        _export_fixture_sha256
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        run_fn do_cni flannel
+        assert_eq 0 "$RC" "$1: cni rc"
+        local urls
+        urls=$(grep '^curl ' "$CALLS" | grep -o 'https://[^ ]*' || true)
+        assert_eq 0 "$(printf '%s\n' "$urls" | grep -c '/master/' || true)" "$1: no manifest URL tracks master"
+        assert_eq 1 "$(printf '%s\n' "$urls" | grep -c 'raw.githubusercontent.com.*v0\.29\.0/' || true)" "$1: raw.githubusercontent pinned to v0.29.0"
+        assert_eq 1 "$(printf '%s\n' "$urls" | grep -c 'gitee.com/mirrors/flannel/raw/v0\.29\.0/' || true)" "$1: gitee mirror pinned to v0.29.0"
+        unset FAKE_CURL_FAIL_FIRST
+    }
+    foreach_family _chk_cni
+}
+
 @test "t_kubeadm_cni_addon_backfill_only_when_kube_proxy_missing" {
     printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
     export FAKE_KUBEPROXY_RC=1
     _chk_cni() {
         _init_overrides
+        _export_fixture_sha256
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
         run_fn do_cni flannel

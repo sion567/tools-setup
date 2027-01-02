@@ -222,6 +222,9 @@ pub struct OpsState {
     pub adhoc_cmd: String,
     pub adhoc_sudo: bool,
     pub adhoc_timeout_secs: u64,
+    /// S3 命令台守卫：false = 只读白名单（默认，白名单外一律拦下）；
+    /// true = 允许写命令（白名单外放行；高危仍拦，批量高危始终拒绝）
+    pub adhoc_allow_write: bool,
     /// 系统速查页选中的机器
     pub syspeek_sel: String,
     /// 集群维护：etcd 快照恢复命令文本（可编辑持久化——用户可先替换
@@ -1623,17 +1626,46 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut app.ops.adhoc_sudo, "sudo 执行（非 root 登录时）");
         ui.separator();
+        ui.checkbox(&mut app.ops.adhoc_allow_write, "允许写命令")
+            .on_hover_text("默认关闭 = 只读白名单：白名单外的命令被拦下。\n\
+                打开后放行写命令（高危命令仍要求单机 + 确认框）");
+        ui.separator();
         ui.label("超时(秒)");
         ui.add(egui::DragValue::new(&mut app.ops.adhoc_timeout_secs).range(15..=86400).speed(0.5));
         let run_enabled = !app.ops.adhoc_cmd.trim().is_empty();
+        let inner_now = app.ops.adhoc_cmd.trim().to_string();
+        let class = crate::adhoc_guard::classify(&inner_now);
+        // 单机执行：高危走确认框（RunRawCmd 确认后原样执行）；其余按分级放行/拦截
         if ui
             .add_enabled(run_enabled, egui::Button::new(egui::RichText::new("在单机执行").strong()))
             .clicked()
         {
             let mid = app.ops.adhoc_sel.clone();
-            let inner = app.ops.adhoc_cmd.trim().to_string();
-            record_adhoc_history(app, &inner);
-            run_ops_cmd(app, &mid, "Ad-hoc 命令", &inner, "adhoc", app.ops.adhoc_timeout_secs);
+            record_adhoc_history(app, &inner_now);
+            match class {
+                crate::adhoc_guard::AdhocClass::ReadOnly | crate::adhoc_guard::AdhocClass::Write => {
+                    if class == crate::adhoc_guard::AdhocClass::Write && !app.ops.adhoc_allow_write {
+                        app.toast("命令不在只读白名单内：勾选「允许写命令」后可执行");
+                    } else {
+                        run_ops_cmd(app, &mid, "Ad-hoc 命令", &inner_now, "adhoc", app.ops.adhoc_timeout_secs);
+                    }
+                }
+                crate::adhoc_guard::AdhocClass::Dangerous => {
+                    app.confirm = Some(crate::app::ConfirmDialog {
+                        title: "高危命令确认".into(),
+                        body: format!("该命令被判定为高危（重启/清盘/销毁类），仅在单机上执行：\n{inner_now}"),
+                        yes_label: "确认执行".into(),
+                        gate: Some(crate::app::ConfirmGate::MachinePassword(mid.clone())),
+                        gate_input: String::new(),
+                        action: crate::app::ConfirmAction::RunRawCmd {
+                            machine_id: mid,
+                            title: "Ad-hoc 命令（高危）".into(),
+                            command: inner_now.clone(),
+                            tag: "adhoc".into(),
+                        },
+                    });
+                }
+            }
         }
         let batch_n = app.ops.adhoc_batch.len();
         if ui
@@ -1644,12 +1676,34 @@ fn render_adhoc(app: &mut App, ui: &mut egui::Ui) {
             .clicked()
         {
             let ids: Vec<String> = app.ops.adhoc_batch.iter().cloned().collect();
-            let inner = app.ops.adhoc_cmd.trim().to_string();
-            record_adhoc_history(app, &inner);
-            for id in ids {
-                run_ops_cmd(app, &id, "Ad-hoc 批量", &inner, "adhoc", app.ops.adhoc_timeout_secs);
+            record_adhoc_history(app, &inner_now);
+            // S3：高危命令强制串行——批量（并行多台）一律拒绝，不论开关
+            if class == crate::adhoc_guard::AdhocClass::Dangerous {
+                app.toast("高危命令不允许批量并行下发：改在单机执行（会先弹确认框）");
+            } else if class == crate::adhoc_guard::AdhocClass::Write && !app.ops.adhoc_allow_write {
+                app.toast("命令不在只读白名单内：勾选「允许写命令」后可执行");
+            } else {
+                for id in ids {
+                    run_ops_cmd(app, &id, "Ad-hoc 批量", &inner_now, "adhoc", app.ops.adhoc_timeout_secs);
+                }
             }
         }
+        // 分级提示：让操作员在下发前知道这条命令会被怎么对待
+        match class {
+            crate::adhoc_guard::AdhocClass::ReadOnly => ui
+                .label(egui::RichText::new("只读（白名单内）").color(egui::Color32::from_rgb(120, 200, 120)).small()),
+            crate::adhoc_guard::AdhocClass::Write => ui.label(
+                egui::RichText::new(if app.ops.adhoc_allow_write {
+                    "写命令（已允许）"
+                } else {
+                    "写命令（默认拦截：勾选「允许写命令」可放行）"
+                })
+                .color(egui::Color32::from_rgb(230, 200, 120))
+                .small(),
+            ),
+            crate::adhoc_guard::AdhocClass::Dangerous => ui
+                .label(egui::RichText::new("高危：仅限单机执行 + 确认框；禁止批量并行").color(egui::Color32::from_rgb(235, 130, 130)).small()),
+        };
         // 常用诊断（帮开发看问题的快捷填入）
         const DIAG: &[(&str, &str)] = &[
             ("磁盘/内存/负载 一览", "df -h; echo; free -h; echo; uptime"),
@@ -1808,6 +1862,8 @@ fn k8s_action_tagged(
                     command: cmd.to_string(),
                     tag: tag.to_string(),
                 },
+                gate: None,
+                gate_input: String::new(),
             });
         }
     }
