@@ -43,6 +43,29 @@ bats_load_script redact.sh
     assert_contains "passphrase: REDACTED" "$OUT" "passphrase"
 }
 
+@test "t_redact_json_auth_quoted_value_and_word_boundary" {
+    OUT=$(printf '{"Authorization": "Bearer eyJabc", "url": "https://api.example/x"}\nAuthorization: Bearer "quotedtok"\nbypass=1 compass=2 db_password=xyz\n' | redact_stream)
+    assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c 'eyJabc\|quotedtok\|xyz')" "token 全部打码"
+    assert_contains '"Authorization": "Bearer REDACTED"' "$OUT" "JSON 形态（闭合引号保留）"
+    assert_contains '"url": "https://api.example/x"' "$OUT" "JSON 其余字段的引号不被吞"
+    assert_contains 'Bearer "REDACTED"' "$OUT" "值自带引号连引号打码"
+    assert_contains "bypass=1 compass=2" "$OUT" "bypass/compass 不是口令键"
+    assert_contains "db_password=REDACTED" "$OUT" "下划线边界仍算口令键"
+}
+
+@test "t_redact_uppercase_and_prefixed_keys_are_masked" {
+    OUT=$(printf 'PASSWORD=Secret1\nTOKEN=Secret4\nSECRET=Secret5\nAPI_KEY=Secret6\nPASSPHRASE=Secret7\nKUBE_TOKEN=Secret13\nBEARER_TOKEN=Secret10\nMY_SECRET=Secret12\nAuthToken=Secret8\nX-API-Key: Secret11\nssl_key=Secret15\nbypass=1 compass=2\n' | redact_stream)
+    for s in Secret1 Secret4 Secret5 Secret6 Secret7 Secret13 Secret10 Secret12 Secret8 Secret11 Secret15; do
+        assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c "$s")" "泄露 $s"
+    done
+    assert_contains "PASSWORD=REDACTED" "$OUT" "全大写 PASSWORD"
+    assert_contains "KUBE_TOKEN=REDACTED" "$OUT" "下划线前缀 KUBE_TOKEN"
+    assert_contains "AuthToken=REDACTED" "$OUT" "CamelCase AuthToken"
+    assert_contains "X-API-Key: REDACTED" "$OUT" "X-API-Key"
+    assert_contains "ssl_key=REDACTED" "$OUT" "ssl_key"
+    assert_contains "bypass=1 compass=2" "$OUT" "bypass/compass 仍不误打码"
+}
+
 @test "t_redact_masks_ips_with_stable_placeholders" {
     OUT=$(printf 'node1 192.168.1.5 node2 192.168.1.5 gw 10.244.0.1 loop 127.0.0.1 any 0.0.0.0 cidr 10.244.0.0/16\n' | redact_stream)
     assert_eq 2 "$(printf '%s\n' "$OUT" | grep -o '<ip1>' | wc -l)" "同一 IP 映射到同一占位"

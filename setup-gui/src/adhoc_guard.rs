@@ -29,26 +29,106 @@ pub(crate) enum AdhocClass {
     Dangerous,
 }
 
-/// 高危命令特征（整串小写后扫描）：重启/断电、清盘、集群销毁、
-/// 防火墙清空、批量删除、断管理面、存储销毁。命中即 Dangerous——这条通道是 root，宁可误拦。
+/// 高危命令特征（按段锚定匹配：`段首命令 [后续词…]`，单条词匹配段首或词级兜底，不扫参数里的字面）
+/// 重启/断电、清盘、集群销毁、防火墙清空、批量删除、断管理面、存储销毁。命中即 Dangerous——root 通道，宁可误拦。
+/// 多条词按顺序匹配段内词（允许选项插在中间：`systemctl --no-pager reboot`）。
 const DANGEROUS: &[&str] = &[
-    // 重启 / 断电
-    "shutdown", "poweroff", "halt", "reboot", "init 0", "init 6",
-    // 清盘 / 批量删文件
-    "mkfs", "wipefs", "dd if=", "rm -rf", "rm -fr", "blkdiscard", "shred", "parted",
-    "lvremove", "userdel",
+    // 重启 / 断电 / 系统目标切换
+    "shutdown", "poweroff", "halt", "reboot", "kexec", "init 0", "init 6",
+    "systemctl reboot", "systemctl poweroff", "systemctl halt", "systemctl kexec",
+    "systemctl suspend", "systemctl rescue", "systemctl emergency", "systemctl isolate",
+    "systemctl stop", "systemctl disable", "systemctl mask",
+    // 清盘 / 批量删文件 / 存储销毁
+    "mkfs", "wipefs", "blkdiscard", "shred", "parted", "lvremove", "userdel",
     // 集群与数据面
     "kubeadm reset", "etcdctl snapshot restore", "etcdctl del", "etcdutl snapshot restore",
-    "kubectl delete", "kubectl drain", "virsh undefine",
+    "kubectl delete", "kubectl drain",
+    "virsh undefine", "virsh destroy", "virsh shutdown", "virsh reboot", "virsh snapshot-delete",
     // 网络 / 防火墙 / 管理面
     "iptables -f", "iptables --flush", "iptables -p input", "iptables -p forward",
     "iptables -p output", "nft flush", "nft delete", "ip addr flush", "ip link set",
-    "ip link del", "ip route del", "ifdown", "nmcli networking off", "nmcli networking disable",
-    "nmcli radio",
-    // 服务/主机级操作（断管理面动作）
-    "systemctl stop", "systemctl disable", "systemctl mask", "systemctl rescue",
-    "systemctl emergency", "systemctl halt", "systemctl poweroff",
+    "ip link del", "ip route del", "ip route flush", "ip route replace", "ifdown",
+    "nmcli networking off", "nmcli networking disable", "nmcli radio",
+    "nmcli con down", "nmcli con disconnect", "nmcli dev disconnect", "nmcli device disconnect",
 ];
+
+/// 归一化段首命令：去引号/括号/反斜杠、小写、取 basename（`/bin/rm`、`"rm"`、`r\m` 都认成 rm）
+fn normalize_head(tok: &str) -> String {
+    let t = tok
+        .replace('\\', "")
+        .trim_matches(|c| matches!(c, '(' | ')' | '"' | '\''))
+        .to_lowercase();
+    match t.rsplit('/').next() {
+        Some(last) if !last.is_empty() => last.to_string(),
+        _ => t,
+    }
+}
+
+/// 单词高危项（词级兜底匹配集）：段内任意词命中即高危——`sudo -u root reboot`、
+/// `time reboot`、`xargs reboot`、`"sudo" reboot`、`r\eboot` 这类前缀/转义写法都覆盖；
+/// 纯只读命令的参数位置由 EXEMPT_READONLY 豁免。
+const DANGEROUS_WORDS: &[&str] = &[
+    "reboot", "shutdown", "poweroff", "halt", "kexec", "wipefs", "blkdiscard",
+    "shred", "parted", "lvremove", "userdel", "mkfs",
+];
+
+/// 参数位置不会执行命令的纯文本/查看命令：`grep reboot`、`echo shutdown`、
+/// `sed 's/reboot//'` 不判高危（它们的写动作由只读复核单独把关）
+const EXEMPT_READONLY: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "echo", "printf", "sed", "awk", "gawk", "mawk",
+    "cat", "tac", "head", "tail", "less", "more", "wc", "sort", "uniq", "cut", "tr",
+    "rev", "fold", "od", "hexdump", "strings", "ls", "stat", "file", "readlink",
+    "realpath", "basename", "dirname", "journalctl", "dmesg", "df", "du", "free",
+    "ps", "uptime", "uname", "id", "whoami", "locale", "printenv", "nproc", "lscpu",
+    "lsblk", "blkid", "arch",
+];
+
+/// 归一化词是否命中单词高危项（mkfs 前缀族一并命中：mkfs.ext4）
+fn word_is_dangerous(w: &str) -> bool {
+    DANGEROUS_WORDS
+        .iter()
+        .any(|d| w == *d || (*d == "mkfs" && w.starts_with("mkfs")))
+}
+
+/// 多词模式匹配（选项可插在模式词之间）：模式首词已命中段首，其余模式词按顺序
+/// 在后续词里找（跳过额外选项及其值）——`systemctl --no-pager stop`、`ip -n ns route del`
+fn mode_matches(words: &[String], pw: &[&str]) -> bool {
+    let mut i = 1;
+    for w in &words[1..] {
+        if i < pw.len() && w == pw[i] {
+            i += 1;
+        }
+    }
+    i == pw.len()
+}
+
+/// awk 脚本里是否调用 system（允许 `system (` 这样带空格的写法）
+fn awk_has_system(lower: &str) -> bool {
+    let b: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i + 6 <= b.len() {
+        if b[i] == 's'
+            && b[i + 1] == 'y'
+            && b[i + 2] == 's'
+            && b[i + 3] == 't'
+            && b[i + 4] == 'e'
+            && b[i + 5] == 'm'
+        {
+            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == '_');
+            if before_ok {
+                let mut j = i + 6;
+                while j < b.len() && b[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == '(' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 /// 只读白名单（段首命令）。写动作都不在里面——不在表里就归 Write。
 const READONLY_CMDS: &[&str] = &[
@@ -109,11 +189,39 @@ fn positional_words<'a>(toks: &[&'a str], value_opts: &[&str]) -> Vec<&'a str> {
 
 /// 段内是否存在「落到文件」的输出重定向。`2>/dev/null`、`2>&1`、`>/dev/null`
 /// 属于丢弃/合并流，不算写；`>`/`>>` 指向别的目标（或 `>&file`）算写。
+/// 引号里的 `>` 不算重定向（`awk '$3 > 10'`、`grep '=>' f` 不该被误拦）。
 fn has_file_redirect(seg: &str) -> bool {
     let b: Vec<char> = seg.chars().collect();
     let mut i = 0;
+    let mut in_s = false;
+    let mut in_d = false;
     while i < b.len() {
-        if b[i] == '>' {
+        let c = b[i];
+        if in_s {
+            if c == '\'' {
+                in_s = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_d {
+            if c == '"' {
+                in_d = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            in_s = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_d = true;
+            i += 1;
+            continue;
+        }
+        if c == '>' {
             if i + 1 < b.len() && b[i + 1] == '>' {
                 return true; // >> 追加到文件
             }
@@ -158,6 +266,24 @@ fn scan_substitutions(cmd: &str) -> Option<(String, Vec<String>)> {
     let mut subs: Vec<String> = Vec::new();
     let mut i = 0;
     while i < b.len() {
+        if b[i] == '$'
+            && i + 2 < b.len()
+            && b[i + 1] == '('
+            && b[i + 2] == '('
+        {
+            // 算术展开 $(( expr ))：不是命令，只有内部嵌套的 $(...) 需要递归检查
+            let (inner, next) = take_balanced(&b, i + 3)?;
+            if next >= b.len() || b[next] != ')' {
+                return None;
+            }
+            if inner.contains("$(") || inner.contains('`') {
+                let (_, nested) = scan_substitutions(&inner)?;
+                subs.extend(nested);
+            }
+            cleaned.push_str(" SUBST ");
+            i = next + 1;
+            continue;
+        }
         if b[i] == '$' && i + 1 < b.len() && b[i + 1] == '(' {
             let (inner, next) = take_balanced(&b, i + 2)?;
             subs.push(inner);
@@ -343,6 +469,23 @@ fn sed_script_dangerous(script: &str) -> bool {
                 }
                 continue;
             }
+            // GNU sed 的自定义分隔符地址 \cREc（如 \_root_e）——解析器必须吃掉它
+            if i + 1 < c.len() && c[i] == '\\' {
+                let delim = c[i + 1];
+                i += 2;
+                while i < c.len() {
+                    if c[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c[i] == delim {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             break;
         }
         if i >= c.len() {
@@ -453,6 +596,8 @@ fn is_readonly_seg(seg: &str) -> bool {
         return false;
     }
     let rest = rest_after(seg, head_raw);
+    // 保留原始大小写的剩余部分（awk 的 -F 字段分隔符与 -f 程序文件必须区分大小写）
+    let rest_raw = seg.trim().strip_prefix(head_raw).unwrap_or("").trim_start();
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let lower = rest.clone();
     match head {
@@ -469,8 +614,17 @@ fn is_readonly_seg(seg: &str) -> bool {
             let refs: Vec<&str> = w.iter().map(|s| s.as_str()).collect();
             sed_readonly(&refs)
         }
-        // awk 的 system() 能执行任意命令
-        "awk" => !lower.contains("system("),
+        // awk 的 system() 能执行任意命令（允许 system ( 空格形态）；-f 程序文件内容不可预判
+        "awk" => {
+            let raw_toks: Vec<&str> = rest_raw.split_whitespace().collect();
+            let prog_file = raw_toks.iter().any(|t| {
+                let t = t.trim_matches(|c| c == '"' || c == '\'');
+                t == "--file"
+                    || t.starts_with("--file=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+            });
+            !prog_file && !awk_has_system(&lower)
+        }
         // ip 只放行显示类子命令；按词看名词+动词（" addr" 也含 " add"，必须分词）
         "ip" => {
             let words = positional_words(&toks, &[]);
@@ -680,6 +834,13 @@ fn is_readonly_seg(seg: &str) -> bool {
         // command 只放行 -v
         "command" => toks.first().copied() == Some("-v"),
         "mount" => {
+            if toks.iter().any(|t| {
+                *t == "-a"
+                    || *t == "--all"
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('a'))
+            }) {
+                return false; // -a 挂载 fstab 全部条目
+            }
             if toks.iter().any(|t| *t == "-o" || *t == "--options" || t.starts_with("-o") || t.starts_with("--options")) {
                 return false; // -o remount,rw 之类是改挂载参数
             }
@@ -732,13 +893,38 @@ fn is_readonly_seg(seg: &str) -> bool {
     }
 }
 
-/// 把命令切成段：`;` `&&` `||` `|` `&` 与换行都是分隔（`>&`、`&>` 属重定向，不切）
+/// 把命令切成段：`;` `&&` `||` `|` `&` 与换行都是分隔（`>&`、`&>` 属重定向，不切；
+/// 引号里的分隔符不算分隔符，避免把 `grep 'a;b'`、`awk '$3 > 10'` 切碎误杀）
 fn segments(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = cmd.chars().peekable();
+    let mut in_s = false;
+    let mut in_d = false;
     while let Some(c) = chars.next() {
+        if in_s {
+            cur.push(c);
+            if c == '\'' {
+                in_s = false;
+            }
+            continue;
+        }
+        if in_d {
+            cur.push(c);
+            if c == '"' {
+                in_d = false;
+            }
+            continue;
+        }
         match c {
+            '\'' => {
+                in_s = true;
+                cur.push(c);
+            }
+            '"' => {
+                in_d = true;
+                cur.push(c);
+            }
             '\n' | ';' | '|' => out.push(std::mem::take(&mut cur)),
             '&' => {
                 if chars.peek() == Some(&'&') {
@@ -759,14 +945,53 @@ fn segments(cmd: &str) -> Vec<String> {
     out
 }
 
-/// 剥掉一段开头的 `sudo` / `env VAR=...` 前缀，返回主干
+/// 跳过命令自身的带值/无值选项词（sudo 的 `-u root`、`--user root` 这类），返回剩余主干
+fn skip_leading_options(s: &str, value_short: &str, value_long: &[&str]) -> String {
+    let mut s = s.trim_start().to_string();
+    loop {
+        let tok_end = s.find(char::is_whitespace).unwrap_or(s.len());
+        let tok = &s[..tok_end];
+        if tok.is_empty() || !tok.starts_with('-') || tok == "-" {
+            return s;
+        }
+        if tok == "--" {
+            return s[tok_end..].trim_start().to_string();
+        }
+        let mut skip_next = false;
+        if tok.starts_with("--") {
+            if !tok.contains('=') && value_long.contains(&tok) {
+                skip_next = true;
+            }
+        } else if tok.len() == 2 {
+            let c = tok.chars().nth(1).unwrap_or('-');
+            if value_short.contains(c) {
+                skip_next = true;
+            }
+        }
+        s = s[tok_end..].trim_start().to_string();
+        if skip_next {
+            let next_end = s.find(char::is_whitespace).unwrap_or(s.len());
+            s = s[next_end..].trim_start().to_string();
+        }
+    }
+}
+
+/// 剥掉一段开头的 `sudo`（含其选项）/ `env VAR=...` / 前置赋值，返回主干
 fn strip_prefix(seg: &str) -> String {
     let mut s = seg.trim().to_string();
     loop {
         let lower = s.to_lowercase();
         if let Some(rest) = lower.strip_prefix("sudo") {
             if rest.starts_with(' ') || rest.is_empty() {
-                s = s["sudo".len()..].trim_start().to_string();
+                let after = s["sudo".len()..].trim_start().to_string();
+                s = skip_leading_options(
+                    &after,
+                    "ughpCTUrt",
+                    &[
+                        "--user", "--group", "--host", "--prompt", "--close-from",
+                        "--chdir", "--chroot", "--command-timeout",
+                    ],
+                );
                 continue;
             }
         }
@@ -788,38 +1013,87 @@ fn strip_prefix(seg: &str) -> String {
             s = rest;
             continue;
         }
+        // 前置环境变量赋值：X=1 cat ... / LC_ALL=C dpkg -l（不是命令，剥掉后按真命令分级）
+        let tok_end = s.find(char::is_whitespace).unwrap_or(s.len());
+        let tok = &s[..tok_end];
+        if let Some(eq) = tok.find('=') {
+            let name = &tok[..eq];
+            let name_ok = !name.is_empty()
+                && name.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if name_ok {
+                s = s[tok_end..].trim_start().to_string();
+                if s.is_empty() {
+                    return s;
+                }
+                continue;
+            }
+        }
         return s;
     }
 }
 
-/// 高危判定：整串特征扫描 + 旗标换序形态（rm 递归、dd of=）按段分词判定
+/// 高危判定：三层——
+/// ① 段首锚定：单词模式比段首、多词模式比「段首 + 跳过选项后的词序列」（不漏 `systemctl --no-pager stop`）；
+/// ② 词级兜底：段内任意归一化词命中单词高危项即高危（覆盖 `sudo -u root reboot`、`time reboot`、
+///    `xargs reboot`、`"sudo" reboot`、`r\eboot`，不用枚举前缀命令），纯只读文本命令的参数位置豁免
+///    （`grep reboot`、`echo reboot`、`sed 's/reboot//'` 不误判）；
+/// ③ 递归检查命令替换体（`echo $(reboot)` 也要判高危）。
 fn is_dangerous(cmd: &str) -> bool {
-    let lower_all = cmd.to_lowercase();
-    if DANGEROUS.iter().any(|p| lower_all.contains(p)) {
-        return true;
-    }
-    for seg in segments(cmd) {
+    let Some((cleaned, subs)) = scan_substitutions(cmd) else {
+        return false;
+    };
+    for seg in segments(&cleaned) {
         let seg = strip_prefix(&seg);
-        let toks: Vec<&str> = seg.split_whitespace().collect();
+        let toks = shlex_words(&seg);
         if toks.is_empty() {
             continue;
         }
-        let head = toks[0].trim_start_matches('(').to_lowercase();
+        let head = normalize_head(&toks[0]);
+        let lower_toks: Vec<String> = toks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| if i == 0 { head.clone() } else { t.to_lowercase() })
+            .collect();
+        // 归一化词（去引号/反斜杠/basename）：r\eboot、/sbin/reboot 都认成 reboot
+        let words: Vec<String> = toks.iter().map(|t| normalize_head(t)).collect();
         if head == "rm" {
             // rm 带递归旗标（-r/-R/--recursive，可合并在短旗标簇里如 -vrf）即高危
-            if toks[1..].iter().any(|t| {
-                let l = t.to_lowercase();
-                l == "--recursive"
-                    || (l.starts_with('-') && !l.starts_with("--") && l[1..].contains('r'))
+            if lower_toks[1..].iter().any(|t| {
+                t == "--recursive"
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('r'))
             }) {
                 return true;
             }
         }
-        if head == "dd" && toks[1..].iter().any(|t| t.starts_with("of=")) {
+        if head == "dd" {
+            // 任何 if=/of= 形态都算高危（防 of=… if=… 换序漏网）
+            if lower_toks[1..]
+                .iter()
+                .any(|t| t.starts_with("of=") || t.starts_with("if="))
+            {
+                return true;
+            }
+        }
+        for p in DANGEROUS {
+            let pw: Vec<&str> = p.split(' ').collect();
+            if pw.len() == 1 {
+                let w = pw[0];
+                if head == w || (w == "mkfs" && head.starts_with("mkfs")) {
+                    return true;
+                }
+            } else if head == pw[0] && mode_matches(&words, &pw) {
+                return true;
+            }
+        }
+        // 词级兜底：只读文本命令的参数位置豁免
+        if !EXEMPT_READONLY.contains(&head.as_str())
+            && words.iter().any(|w| word_is_dangerous(w))
+        {
             return true;
         }
     }
-    false
+    subs.iter().any(|s| is_dangerous(s))
 }
 
 /// 整条命令（含替换体）是否全部只读
@@ -1003,6 +1277,79 @@ mod tests {
         assert_eq!(c("df -h; rm -rf /tmp/x"), AdhocClass::Dangerous);
         // 高危判定优先于白名单：整串扫到就拦
         assert_eq!(c("cat /etc/hosts && reboot"), AdhocClass::Dangerous);
+    }
+
+    // 复核二轮 P2：awk system 空格 / awk -f / sed \c 地址 / mount -a
+    #[test]
+    fn residual_bypass_forms_are_write() {
+        assert_eq!(c("awk 'BEGIN{system (\"touch /tmp/x\")}'"), AdhocClass::Write);
+        assert_eq!(c("awk 'BEGIN{foo=1; system (x)}'"), AdhocClass::Write);
+        assert_eq!(c("awk -f /tmp/prog.awk"), AdhocClass::Write);
+        assert_eq!(c("awk -F: '{print $1}' /etc/passwd"), AdhocClass::ReadOnly);
+        assert_eq!(c("sed -n '\\_root_e id' /etc/passwd"), AdhocClass::Write);
+        assert_eq!(c("mount -a"), AdhocClass::Write);
+        assert_eq!(c("mount --all"), AdhocClass::Write);
+    }
+
+    // 复核二轮 P3：高危清单的路径/引号写法 + 新漏项
+    #[test]
+    fn dangerous_path_quoted_and_more_forms() {
+        assert_eq!(c("/bin/rm -r /tmp/x"), AdhocClass::Dangerous);
+        assert_eq!(c("\"rm\" -r /tmp/x"), AdhocClass::Dangerous);
+        assert_eq!(c("/bin/dd of=/dev/sdb"), AdhocClass::Dangerous);
+        assert_eq!(c("virsh destroy vm1"), AdhocClass::Dangerous);
+        assert_eq!(c("virsh snapshot-delete vm1 snap"), AdhocClass::Dangerous);
+        assert_eq!(c("systemctl suspend"), AdhocClass::Dangerous);
+        assert_eq!(c("systemctl isolate rescue.target"), AdhocClass::Dangerous);
+        assert_eq!(c("kexec -e"), AdhocClass::Dangerous);
+        assert_eq!(c("nmcli con down eth0"), AdhocClass::Dangerous);
+        assert_eq!(c("nmcli dev disconnect eth0"), AdhocClass::Dangerous);
+        assert_eq!(c("ip route flush cache"), AdhocClass::Dangerous);
+        assert_eq!(c("ip route replace default via 10.0.0.1"), AdhocClass::Dangerous);
+        assert_eq!(c("X=1 reboot"), AdhocClass::Dangerous);
+        assert_eq!(c("echo $(reboot)"), AdhocClass::Dangerous);
+    }
+
+    // 复核三轮 P1：前缀命令/选项插在危险命令前不降级（sudo -u root reboot / time reboot / xargs reboot）
+    #[test]
+    fn high_risk_with_prefixes_and_options_stays_dangerous() {
+        for cmd in [
+            "sudo -u root reboot",
+            "systemctl --no-pager reboot",
+            "systemctl -H root@h reboot",
+            "\"sudo\" reboot",
+            "r\\eboot",
+            "command reboot",
+            "exec reboot",
+            "time reboot",
+            "nohup reboot",
+            "echo hi | xargs reboot",
+            "systemctl --no-pager stop sshd",
+            "ip -n ns route del default",
+            "kubectl --namespace default delete pod web",
+            "sudo -u root shutdown -h now",
+        ] {
+            assert_eq!(c(cmd), AdhocClass::Dangerous, "应判高危: {cmd}");
+        }
+        // 只读命令参数位置仍豁免（不能被词级兜底误伤）
+        assert_eq!(c("sudo -u root grep reboot /var/log/syslog"), AdhocClass::ReadOnly);
+        assert_eq!(c("journalctl -u reboot --no-pager"), AdhocClass::ReadOnly);
+        assert_eq!(c("sed 's/reboot //' /tmp/boot.conf"), AdhocClass::ReadOnly);
+        assert_eq!(c("echo reboot"), AdhocClass::ReadOnly);
+    }
+
+    // 复核二轮 P3：守卫误拦（前置赋值 / 算术展开 / 引号里的 > 与 reboot/shutdown）
+    #[test]
+    fn false_positive_forms_are_readonly() {
+        assert_eq!(c("X=1 cat /etc/os-release"), AdhocClass::ReadOnly);
+        assert_eq!(c("LC_ALL=C dpkg -l | head"), AdhocClass::ReadOnly);
+        assert_eq!(c("echo $((1+1))"), AdhocClass::ReadOnly);
+        assert_eq!(c("ps aux | awk '$3 > 10'"), AdhocClass::ReadOnly);
+        assert_eq!(c("grep '=>' Makefile"), AdhocClass::ReadOnly);
+        assert_eq!(c("grep reboot /var/log/syslog"), AdhocClass::ReadOnly);
+        assert_eq!(c("grep 'shutdown' /var/log/messages"), AdhocClass::ReadOnly);
+        assert_eq!(c("echo reboot"), AdhocClass::ReadOnly);
+        assert_eq!(c("grep 'rm -rf' /var/log/syslog"), AdhocClass::ReadOnly);
     }
 
     // review P2 #5：旗标换序、etcdutl、virsh undefine、集群级/断管理面/存储类漏项

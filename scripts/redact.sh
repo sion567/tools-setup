@@ -475,20 +475,29 @@ redact_stream() {
             }
             return pos
         }
-        function redact_auth(line,    out, pos, m, cp, rest, sp, scheme) {
-            # 保留头名与方案（Bearer/Basic），只打码值；pos 推进防重扫
+        function redact_auth(line,    out, pos, low, m, vpos, ch, q, vend) {
+            # 保留头名与方案（Bearer/Basic），只打码值；支持 JSON 引号形态（"Authorization": "Bearer x"）
+            # 且不吞掉值尾部的闭合引号（引号在值前时原样保留，值自身带引号则连引号一起打码）
+            # 大小写不敏感（AUTHORIZATION / BEARER 全大写同样打码）：用 tolower 匹配、原串取值
             out = ""
             pos = 1
-            while (match(substr(line, pos), /([Pp]roxy-)?[Aa]uthorization["]?[[:space:]]*:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+[^[:space:]]+/)) {
-                out = out substr(line, pos, RSTART - 1)
+            low = tolower(line)
+            while (match(substr(low, pos), /(proxy-)?authorization["]?[[:space:]]*:[[:space:]]*["]?(bearer|basic)[[:space:]]+/)) {
                 m = substr(line, pos + RSTART - 1, RLENGTH)
-                cp = index(m, ":")
-                rest = substr(m, cp + 1)
-                sub(/^[[:space:]]+/, "", rest)
-                sp = index(rest, " ")
-                if (sp > 0) scheme = substr(rest, 1, sp - 1); else scheme = rest
-                out = out substr(m, 1, cp) " " scheme " REDACTED"
-                pos = pos + RSTART - 1 + RLENGTH
+                out = out substr(line, pos, RSTART - 1) m
+                vpos = pos + RSTART - 1 + RLENGTH
+                ch = substr(line, vpos, 1)
+                if (ch == "\"" || ch == "\047") {
+                    q = ch
+                    vend = vpos + 1
+                    while (vend <= length(line) && substr(line, vend, 1) != q) vend++
+                    if (vend <= length(line)) vend++
+                    out = out q "REDACTED" q
+                    pos = vend
+                } else {
+                    out = out "REDACTED"
+                    pos = skip_value(line, vpos)
+                }
             }
             return out substr(line, pos)
         }
@@ -505,10 +514,11 @@ redact_stream() {
             }
             return out substr(line, pos)
         }
-        function redact_sshpass(line,    out, pos, m) {
+        function redact_sshpass(line,    out, pos, low, m) {
             out = ""
             pos = 1
-            while (match(substr(line, pos), /[Ss]shpass[[:space:]]+-p[[:space:]]+/)) {
+            low = tolower(line)
+            while (match(substr(low, pos), /sshpass[[:space:]]+-p[[:space:]]+/)) {
                 m = substr(line, pos + RSTART - 1, RLENGTH)
                 out = out substr(line, pos, RSTART - 1) m "REDACTED"
                 pos = pos + RSTART - 1 + RLENGTH
@@ -516,12 +526,13 @@ redact_stream() {
             }
             return out substr(line, pos)
         }
-        function redact_flag_space(line,    re, out, pos, m) {
-            # 旗标与取值用空格分隔（--token abc / --password S3cret）
-            re = "--([Pp]assword|[Pp]asswd|[Pp]ass|[Tt]oken|[Ss]ecret|[Aa]pi[-_]?[Kk]ey|[Pp]rivate[-_]?[Kk]ey|[Cc]lient[-_]?[Kk]ey[-_]?[Dd]ata|[Cc]lient[-_]?[Cc]ertificate[-_]?[Dd]ata|[Cc]ertificate[-_]?[Aa]uthority[-_]?[Dd]ata)[[:space:]]+"
+        function redact_flag_space(line,    re, out, pos, low, m) {
+            # 旗标与取值用空格分隔（--token abc / --password S3cret）；键名大小写不敏感
+            re = "--(password|passwd|pass|token|secret|api[-_]?key|private[-_]?key|client[-_]?key[-_]?data|client[-_]?certificate[-_]?data|certificate[-_]?authority[-_]?data)[[:space:]]+"
             out = ""
             pos = 1
-            while (match(substr(line, pos), re)) {
+            low = tolower(line)
+            while (match(substr(low, pos), re)) {
                 m = substr(line, pos + RSTART - 1, RLENGTH)
                 out = out substr(line, pos, RSTART - 1) m "REDACTED"
                 pos = pos + RSTART - 1 + RLENGTH
@@ -529,15 +540,28 @@ redact_stream() {
             }
             return out substr(line, pos)
         }
-        function redact_kv(line,    re, out, pos, key) {
+        function redact_kv(line,    re, out, pos, low, mstart, prev, first, camel, key) {
             # key 可选引号 + 分隔符 [: =] 后跟值：带引号的多词值整段吃，否则吃到空白/引号
-            re = "([Pp]ass(word|wd|phrase)?|[Pp]assphrase|[Tt]oken|[Ss]ecret|[Aa]pi[_-]?[Kk]ey|[Pp]rivate[_-]?[Kk]ey|[Cc]lient[_-]?[Kk]ey[_-]?[Dd]ata|[Cc]lient[_-]?[Cc]ertificate[_-]?[Dd]ata|[Cc]ertificate[_-]?[Aa]uthority[_-]?[Dd]ata)[\"\047]?[[:space:]]*[:=][[:space:]]*"
+            # 键名大小写不敏感（PASSWORD / TOKEN / API_KEY 等全大写同样打码，用 tolower 匹配、原串取值）
+            # 键前要求词边界：绕过 bypass=1 / compass=2 里的小写 pass；下划线算边界（KUBE_TOKEN）、
+            # CamelCase 新词也算边界（AuthToken 打码）
+            re = "(pass(word|wd|phrase)?|passphrase|token|secret|api[_-]?key|ssl[_-]?key|private[_-]?key|client[_-]?key[_-]?data|client[_-]?certificate[_-]?data|certificate[_-]?authority[_-]?data)[\"\047]?[[:space:]]*[:=][[:space:]]*"
             out = ""
             pos = 1
-            while (match(substr(line, pos), re)) {
-                key = substr(line, pos + RSTART - 1, RLENGTH)
-                out = out substr(line, pos, RSTART - 1) key "REDACTED"
-                pos = pos + RSTART - 1 + RLENGTH
+            low = tolower(line)
+            while (match(substr(low, pos), re)) {
+                mstart = pos + RSTART - 1
+                prev = (mstart > 1) ? substr(line, mstart - 1, 1) : ""
+                first = substr(line, mstart, 1)
+                camel = (prev ~ /[a-z]/ && first ~ /[A-Z]/)
+                if (prev ~ /[A-Za-z0-9]/ && !camel) {
+                    out = out substr(line, pos, mstart - pos + 1)
+                    pos = mstart + 1
+                    continue
+                }
+                key = substr(line, mstart, RLENGTH)
+                out = out substr(line, pos, mstart - pos) key "REDACTED"
+                pos = mstart + RLENGTH
                 pos = skip_value(line, pos)
             }
             return out substr(line, pos)
