@@ -1479,6 +1479,16 @@ mod tests {
         }
     }
 
+    // 复核五轮：`--opt=/path` 选项词保留整词不取 basename——不拆出假高危词，也不破坏多词模式匹配
+    #[test]
+    fn option_with_equals_path_is_not_basenamed() {
+        // 选项里的 /path 不取 basename：--root=/sbin/reboot 不会变成词 "reboot" 被词级兜底误判
+        assert_ne!(c("systemd-analyze cat-config --root=/sbin/reboot"), AdhocClass::Dangerous);
+        assert_ne!(c("vim --dir=/sbin/reboot"), AdhocClass::Dangerous);
+        // 带 = 的选项不吞后续词，子命令靠后仍命中多词高危模式
+        assert_eq!(c("ip --netns=/var/run/netns/x route del default"), AdhocClass::Dangerous);
+    }
+
     // 复核二轮 P3：守卫误拦（前置赋值 / 算术展开 / 引号里的 > 与 reboot/shutdown）
     #[test]
     fn false_positive_forms_are_readonly() {
