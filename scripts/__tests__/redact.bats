@@ -19,7 +19,7 @@ bats_load_script redact.sh
     assert_contains "password=REDACTED" "$OUT" "password= 形态"
     assert_contains "pass : REDACTED" "$OUT" "login pass : 形态（脚本日志同款）"
     assert_contains "token: REDACTED" "$OUT" "token: 形态"
-    assert_contains "secret = \"REDACTED\"" "$OUT" "secret = \"...\" 形态（引号保留，值打码）"
+    assert_contains "secret = REDACTED" "$OUT" "secret = \"...\" 形态（值打码）"
     assert_contains "api_key=REDACTED" "$OUT" "api_key= 形态"
     assert_contains "private-key: REDACTED" "$OUT" "private-key: 形态"
 }
@@ -28,6 +28,19 @@ bats_load_script redact.sh
     OUT=$(printf 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def\n' | redact_stream)
     assert_contains "Bearer REDACTED" "$OUT" "Bearer 后的 token 打码"
     assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c 'eyJhbGciOiJIUzI1NiJ9')" "token 不残留"
+}
+
+@test "t_redact_masks_review_gap_patterns" {
+    OUT=$(printf 'password = "Correct Horse Battery Staple"\nkubeadm join --token abcdef.0123456789abcdef --password S3cret\nsshpass -p S3cret ssh root@h\nAuthorization: Basic dXNlcjpwYXNz\nProxy-Authorization: Basic cHJveHk=\n    client-key-data: LS0tLS1CRUdJTiBSU0E=\npassphrase: id_rsa_phrase\n' | redact_stream)
+    assert_eq 0 "$(printf '%s\n' "$OUT" | grep -ci 'Correct\|Battery\|Staple\|abcdef\.\|S3cret\|dXNlcjpwYXNz\|cHJveHk=\|LS0tLS1CRUdJTiBSU0E\|id_rsa_phrase')" "值全部打码"
+    assert_contains "password = REDACTED" "$OUT" "带引号的多词口令整段打码"
+    assert_contains -- "--token REDACTED" "$OUT" "空格分隔的 --token"
+    assert_contains -- "--password REDACTED" "$OUT" "空格分隔的 --password"
+    assert_contains "sshpass -p REDACTED" "$OUT" "sshpass -p"
+    assert_contains "Authorization: Basic REDACTED" "$OUT" "Basic 认证"
+    assert_contains "Proxy-Authorization: Basic REDACTED" "$OUT" "Proxy-Authorization"
+    assert_contains "client-key-data: REDACTED" "$OUT" "kubeconfig client-key-data"
+    assert_contains "passphrase: REDACTED" "$OUT" "passphrase"
 }
 
 @test "t_redact_masks_ips_with_stable_placeholders" {
@@ -82,6 +95,34 @@ connect 192.168.1.9" "$(cat "$src")" "原文件一个字节都没动"
     assert_contains "pass: REDACTED" "$(cat "$d/x.log.redacted")" "顶层文件脱敏"
     assert_contains "token: REDACTED" "$(cat "$d/sub/y.log.redacted")" "子目录递归"
     assert_eq "already" "$(cat "$d/old.log.redacted")" "已有的 .redacted 不再被二次处理"
+}
+
+@test "t_redact_output_dir_same_as_input_refuses" {
+    local d="$TMP_DIR/same" src="$TMP_DIR/same/log.txt"
+    mkdir -p "$d"; printf 'password=hunter2\n' > "$src"
+    run_fn redact_file "$src" "$d"
+    assert_eq 1 "$RC" "file -o 同目录拒绝"
+    assert_contains "would overwrite input" "$ERR" "说明原因"
+    assert_eq "password=hunter2" "$(cat "$src")" "输入未被截断"
+    run_fn redact_dir "$d" "$d"
+    assert_eq 1 "$RC" "dir -o 同目录拒绝"
+    assert_contains "input dir itself" "$ERR" "说明原因"
+    assert_eq "password=hunter2" "$(cat "$src")" "目录模式也没动输入"
+}
+
+@test "t_redact_output_dir_preserves_subdirs_and_skips_binaries" {
+    local d="$TMP_DIR/logs" out="$TMP_DIR/out"
+    mkdir -p "$d/a" "$d/b" "$out"
+    printf 'token: ta\n' > "$d/a/x.log"
+    printf 'token: tb\n' > "$d/b/x.log"
+    printf 'gzip\0binary\001data' > "$d/archive.gz"
+    run_fn redact_dir "$d" "$out"
+    assert_eq 0 "$RC" "rc 0"
+    assert_contains "token: REDACTED" "$(cat "$out/a/x.log")" "子目录 a 保留"
+    assert_contains "token: REDACTED" "$(cat "$out/b/x.log")" "子目录 b 保留（不互相覆盖）"
+    assert_eq 0 "$(test -f "$out/archive.gz" && echo 1 || echo 0)" "二进制不产出损坏副本"
+    assert_eq 1 "$(test -f "$d/archive.gz" && echo 1 || echo 0)" "二进制原文件在"
+    assert_contains "binary" "$ERR" "二进制跳过有告警"
 }
 
 @test "t_redact_rejects_missing_input" {

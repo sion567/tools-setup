@@ -8,21 +8,26 @@ fi
 # 代理口令、token/secret 类键值、IPv4 地址。
 #
 # 用法：
-#   bash redact.sh FILE... [-o DIR]        # 逐个文件脱敏 -> FILE.redacted（或 DIR/原名）
-#   bash redact.sh DIR [-o DIR]            # 递归处理目录下的普通文件
+#   bash redact.sh FILE... [-o DIR]        # 逐个文件脱敏 -> FILE.redacted（或 DIR/原相对路径）
+#   bash redact.sh DIR [-o DIR]            # 递归处理目录下的普通文件（-o 保留子目录结构）
 #   bash redact.sh - <<'EOF'               # stdin -> stdout（管道用法）
 #   ...日志...
 # EOF
 #
 # 规则（按序套用）：
-#   1. Authorization: Bearer <token>  -> Bearer REDACTED
+#   1. Authorization / Proxy-Authorization: Bearer|Basic <token> -> 保留头名与方案，值打码
 #   2. scheme://user:pass@host        -> scheme://REDACTED:REDACTED@（代理/带凭据的 URL）
-#   3. password/passwd/pass/token/secret/api_key/private-key 等 key[=:] 值 -> key=REDACTED
-#      （含脚本日志的 `login pass : xxx` 形态）
-#   4. IPv4 -> <ip1>/<ip2>/... 稳定占位（同一 IP 同一占位，保留对应关系便于排查）；
+#   3. sshpass -p <pass>              -> sshpass -p REDACTED
+#   4. --password/--token/--secret 等带空格取值 -> --password REDACTED
+#   5. password/passwd/pass/passphrase/token/secret/api_key/private-key、
+#      client-key-data/client-certificate-data/certificate-authority-data 等 key[=:] 值
+#      -> key=REDACTED（带引号的多词值整段打码；含脚本日志的 `login pass : xxx` 形态）
+#   6. IPv4 -> <ip1>/<ip2>/... 稳定占位（同一 IP 同一占位，保留对应关系便于排查）；
 #      127.0.0.1 与 0.0.0.0 保留。
 #
-# 输入永不修改；原文件与脱敏副本并存，比对无忧。IPv6 不在本工具范围（按需手工复核）。
+# 输入永不修改；原文件与脱敏副本并存，比对无忧。-o 与输入同目录会拒绝（防覆盖原文件）；
+# 目录输出保留相对路径（子目录同名文件不互相覆盖）；含 NUL 的二进制文件跳过并告警
+# （按文本处理会改写字节却脱不了敏）。IPv6 不在本工具范围（按需手工复核）。
 # 离线工具：无 root、无网络、只依赖 awk（mawk/gawk/busybox awk 均可——只用了
 # match()/substr()/数组这些 POSIX 特性，没用 IGNORECASE 与替换串反向引用）。
 set -Eeuo pipefail
@@ -431,29 +436,58 @@ usage() {
 redact.sh v$VERSION - mask proxy passwords, tokens and IPs before sharing logs
                   (offline tool; inputs are never modified)
 
-Usage: bash redact.sh FILE|DIR... [-o OUTDIR]   files -> <file>.redacted (or OUTDIR/name)
+Usage: bash redact.sh FILE|DIR... [-o OUTDIR]   files -> <file>.redacted (or OUTDIR/<relpath>)
        bash redact.sh -                          stdin -> stdout
 
 Masks:
-  Authorization: Bearer <token>       -> Bearer REDACTED
+  Authorization / Proxy-Authorization: Bearer|Basic <token> -> <scheme> REDACTED
   scheme://user:pass@host             -> scheme://REDACTED:REDACTED@
-  password/passwd/pass/token/secret/api_key/private-key [=:] value -> REDACTED
+  sshpass -p <pass>                   -> sshpass -p REDACTED
+  --password/--token/--secret <value> -> REDACTED
+  password/passphrase/token/secret/api_key/private-key/client-key-data [=:] value -> REDACTED
+  (quoted multi-word values are masked as a whole)
   IPv4 addresses                      -> <ip1>/<ip2>/... (stable per run; 127.0.0.1 and 0.0.0.0 kept)
 
+Notes: -o must differ from the input dir (inputs are never modified); directory output keeps
+relative paths; binary files (NUL bytes) are skipped with a warning.
 Tips: review the output before sending; redaction is best-effort, not a security boundary.
 EOF
 }
 
-# 单行脱敏（stdin -> stdout）。规则顺序：Bearer -> URL 凭据 -> 键值 -> IP。
+# 单行脱敏（stdin -> stdout）。规则顺序：Authorization -> URL -> sshpass -> flag 空格取值 -> 键值 -> IP。
 redact_stream() {
     awk '
-        function redact_bearer(line,    out, pos) {
-            # pos 推进式改写：替换文本（Bearer REDACTED）不再被重扫——否则 REDACTED
-            # 又会命中 token 正则，死循环（首版踩过）
+        # 从 pos 起吃掉一个值（引号包住的多词串整段吃；否则吃到空白/分隔符），返回值之后的 pos
+        function skip_value(line, pos,    q, ch) {
+            if (pos > length(line)) return pos
+            ch = substr(line, pos, 1)
+            if (ch == "\"" || ch == "\047") {
+                q = ch
+                pos++
+                while (pos <= length(line) && substr(line, pos, 1) != q) pos++
+                if (pos <= length(line)) pos++
+                return pos
+            }
+            while (pos <= length(line)) {
+                ch = substr(line, pos, 1)
+                if (ch == " " || ch == "\t" || ch == "\"" || ch == "\047" || ch == ";" || ch == "|" || ch == "&" || ch == ")") break
+                pos++
+            }
+            return pos
+        }
+        function redact_auth(line,    out, pos, m, cp, rest, sp, scheme) {
+            # 保留头名与方案（Bearer/Basic），只打码值；pos 推进防重扫
             out = ""
             pos = 1
-            while (match(substr(line, pos), /[Aa]uthorization["'"'"' ]*:[[:space:]]*[Bb]earer[[:space:]]+[^[:space:]]+/)) {
-                out = out substr(line, pos, RSTART - 1) "Authorization: Bearer REDACTED"
+            while (match(substr(line, pos), /([Pp]roxy-)?[Aa]uthorization["]?[[:space:]]*:[[:space:]]*([Bb]earer|[Bb]asic)[[:space:]]+[^[:space:]]+/)) {
+                out = out substr(line, pos, RSTART - 1)
+                m = substr(line, pos + RSTART - 1, RLENGTH)
+                cp = index(m, ":")
+                rest = substr(m, cp + 1)
+                sub(/^[[:space:]]+/, "", rest)
+                sp = index(rest, " ")
+                if (sp > 0) scheme = substr(rest, 1, sp - 1); else scheme = rest
+                out = out substr(m, 1, cp) " " scheme " REDACTED"
                 pos = pos + RSTART - 1 + RLENGTH
             }
             return out substr(line, pos)
@@ -471,16 +505,40 @@ redact_stream() {
             }
             return out substr(line, pos)
         }
+        function redact_sshpass(line,    out, pos, m) {
+            out = ""
+            pos = 1
+            while (match(substr(line, pos), /[Ss]shpass[[:space:]]+-p[[:space:]]+/)) {
+                m = substr(line, pos + RSTART - 1, RLENGTH)
+                out = out substr(line, pos, RSTART - 1) m "REDACTED"
+                pos = pos + RSTART - 1 + RLENGTH
+                pos = skip_value(line, pos)
+            }
+            return out substr(line, pos)
+        }
+        function redact_flag_space(line,    re, out, pos, m) {
+            # 旗标与取值用空格分隔（--token abc / --password S3cret）
+            re = "--([Pp]assword|[Pp]asswd|[Pp]ass|[Tt]oken|[Ss]ecret|[Aa]pi[-_]?[Kk]ey|[Pp]rivate[-_]?[Kk]ey|[Cc]lient[-_]?[Kk]ey[-_]?[Dd]ata|[Cc]lient[-_]?[Cc]ertificate[-_]?[Dd]ata|[Cc]ertificate[-_]?[Aa]uthority[-_]?[Dd]ata)[[:space:]]+"
+            out = ""
+            pos = 1
+            while (match(substr(line, pos), re)) {
+                m = substr(line, pos + RSTART - 1, RLENGTH)
+                out = out substr(line, pos, RSTART - 1) m "REDACTED"
+                pos = pos + RSTART - 1 + RLENGTH
+                pos = skip_value(line, pos)
+            }
+            return out substr(line, pos)
+        }
         function redact_kv(line,    re, out, pos, key) {
-            # key["'"'"']*[:=]["'"'"' ]* 后跟值：值吞到下一个空白/引号为止，换成 REDACTED
-            re = "([Pp]ass(word|wd)?|[Tt]oken|[Ss]ecret|[Aa]pi[_-]?[Kk]ey|[Pp]rivate[_-]?[Kk]ey)[\"'"'"' ]*[:=][\"'"'"' ]*"
+            # key 可选引号 + 分隔符 [: =] 后跟值：带引号的多词值整段吃，否则吃到空白/引号
+            re = "([Pp]ass(word|wd|phrase)?|[Pp]assphrase|[Tt]oken|[Ss]ecret|[Aa]pi[_-]?[Kk]ey|[Pp]rivate[_-]?[Kk]ey|[Cc]lient[_-]?[Kk]ey[_-]?[Dd]ata|[Cc]lient[_-]?[Cc]ertificate[_-]?[Dd]ata|[Cc]ertificate[_-]?[Aa]uthority[_-]?[Dd]ata)[\"\047]?[[:space:]]*[:=][[:space:]]*"
             out = ""
             pos = 1
             while (match(substr(line, pos), re)) {
                 key = substr(line, pos + RSTART - 1, RLENGTH)
                 out = out substr(line, pos, RSTART - 1) key "REDACTED"
                 pos = pos + RSTART - 1 + RLENGTH
-                while (pos <= length(line) && substr(line, pos, 1) !~ /[[:space:]\"'"'"']/) pos++
+                pos = skip_value(line, pos)
             }
             return out substr(line, pos)
         }
@@ -501,48 +559,90 @@ redact_stream() {
             return out substr(line, pos)
         }
         {
-            n_bearer += 0; n_url += 0; n_kv += 0; n_ip += 0
+            n_auth += 0; n_url += 0; n_flag += 0; n_kv += 0; n_ip += 0
             line = $0
-            after = redact_bearer(line);  if (after != line) { n_bearer++; line = after }
-            after = redact_url(line);     if (after != line) { n_url++;   line = after }
-            after = redact_kv(line);      if (after != line) { n_kv++;    line = after }
-            after = redact_ips(line);     if (after != line) { n_ip++;    line = after }
+            after = redact_auth(line);       if (after != line) { n_auth++; line = after }
+            after = redact_url(line);        if (after != line) { n_url++;  line = after }
+            after = redact_sshpass(line);    if (after != line) { n_flag++; line = after }
+            after = redact_flag_space(line); if (after != line) { n_flag++; line = after }
+            after = redact_kv(line);         if (after != line) { n_kv++;   line = after }
+            after = redact_ips(line);        if (after != line) { n_ip++;   line = after }
             print line
         }
         END {
             # 统计打到 stderr：不污染脱敏正文，给人看「打了多少」
-            printf "[ok] redacted lines: bearer=%d url=%d kv=%d ip=%d\n", n_bearer, n_url, n_kv, n_ip > "/dev/stderr"
+            printf "[ok] redacted lines: auth=%d url=%d flag=%d kv=%d ip=%d\n", n_auth, n_url, n_flag, n_kv, n_ip > "/dev/stderr"
         }
     '
 }
 
-# 单文件脱敏：$1=输入文件 $2=可选输出目录（缺省写 <file>.redacted）。
-# 输入永不修改；输出已存在则覆盖（重复跑同一输入是安全的）。
-redact_file() { # $1=input $2=outdir(optional)
-    local src="$1"
+# 二进制探测：前 8KB 含 NUL 即视为二进制（当文本处理会改字节却脱不了敏）
+is_binary_file() { # $1=file
+    local n
+    n=$(LC_ALL=C head -c 8192 "$1" | LC_ALL=C tr -cd '\000' | LC_ALL=C wc -c) || n=0
+    [ "${n:-0}" -gt 0 ]
+}
+
+# 规范化绝对路径（目标本身可不存在；父目录尽量解析真实路径）
+abs_path() { # $1=path
+    local p=$1 d b
+    if [ -d "$p" ]; then (cd "$p" && pwd -P); return 0; fi
+    d=$(dirname -- "$p"); b=$(basename -- "$p")
+    if [ -d "$d" ]; then printf '%s/%s\n' "$(cd "$d" && pwd -P)" "$b"; else printf '%s\n' "$p"; fi
+}
+
+# 单文件脱敏：$1=输入文件 $2=可选输出目录（缺省写 <file>.redacted） $3=输出相对路径（目录模式保留子目录）
+# 输入永不修改：dst 与 src 是同一文件时拒绝；输出先写临时文件再原子替换；二进制文件跳过并告警。
+redact_file() { # $1=input $2=outdir(optional) $3=relpath(optional)
+    local src="$1" outdir="${2:-}" rel="${3:-}"
     [ -f "$src" ] || { echo "[ERROR] input file not found: $src" >&2; return 1; }
+    # 同名输出跳过 .redacted 二次处理（redact_dir 已过滤，直接调用时兜底）
+    case "$src" in *.redacted) echo "[skip] $src (already redacted)" >&2; return 0 ;; esac
     local dst
-    if [ -n "${2:-}" ]; then
-        [ -d "$2" ] || { echo "[ERROR] output dir not found: $2" >&2; return 1; }
-        dst="$2/$(basename "$src")"
+    if [ -n "$outdir" ]; then
+        [ -d "$outdir" ] || { echo "[ERROR] output dir not found: $outdir" >&2; return 1; }
+        if [ -z "$rel" ]; then rel=$(basename -- "$src"); fi
+        dst="$outdir/$rel"
+        mkdir -p -- "$(dirname -- "$dst")" || return 1
     else
         dst="$src.redacted"
     fi
-    # 同名输出跳过 .redacted 二次处理（redact_dir 已过滤，直接调用时兜底）
-    case "$src" in *.redacted) echo "[skip] $src (already redacted)" >&2; return 0 ;; esac
+    # -o 指向输入自己的目录 -> dst == src：重定向会先截断输入，直接拒绝
+    if [ "$(abs_path "$src")" = "$(abs_path "$dst")" ]; then
+        echo "[ERROR] output would overwrite input: $src (choose a different -o dir)" >&2
+        return 1
+    fi
+    if is_binary_file "$src"; then
+        echo "[warn] skip binary file: $src (not redacted - handle manually or archive as-is)" >&2
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp "$(dirname -- "$dst")/.redact.XXXXXX") || return 1
+    if ! redact_stream < "$src" > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mv -f -- "$tmp" "$dst"
     echo "[ok] $src -> $dst" >&2
-    redact_stream < "$src" > "$dst"
 }
 
-# 目录递归：普通文件逐个脱敏，跳过已有的 .redacted 与符号链接。
+# 目录递归：普通文件逐个脱敏（-o 时保留相对路径，子目录同名文件不覆盖），
+# 跳过已有的 .redacted；输出目录不能与输入同目录。
 redact_dir() { # $1=目录 $2=可选输出目录
-    local d="$1"
+    local d="$1" outdir="${2:-}" f rel
     [ -d "$d" ] || { echo "[ERROR] input dir not found: $d" >&2; return 1; }
-    local f
+    if [ -n "$outdir" ]; then
+        [ -d "$outdir" ] || { echo "[ERROR] output dir not found: $outdir" >&2; return 1; }
+        if [ "$(abs_path "$d")" = "$(abs_path "$outdir")" ]; then
+            echo "[ERROR] output dir is the input dir itself: $outdir (would overwrite inputs)" >&2
+            return 1
+        fi
+    fi
     while IFS= read -r f; do
-        [ -f "$f" ] || continue          # 符号链接到目录等：-f 对 symlink-to-file 为真，再排 .redacted
+        [ -f "$f" ] || continue
         case "$f" in *.redacted) continue ;; esac
-        redact_file "$f" "${2:-}"
+        rel="${f#"$d"/}"
+        redact_file "$f" "$outdir" "$rel" || return 1
     done < <(LC_ALL=C find "$d" -type f)
 }
 

@@ -126,7 +126,7 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-list <name>         list snapshots of a VM
   snapshot-restore <name> <tag> [-y]   revert VM to a snapshot (changes since are LOST)
   snapshot-delete <name> <tag>         delete a snapshot
-  isolate <name> [-y] [--keep SRC]     incident response: snapshot first, then detach
+  isolate <name> [-y] [--no-snapshot] [--keep SRC]     incident response: snapshot first, then detach
                        every NIC whose source is not SRC (default: NAT 'default');
                        refuses to detach every NIC (keep one reachable via --keep);
                        idempotent when there is nothing to detach

@@ -285,9 +285,10 @@ pub(crate) enum ConfirmAction {
     CleanupStaleVmMachines(String),
 }
 
-/// S3 带外确认档位（2027-01-02 拍板：轻量二次口令）：高危动作的确认框要求再输入
+/// S3 二次口令确认档位（2027-01-02 拍板：轻量二次口令）：高危动作的确认框要求再输入
 /// 一遍凭据，防「已解锁会话里顺手点掉确认框」。MachinePassword 复核该机器记住的
-/// 登录口令；机器没存口令时退化为「输入任意 ≥6 字符」（只作人工在场确认）。
+/// 登录口令；机器没存口令（如密钥登录）时退化为「输入任意 ≥6 字符」（只作人工在场确认）。
+/// 注意：这是**同一会话、同一密钥**的二次确认，不是独立通道的带外确认（review P3 措辞）。
 pub(crate) enum ConfirmGate {
     MachinePassword(String),
 }
@@ -297,9 +298,9 @@ pub(crate) struct ConfirmDialog {
     pub body: String,
     pub yes_label: String,
     pub action: ConfirmAction,
-    /// 带外确认门（None = 普通确认框，直接可点）
+    /// 二次口令门（None = 普通确认框，直接可点）
     pub gate: Option<ConfirmGate>,
-    /// 带外确认输入框内容（跨帧保留）
+    /// 二次口令输入框内容（跨帧保留）
     pub gate_input: String,
 }
 

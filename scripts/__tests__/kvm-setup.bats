@@ -1488,12 +1488,13 @@ EOF
 #!/usr/bin/env bash
 echo "$*" >> "$TMP_DIR/virsh.log"
 case "$1 $2" in
-  "dominfo vm1"|"dominfo vm2") printf 'Id: 1\nName: %s\nState: running\n' "$2" ;;
+  "dominfo vm1"|"dominfo vm2"|"dominfo vm3") printf 'Id: 1\nName: %s\nState: running\n' "$2" ;;
   "domstate vm1") echo running ;;
   "domstate vm2") echo "shut off" ;;
-  "domiflist vm1"|"domiflist vm2") cat "$TMP_DIR/domiflist.fixture" ;;
-  "snapshot-create-as"*) exit 0 ;;
-  "detach-interface"*) exit 0 ;;
+  "domstate vm3") echo paused ;;
+  "domiflist vm1"|"domiflist vm2"|"domiflist vm3") cat "$TMP_DIR/domiflist.fixture" ;;
+  "snapshot-create-as"*) if [ -n "${SNAP_FAIL:-}" ]; then exit 1; fi; exit 0 ;;
+  "detach-interface"*) if [ -n "${DETACH_FAIL:-}" ]; then exit 1; fi; exit 0 ;;
   *) exit 1 ;;
 esac
 EOF
@@ -1563,6 +1564,60 @@ EOF
     assert_contains "VM not found: nosuchvm" "$ERR" "说明原因"
 }
 
+# review P1：卸网卡失败不能报成功（曾 [warn] 后仍 [ok] rc 0，GUI 显示隔离成功实际业务网还挂着）
+@test "t_isolate_detach_failure_is_not_success" {
+    _isolate_stubs
+    export DETACH_FAIL=1
+    run_fn do_isolate vm1 -y
+    unset DETACH_FAIL
+    assert_eq 1 "$RC" "卸网卡失败 -> 非零退出"
+    assert_contains "detach failed" "$OUT" "打出失败提示"
+    assert_contains "isolation incomplete" "$ERR" "明确指出隔离未完成"
+    assert_eq 0 "$(printf '%s\n' "$OUT" | grep -c '^\[ok\] isolated')" "不得再打成功行"
+}
+
+# review P3：paused/pmsuspended 不是关机：必须同时卸 live+config
+@test "t_isolate_paused_vm_uses_live_flags" {
+    _isolate_stubs
+    run_fn do_isolate vm3 -y
+    assert_eq 0 "$RC" "rc 0"
+    assert_eq 1 "$(grep -c 'detach-interface vm3.*--live --config' "$TMP_DIR/virsh.log")" "paused 也卸 live"
+}
+
+# review P3：快照失败默认拒绝，但留应急出口 --no-snapshot；die 路径清理临时盘点文件
+@test "t_isolate_snapshot_failure_and_no_snapshot_escape" {
+    _isolate_stubs
+    export SNAP_FAIL=1
+    run_fn do_isolate vm1 -y
+    assert_eq 1 "$RC" "快照失败 -> 拒绝"
+    assert_contains "pre-isolate snapshot failed" "$ERR" "说明快照失败"
+    assert_contains "--no-snapshot" "$ERR" "提示应急出口"
+    assert_eq 0 "$(grep -c 'detach-interface' "$TMP_DIR/virsh.log")" "快照失败不动网卡"
+    assert_eq 0 "$(ls "$TMPDIR"/domiflist-vm1.* 2>/dev/null | wc -l)" "die 路径清理 /tmp/domiflist-*"
+    unset SNAP_FAIL
+    : > "$TMP_DIR/virsh.log"
+    run_fn do_isolate vm1 -y --no-snapshot
+    assert_eq 0 "$RC" "--no-snapshot 可继续"
+    assert_eq 0 "$(grep -c 'snapshot-create-as' "$TMP_DIR/virsh.log")" "跳过快照"
+    assert_eq 1 "$(grep -c 'detach-interface' "$TMP_DIR/virsh.log")" "照常卸业务网卡"
+}
+
+# review P3：hostdev/vhostuser 网卡不能静默跳过；同源网卡提示去交换机/防火墙隔离
+@test "t_isolate_warns_unsupported_nic_type_and_same_source" {
+    _isolate_stubs ' vnet0       network   default       virtio      52:54:00:aa:bb:01
+ vnet1       bridge    br0           virtio      52:54:00:aa:bb:02
+ vnet2       hostdev   --            virtio      52:54:00:aa:bb:03'
+    run_fn do_isolate vm1 -y
+    assert_eq 0 "$RC" "rc 0"
+    assert_contains "cannot detach" "$OUT" "不支持的网卡类型有告警"
+    assert_contains "hostdev" "$OUT" "提示具体类型"
+    _isolate_stubs ' vnet0       network   default       virtio      52:54:00:aa:bb:01
+ vnet1       network   default       virtio      52:54:00:aa:bb:02'
+    run_fn do_isolate vm1 -y
+    assert_eq 0 "$RC" "同源幂等 rc 0"
+    assert_contains "share source 'default'" "$OUT" "同源提示交换机/防火墙隔离"
+}
+
 # ---------- forensics：取证包（S5 事件响应） ----------
 
 _forensics_stubs() {
@@ -1614,6 +1669,10 @@ EOF
     assert_eq 1 "$(test -r "$tarball" && test ! -x "$tarball" && echo 1 || echo 0)" "包权限 600（不可执行）"
     assert_eq 1 "$(tar -tzf "$tarball" | grep -c 'host-virsh-dumpxml.txt')" "宿主机 dumpxml 在包里"
     assert_eq 1 "$(tar -tzf "$tarball" | grep -c 'guest-collect.txt')" "guest 采集正文在包里"
+    # review P3：取证包附 sha256；ssh 目标前加 --
+    assert_eq 1 "$(test -f "$tarball.sha256" && echo 1 || echo 0)" "附 sha256 校验文件"
+    assert_eq "$(sha256sum "$tarball" | awk '{print $1}')" "$(awk '{print $1}' "$tarball.sha256")" "sha256 与包一致"
+    grep -q 'ConnectTimeout=10 -- root@192.168.122.10' "$TMP_DIR/ssh.log" || { echo "  FAIL ssh 目标前缺 --" >&2; return 1; }
 }
 
 @test "t_forensics_guest_ssh_failure_reports_and_keeps_host_side" {
@@ -1623,6 +1682,7 @@ EOF
     assert_eq 1 "$RC" "guest 采集失败 -> 非零"
     assert_contains "guest collection failed" "$ERR" "说明是 guest 侧失败"
     assert_contains "host-side artifacts kept" "$ERR" "宿主机侧现场保留（可另行取走）"
+    assert_contains "known_hosts" "$ERR" "提示 BatchMode 会拒绝未知主机密钥"
 }
 
 @test "t_forensics_requires_name_and_target" {

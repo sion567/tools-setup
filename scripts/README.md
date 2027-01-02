@@ -81,7 +81,7 @@ sudo bash kvm-setup.sh forensics vm1 root@192.168.122.10
                                                  # 打包落 /var/lib/libvirt/images（0600），离线分析
 
 # 9. 日志外发（含发给 AI 助手）前先脱敏（S6，离线工具、原文件不动）
-bash redact.sh /var/log/linux-setup/k8s-ops-*.log -o /tmp/out
+mkdir -p /tmp/out && bash redact.sh /var/log/linux-setup/k8s-ops-*.log -o /tmp/out   # -o 目录须已存在
 bash redact.sh - < some.log > clean.log          # stdin -> stdout（管道用法）
 ```
 
@@ -438,9 +438,11 @@ sudo bash setup-security.sh status
 - CNI 清单钉 release tag + SHA256 校验（S4）：flannel v0.29.0 / calico v3.33.0，常量在 `tools/script-src/common.sh`
   （`CNI_FLANNEL_TAG`/`CNI_FLANNEL_SHA256`/`CNI_CALICO_*`），`do_cni` 下载后先 `verify_manifest_sha256` 再改写，
   哈希不匹配删清单拒绝 apply。**换 tag 必须同步更新 SHA256**（无哈希同样拒绝）；三个下载源对同一 tag
-  服务相同字节。测试用 `CNI_SHA256_FLANNEL`/`CNI_SHA256_CALICO` 环境变量覆盖（bats 桩用）。
-- `redact.sh` 脱敏规则（S6）：`Authorization: Bearer <token>`、`scheme://user:pass@host`、
-  `password/passwd/pass/token/secret/api_key/private-key [=:] 值`、IPv4 → `<ip1>/<ip2>` 稳定占位
+  服务相同字节。哈希不接受环境变量覆盖（GUI 远端 `sudo -E` 会带会话 env，覆盖即绕过面）；bats 测试
+  直接重定义 `cni_expected_sha256` 报夹具哈希。
+- `redact.sh` 脱敏规则（S6）：`Authorization`/`Proxy-Authorization`（Bearer/Basic）、`scheme://user:pass@host`、
+  `sshpass -p`、`--password/--token` 空格取值、`password/passwd/pass/passphrase/token/secret/api_key/
+  private-key/client-key-data 等 [=:] 值`（带引号的多词值整段打码）、IPv4 → `<ip1>/<ip2>` 稳定占位
   （同一 IP 同一占位；127.0.0.1/0.0.0.0 保留）。默认不落运行日志（LOG_DIR 置空，stdout 纯净）。
 - `kvm-setup.sh isolate`（S5）：先 `snapshot-create-as iso-<时间戳>`（失败不动网卡）→ 卸掉源不是
   `--keep`（默认 `default` = NAT 管理网）的全部网卡（运行中 `--live --config`，关机仅 `--config`）；

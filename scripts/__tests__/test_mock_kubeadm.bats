@@ -98,10 +98,12 @@ _init_overrides() {
 # S4 供应链校验：真机行为 = 下载的字节与钉住的哈希一致。桩 curl 落盘的是夹具字节，
 # 这里把夹具的真实哈希报给脚本（模拟「上游字节没变」）；坏哈希用例故意给错值。
 # 不在桩里伪造哈希：校验逻辑对桩与真机走同一份代码（verify_manifest_sha256）。
+# 接缝是重定义 cni_expected_sha256（不是环境变量：GUI 远端 sudo -E 保留会话环境，
+# env 覆盖会让 CNI_SHA256_* 成为产品绕过面，review P2）。
 _export_fixture_sha256() {
     local h=""
     [ -f "$TMP_DIR/manifest.fixture" ] && h=$(sha256sum "$TMP_DIR/manifest.fixture" | awk '{print $1}')
-    export CNI_SHA256_FLANNEL="$h" CNI_SHA256_CALICO="$h"
+    eval "cni_expected_sha256() { printf '%s' \"$h\"; }"
 }
 
 # ---------------------------------------------------------------- init
@@ -441,13 +443,12 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
         _init_overrides
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
-        export CNI_SHA256_FLANNEL="deadbeef0000000000000000000000000000000000000000000000000000dead"
+        cni_expected_sha256() { printf '%s' "deadbeef0000000000000000000000000000000000000000000000000000dead"; }
         run_fn do_cni flannel
         assert_eq 1 "$RC" "$1: flannel hash mismatch -> die"
         assert_contains "checksum mismatch" "$ERR" "$1: explains"
         assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
         assert_eq 0 "$(test -f "$K8S_MANIFEST_TMP/kube-flannel.yml" && echo 1 || echo 0)" "$1: tampered manifest removed"
-        unset CNI_SHA256_FLANNEL
     }
     foreach_family _chk_cni
     printf '%s' "$_CALICO_FIXTURE" > "$TMP_DIR/manifest.fixture"
@@ -455,13 +456,28 @@ _CALICO_FIXTURE='# - name: CALICO_IPV4POOL_CIDR
         _init_overrides
         export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
         mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
-        export CNI_SHA256_CALICO="deadbeef0000000000000000000000000000000000000000000000000000dead"
+        cni_expected_sha256() { printf '%s' "deadbeef0000000000000000000000000000000000000000000000000000dead"; }
         run_fn do_cni calico -c 10.244.0.0/16
         assert_eq 1 "$RC" "$1: calico hash mismatch -> die"
         assert_contains "checksum mismatch" "$ERR" "$1: explains"
         assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
         assert_eq 0 "$(test -f "$K8S_MANIFEST_TMP/calico.yaml" && echo 1 || echo 0)" "$1: tampered manifest removed"
-        unset CNI_SHA256_CALICO
+    }
+    foreach_family _chk_cni
+}
+
+# S4 供应链：维护者升 tag 忘了更新哈希表（空哈希）也必须拒绝，不能跳过校验直接 apply（review P2 补用例）
+@test "t_kubeadm_cni_missing_pinned_hash_rejects" {
+    printf '%s' "$_FLANNEL_FIXTURE" > "$TMP_DIR/manifest.fixture"
+    _chk_cni() {
+        _init_overrides
+        export K8S_MANIFEST_TMP="$TMP_DIR/manifest-$1"
+        mkdir -p "$K8S_MANIFEST_TMP"; : > "$CALLS"
+        cni_expected_sha256() { printf '%s' ""; }
+        run_fn do_cni flannel
+        assert_eq 1 "$RC" "$1: empty pinned hash -> die"
+        assert_contains "no SHA256 pinned" "$ERR" "$1: explains"
+        assert_eq "" "$(grep '^kubectl apply' "$CALLS")" "$1: nothing applied"
     }
     foreach_family _chk_cni
 }

@@ -1899,7 +1899,7 @@ Usage: sudo bash kvm-setup.sh <action> [options]
   snapshot-list <name>         list snapshots of a VM
   snapshot-restore <name> <tag> [-y]   revert VM to a snapshot (changes since are LOST)
   snapshot-delete <name> <tag>         delete a snapshot
-  isolate <name> [-y] [--keep SRC]     incident response: snapshot first, then detach
+  isolate <name> [-y] [--no-snapshot] [--keep SRC]     incident response: snapshot first, then detach
                        every NIC whose source is not SRC (default: NAT 'default');
                        refuses to detach every NIC (keep one reachable via --keep);
                        idempotent when there is nothing to detach
@@ -3258,17 +3258,18 @@ do_snapshot_delete() {
 do_isolate() {
     need_root "$@"
     need_cmd virsh
-    local name="${1:-}" assume=0 keep="default"
+    local name="${1:-}" assume=0 keep="default" nosnap=0
     if [ $# -gt 0 ]; then shift; fi
     while [ $# -gt 0 ]; do
         case $1 in
             -y) assume=1 ;;
+            --no-snapshot) nosnap=1 ;;
             --keep) keep="${2:-}"; shift ;;
-            *) die "usage: isolate <name> [-y] [--keep <network|bridge source>]" ;;
+            *) die "usage: isolate <name> [-y] [--no-snapshot] [--keep <network|bridge source>]" ;;
         esac
         shift
     done
-    [ -n "$name" ] && [ -n "$keep" ] || die "usage: isolate <name> [-y] [--keep <source>]"
+    [ -n "$name" ] && [ -n "$keep" ] || die "usage: isolate <name> [-y] [--no-snapshot] [--keep <source>]"
     # 不写 >/dev/null 2>&1（log-gaps 的 swallow 指标）：看 dominfo 是否给出 Id 行
     virsh dominfo "$name" 2>&1 | grep -q "^Id:" || die "VM not found: $name"
     if [ "$assume" -ne 1 ]; then
@@ -3282,41 +3283,70 @@ do_isolate() {
         fi
     fi
     # 盘点网卡（domiflist 列序：Interface Type Source Model MAC）
-    local nics_file total=0 business=0 det_type det_src det_mac
+    local nics_file total=0 business=0 unsupported=0 det_type det_src det_mac
     nics_file=$(mktemp "${TMPDIR:-/tmp}/domiflist-$name.XXXXXX")
-    virsh domiflist "$name" | awk 'NF>=5 && $2 ~ /^(network|bridge|direct|ethernet)$/ {print $2"|"$3"|"$5}' > "$nics_file" || :
+    virsh domiflist "$name" | awk 'NF>=5 && $1 != "Interface" && $2 !~ /^-+$/ {print $2"|"$3"|"$5}' > "$nics_file" || :
     while IFS='|' read -r det_type det_src det_mac; do
         [ -n "$det_type" ] || continue
-        total=$((total + 1))
-        [ "$det_src" = "$keep" ] || business=$((business + 1))
+        case "$det_type" in
+            network|bridge|direct|ethernet)
+                total=$((total + 1))
+                [ "$det_src" = "$keep" ] || business=$((business + 1)) ;;
+            *) unsupported=$((unsupported + 1)) ;;
+        esac
     done < "$nics_file"
+    if [ "$unsupported" -gt 0 ]; then
+        echo "[warn] $unsupported NIC(s) use a type this script cannot detach (hostdev/vhostuser?) - check: virsh domiflist $name"
+    fi
     if [ "$business" -eq 0 ]; then
         rm -f -- "$nics_file"
         echo "[ok] $name already isolated (no NIC outside '$keep' to detach)"
+        if [ "$total" -gt 1 ]; then
+            echo "     note: all $total NIC(s) share source '$keep' - isolate them at the switch/firewall (VLAN/ACL) instead"
+        fi
         return 0
     fi
     if [ "$business" -eq "$total" ]; then
         rm -f -- "$nics_file"
         die "isolation would detach every NIC of '$name' (source '$keep' not found among its NICs) - keep one reachable via --keep <source>"
     fi
-    # 动手前先打快照：失败就不动网卡（快照随磁盘走，事后可回滚到隔离前状态）
-    local tag
-    tag="iso-$(date +%Y%m%d-%H%M%S)"
-    virsh snapshot-create-as "$name" "$tag" "pre-isolate snapshot (kvm-setup.sh v$VERSION)" \
-        || die "pre-isolate snapshot failed for $name, VM left untouched"
-    echo "[ok] pre-isolate snapshot '$tag' created for $name"
-    # 运行中的 VM 同时卸 live 与持久配置（重启后业务网不再回来）；关机的只卸配置
-    local state live_flags=""
+    # 动手前先打快照：失败就不动网卡（快照随磁盘走，事后可回滚到隔离前状态）；
+    # --no-snapshot 是「快照打不了也要先断网」的应急出口
+    local tag=""
+    if [ "$nosnap" -eq 1 ]; then
+        echo "[warn] --no-snapshot: skipping pre-isolate snapshot (no rollback point)"
+    else
+        tag="iso-$(date +%Y%m%d-%H%M%S)"
+        if ! virsh snapshot-create-as "$name" "$tag" "pre-isolate snapshot (kvm-setup.sh v$VERSION)"; then
+            rm -f -- "$nics_file"
+            die "pre-isolate snapshot failed for $name, VM left untouched (retry, or pass --no-snapshot to isolate without a snapshot)"
+        fi
+        echo "[ok] pre-isolate snapshot '$tag' created for $name"
+    fi
+    # 非关机（含 paused/pmsuspended）的 VM 同时卸 live 与持久配置（重启后业务网不再回来）；关机的只卸配置
+    local state live_flags="" failed=0
     state=$(virsh domstate "$name" 2>&1 || :)
-    if [ "$state" = "running" ]; then live_flags="--live"; fi
+    case "$state" in
+        *"shut off"*) live_flags="" ;;
+        *) live_flags="--live" ;;
+    esac
     while IFS='|' read -r det_type det_src det_mac; do
         [ -n "$det_type" ] || continue
+        case "$det_type" in
+            network|bridge|direct|ethernet) ;;
+            *) continue ;;
+        esac
         [ "$det_src" = "$keep" ] && continue
         # shellcheck disable=SC2086
-        virsh detach-interface "$name" --type "$det_type" --mac "$det_mac" $live_flags --config \
-            || echo "[warn] detach failed for $det_mac ($det_type/$det_src) - check virsh domiflist manually"
+        if ! virsh detach-interface "$name" --type "$det_type" --mac "$det_mac" $live_flags --config; then
+            echo "[warn] detach failed for $det_mac ($det_type/$det_src) - check virsh domiflist manually"
+            failed=$((failed + 1))
+        fi
     done < "$nics_file"
     rm -f -- "$nics_file"
+    if [ "$failed" -gt 0 ]; then
+        die "isolation incomplete for $name: $failed of $business business NIC(s) failed to detach - business network may still be reachable; check: virsh domiflist $name"
+    fi
     echo "[ok] isolated $name: detached $business NIC(s), kept $((total - business)) on '$keep'"
     echo "     verify: virsh domiflist $name ; snapshot: sudo bash $0 snapshot-list $name"
 }
@@ -3345,7 +3375,7 @@ do_forensics() {
     printf '%s\n' "$ts" > "$work/host-collected-at.txt"
     # guest 侧：只读采集脚本喂给 ssh bash -s，正文回传。guest 里的命令不写任何东西；
     # 最后 exit 0：个别命令缺失/失败不影响整体退出码（分节内容缺了看得出来）
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" bash -s \
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$target" bash -s \
         > "$work/guest-collect.txt" 2> "$work/guest-collect.err" <<'GUEST'
 echo "=== basic ==="
 hostname
@@ -3384,12 +3414,20 @@ last -aF -n 50
 exit 0
 GUEST
     then
-        die "guest collection failed over ssh ($target) - key auth from this host to the VM required; host-side artifacts kept in $work"
+        die "guest collection failed over ssh ($target) - key auth from this host to the VM required, and BatchMode also rejects an unknown host key (add it to known_hosts first); host-side artifacts kept in $work"
     fi
-    tar -czf "$tarball" -C "$work" .
+    # umask 077 子 shell 内创建，避免「按 umask 建完再 chmod」之间的可读窗口
+    ( umask 077; tar -czf "$tarball" -C "$work" . )
     chmod 600 "$tarball"
     rm -rf -- "$work"
     echo "[ok] forensics bundle: $tarball"
+    if [ -n "$(command -v sha256sum)" ]; then
+        digest=$(sha256sum "$tarball" | awk '{print $1}') || :
+        if [ -n "${digest:-}" ]; then
+            ( umask 077; printf '%s  %s\n' "$digest" "${tarball##*/}" > "$tarball.sha256" )
+            echo "     sha256: $digest  ($tarball.sha256)"
+        fi
+    fi
     echo "     contents: host virsh xml/ifaces/snapshots + guest ps/conn/cron/timers/units/keys/recent-changes"
     echo "     copy it OFF this host before further actions; analyze offline"
 }

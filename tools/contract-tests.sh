@@ -17,7 +17,8 @@
 #   --setup-repo   没有带 exclude= 的 kubernetes repo 时，临时建一个（需要网络）；
 #                  不给则在缺 repo 时跳过 C1/C2（C3 照跑）
 # 退出码：0 = 无 FAIL（SKIP 允许）；1 = 至少一条 FAIL。
-# 何时进交付链强制拦截：待拍板（当前为手动工具，验收矩阵四台各跑一遍）。
+# 强制口径（2027-01-02 拍板：条件强制）：动 dnf 查询 / excl_flags / repo 文件生成的改动必跑
+# （真发行版 root，验收矩阵三台 dnf 机各跑一遍）；其余改动只提醒。
 set -Eeuo pipefail
 
 PG="${PKG:-dnf}"
@@ -28,7 +29,7 @@ while [ $# -gt 0 ]; do
         --setup-repo) SETUP_REPO=1 ;;
         --series) SERIES="${2#v}"; shift ;;
         --pkg) PG=$2; shift ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -45,16 +46,17 @@ report() { # $1=PASS|FAIL|SKIP $2=契约名 $3=说明
 }
 
 # dnf 代际（与脚本侧 dnf_major 同口径：dnf4 首行裸版本号，dnf5 是 "dnf5 version x.y"）
+# 注意：不能用 `|| line=""` —— pipefail 下 `dnf --version | head -n1` 偶发 SIGPIPE(141)
+# 会把已取到的首行清掉，间歇误判成 dnf4（P2，Fedora 实测 60 次错 3 次）；照 rhel.sh 用 `|| true`
 dnf_gen() {
-    local line
-    line=$(LC_ALL=C "$PG" --version 2>/dev/null | head -n1) || line=""
+    local line major=4
+    line=$(LC_ALL=C "$PG" --version 2>/dev/null | head -n1) || true
     if [[ $line =~ [Vv]ersion[[:space:]]+([0-9]+) ]]; then
-        echo "${BASH_REMATCH[1]}"
+        major=${BASH_REMATCH[1]}
     elif [[ $line =~ ^[[:space:]]*([0-9]+) ]]; then
-        echo "${BASH_REMATCH[1]}"
-    else
-        echo 4
+        major=${BASH_REMATCH[1]}
     fi
+    echo "$major"
 }
 
 excl_flags() { # $1=repo id（缺省 kubernetes，与脚本侧 k8s_repo 的 repo id 同款）
@@ -66,9 +68,22 @@ excl_flags() { # $1=repo id（缺省 kubernetes，与脚本侧 k8s_repo 的 repo
     fi
 }
 
-# 找一个 exclude= 里带 kubeadm 的 repo 文件（k8s_repo 写的就是这个形态）
+# 找一个 exclude= 里带 kubeadm 的 repo：输出 "文件路径|repo_id"
+# （repo_id 取该 exclude= 所在 section；查询限定到这个 id，别的 repo 也提供 kubeadm 时不会误报）
 find_excluded_repo() {
-    grep -lE '^exclude=.*kubeadm' /etc/yum.repos.d/*.repo 2>/dev/null | head -n1 || true
+    local f id
+    for f in /etc/yum.repos.d/*.repo; do
+        [ -f "$f" ] || continue
+        id=$(awk '
+            /^\[/ { sec = $0; sub(/^\[/, "", sec); sub(/\].*$/, "", sec) }
+            /^[[:space:]]*exclude[[:space:]]*=.*kubeadm/ { print sec; exit }
+        ' "$f" || true)
+        if [ -n "$id" ]; then
+            printf '%s|%s\n' "$f" "$id"
+            return 0
+        fi
+    done
+    return 0
 }
 
 # 临时建一个带 exclude= 的 kubernetes repo（C1/C2 需要它；用完删除）。
@@ -115,9 +130,16 @@ trap cleanup EXIT
 
 echo "== contract-tests: $(dnf_gen) generation ($PG), $(grep -m1 PRETTY_NAME /etc/os-release 2>/dev/null || echo 'unknown os') =="
 
-REPO=$(find_excluded_repo)
+REPO=""
 SCOPE=""
 REPO_ID="kubernetes"
+found=$(find_excluded_repo)
+if [ -n "$found" ]; then
+    REPO=${found%%|*}
+    REPO_ID=${found#*|}
+    # 只查这个 repo（别的 repo 也提供 kubeadm 时不会误报「repo no longer locks versions」）
+    SCOPE="--disablerepo=* --enablerepo=$REPO_ID"
+fi
 if [ "$SETUP_REPO" -eq 1 ]; then
     # --setup-repo：不管现成 repo，强制建一个指定 --series 的临时 repo（C2 需要指定
     # 系列里的多个补丁版；现存 repo 可能只有一个版本或别的系列）。用完即删。
@@ -133,10 +155,14 @@ fi
 if [ -z "$REPO" ]; then
     report SKIP "C1 exclude-bypass" "no repo with exclude=kubeadm in /etc/yum.repos.d (run with --setup-repo)"
 else
-    bypassed=$(query_versions "$SCOPE" "$(excl_flags "$REPO_ID")" | grep -m1 . || true)
-    blocked=$(query_versions "$SCOPE" "" | grep -m1 . || true)
+    # 只认版本行（^数字）：dnf 的报错文本（网络不通/旗标不认识）不能当查询结果
+    raw_bypassed=$(query_versions "$SCOPE" "$(excl_flags "$REPO_ID")")
+    bypassed=$(printf '%s\n' "$raw_bypassed" | awk '/^[0-9]/ {print; exit}')
+    raw_blocked=$(query_versions "$SCOPE" "")
+    blocked=$(printf '%s\n' "$raw_blocked" | awk '/^[0-9]/ {print; exit}')
     if [ -z "$bypassed" ]; then
-        report FAIL "C1 exclude-bypass" "bypassed query returned nothing (repo unreachable or exclude flag wrong for gen $(dnf_gen)?)"
+        errline=$(printf '%s\n' "$raw_bypassed" | grep -m1 . || true)
+        report FAIL "C1 exclude-bypass" "bypassed query returned nothing (${errline:-no output}; repo unreachable or exclude flag wrong for gen $(dnf_gen)?)"
     elif [ -n "$blocked" ]; then
         report FAIL "C1 exclude-bypass" "query WITHOUT bypass returned '$blocked' - repo no longer locks versions? C1 cannot be exercised"
     else
@@ -153,14 +179,14 @@ else
     else
         raw=$(query_versions "$SCOPE" "--showduplicates $(excl_flags "$REPO_ID")")  # dnf4 要显式要求全部
     fi
-    uniq_versions=$(printf '%s\n' "$raw" | awk 'NF && $0 !~ /error|Error|Cannot|not found/ {print}' | LC_ALL=C sort -u | LC_ALL=C sort -V)
-    count=$(printf '%s\n' "$uniq_versions" | grep -c . || true)
+    # 按原始输出顺序去重（不 sort -u，否则把「顺序」丢了），只留版本行（^数字）
+    listed=$(printf '%s\n' "$raw" | awk '/^[0-9]/ && !seen[$0]++')
+    count=$(printf '%s\n' "$listed" | grep -c . || true)
     if [ "$count" -lt 2 ]; then
-        report SKIP "C2 ascending-order" "repo only has $count distinct version(s) - cannot exercise ordering"
+        report SKIP "C2 ascending-order" "repo only has $count distinct version(s) - cannot exercise ordering (raw: $(printf '%s\n' "$raw" | grep -m1 . || true))"
     else
-        as_listed=$(printf '%s\n' "$raw" | awk 'NF && $0 !~ /error|Error|Cannot|not found/ {print}' | LC_ALL=C sort -u)
-        if [ "$as_listed" = "$(printf '%s\n' "$as_listed" | LC_ALL=C sort -V)" ]; then
-            report PASS "C2 ascending-order" "$count distinct versions listed ascending; latest=$(printf '%s\n' "$uniq_versions" | tail -1)"
+        if [ "$listed" = "$(printf '%s\n' "$listed" | LC_ALL=C sort -V)" ]; then
+            report PASS "C2 ascending-order" "$count distinct versions listed ascending; latest=$(printf '%s\n' "$listed" | tail -1)"
         else
             report FAIL "C2 ascending-order" "repoquery no longer lists ascending - resolve_series_version's sort -V | tail -1 keeps working, but update the documented fact"
         fi

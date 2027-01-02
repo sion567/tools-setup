@@ -1099,7 +1099,7 @@ fn apply_machine_edit_inner(app: &mut App, e: &MachineEdit, port: u16) {
 
 fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(mut dlg) = app.confirm.take() else { return };
-    // S3 带外确认门：预取该机器记住的口令快照，逐帧判定 gate_ok
+    // S3 二次口令确认门（同会话、同密钥的轻量档）：预取该机器记住的口令快照，逐帧判定 gate_ok
     let (has_gate, stored, gate_ok) = match &dlg.gate {
         Some(crate::app::ConfirmGate::MachinePassword(mid)) => {
             let stored = app
@@ -1130,7 +1130,7 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context) {
             if has_gate {
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("带外确认：");
+                    ui.label("二次口令确认：");
                     let hint = if stored.is_empty() {
                         "机器未保存登录口令：输入任意 6 位以上内容确认"
                     } else {

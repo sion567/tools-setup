@@ -2393,14 +2393,15 @@ netplan 与 NetworkManager 两条路径都有".into();
 
     // S5 事件响应：一键隔离（先快照、断业务网保管理网）与取证包（只读采集离线打包）
     let mut isolate = kvm_base("kvm-isolate", "一键隔离 VM", 85);
-    isolate.template = "bash {script} isolate {name} -y {keep}".into();
+    isolate.template = "bash {script} isolate {name} -y --keep {keep}".into();
     isolate.params = vec![
         ParamDef::text("name", "VM 名称", "", None, true),
         ParamDef::text("keep", "保留的网卡源", "default", None, false)
             .with_help("默认保留 NAT default（跳板链经宿主机到 VM 的 NAT IP）；\
                 管理路径挂在桥接上时填 br0"),
     ];
-    isolate.danger = Danger::Warn;
+    // 隔离会卸业务网卡：走 Destructive 确认框（带二次口令门，与 KVM 页「隔离」按钮同口径）
+    isolate.danger = Danger::Destructive;
     isolate.description = "事件响应：先打 pre-isolate 快照，再卸掉源不是 keep 的全部网卡\
         （运行中 live+config，关机仅 config）；会把网卡卸光的配置被拒绝；无可卸网卡时幂等".into();
 
@@ -2441,7 +2442,7 @@ netplan 与 NetworkManager 两条路径都有".into();
         ——创建前就知道会不会 404".into();
 
     v.extend([check, oslist, osdb, imgurl, install, bridge, natrange, create, list, start, reboot, stop, destroy, resize, autostart, unbridge, uninstall,
-        snapshot, snap_list, snap_restore, snap_delete, clone]);
+        snapshot, snap_list, snap_restore, snap_delete, clone, isolate, forensics]);
 
     // ---- docker 镜像备份系列（备份页使用；工作目录参数）----
     let bk_base = |id: &str, title: &str, order: u32, script: ScriptSource| -> StepDef {
@@ -2773,6 +2774,20 @@ mod tests {
         assert_eq!(ids.len(), v.len(), "步骤 id 重复");
         let orders: Vec<_> = v.iter().map(|s| s.order).collect();
         assert!(orders.windows(2).all(|w| w[0] <= w[1]), "声明顺序应按 order 排列");
+    }
+
+    // S5 隔离卡：keep 必须带 --keep 旗标——裸位置参数会被 do_isolate 的 *) 分支
+    // 判成未知参数 die（review P0：KVM 页按钮与卡片都走同一模板，必失败）
+    #[test]
+    fn kvm_isolate_template_passes_keep_flag() {
+        let v = builtin_steps();
+        let s = v.iter().find(|s| s.id == "kvm-isolate").expect("kvm-isolate 卡片");
+        assert!(
+            s.template.contains("-y --keep {keep}"),
+            "isolate 模板 must pass --keep, got: {}",
+            s.template
+        );
+        assert_eq!(s.danger, Danger::Destructive, "隔离走 Destructive 确认（带口令门）");
     }
 
     // ---- join 心跳包装（join_worker_cmd）----

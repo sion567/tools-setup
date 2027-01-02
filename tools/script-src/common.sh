@@ -24,13 +24,14 @@ CNI_CALICO_TAG="v3.33.0"
 CNI_CALICO_SHA256="2de8f47595fb9c41b3f47d7b767a1f8e72ecf84057af834738ff12689a234da5"
 CALICO_URL="https://raw.githubusercontent.com/projectcalico/calico/${CNI_CALICO_TAG}/manifests/calico.yaml"
 
-# 钉住哈希的读取口：环境变量 CNI_SHA256_FLANNEL / CNI_SHA256_CALICO 可覆盖
-# （bats 桩 curl 落盘的是测试夹具字节，测试把夹具哈希报进来——生产环境没有这两个
-# 环境变量，走钉住的常量；与 K8S_MANIFEST_TMP / APT_PROC_DIR 等测试接缝同款）
+# 钉住哈希的读取口：只读常量，不接受环境变量覆盖（bats 桩 curl 落盘的是测试夹具字节，
+# 测试直接重定义本函数把夹具哈希报进来——生产环境走钉住的常量）
 cni_expected_sha256() { # $1=flannel|calico -> 哈希（未钉时输出空）
+    # 不接受环境变量覆盖：GUI 远端执行是 sudo -E（保留会话环境），env 覆盖会成为产品绕过面；
+    # 测试接缝是直接覆盖本函数（bats 在加载脚本后重定义）。
     case $1 in
-        flannel) printf '%s' "${CNI_SHA256_FLANNEL:-$CNI_FLANNEL_SHA256}" ;;
-        calico)  printf '%s' "${CNI_SHA256_CALICO:-$CNI_CALICO_SHA256}" ;;
+        flannel) printf '%s' "$CNI_FLANNEL_SHA256" ;;
+        calico)  printf '%s' "$CNI_CALICO_SHA256" ;;
         *) return 1 ;;
     esac
 }
